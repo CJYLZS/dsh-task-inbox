@@ -1,0 +1,309 @@
+/**
+ * The file contract between an upstream agent and this plugin.
+ *
+ * One directory holds both directions: `task-<id>.md` written by the upstream,
+ * `result-<id>.md` written here. Every rule in this module is read by the other
+ * side, so none of it is configurable.
+ *
+ * Two rules make concurrent readers safe. Writers publish by renaming a `.tmp`
+ * file, and readers only accept a name that does not contain `.tmp`. And a worker
+ * claims a task by renaming it to `task-<id>.md.running`, which is a single
+ * directory operation: of any number of workers and processes, exactly one wins,
+ * and a lost race looks like a missing file.
+ *
+ * @module dsh-task-inbox/protocol
+ */
+
+import { isAbsolute } from 'node:path'
+import { truncateText } from './text.ts'
+
+/** Prefix of a task file name. */
+export const TASK_PREFIX = 'task-'
+
+/** Prefix of a result file name. */
+export const RESULT_PREFIX = 'result-'
+
+/** Suffix the claim rename appends, so a claimed task no longer matches `task-*.md`. */
+export const CLAIM_SUFFIX = '.running'
+
+/** The two behaviours a task may ask for. */
+export const TASK_MODES = ['read-only', 'edit'] as const
+
+/** One requested task behaviour. */
+export type TaskMode = typeof TASK_MODES[number]
+
+/** The three states a completed task reports. */
+export const RESULT_STATUSES = ['done', 'error', 'timeout'] as const
+
+/** One reported task state. */
+export type ResultStatus = typeof RESULT_STATUSES[number]
+
+/**
+ * Characters a task id may contain.
+ *
+ * The id becomes part of two file names, so it is restricted to characters that
+ * are portable across filesystems and never spell a traversal. Leading `.` is
+ * excluded so an id can never produce a hidden file.
+ */
+const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+
+/**
+ * Test whether one string can be used as a task id.
+ * @param id - candidate id, without the `task-` prefix or `.md` suffix.
+ * @returns whether the id is usable as a file-name fragment.
+ */
+export function isTaskId(id: string): boolean {
+  return TASK_ID_PATTERN.test(id) && !id.endsWith('.tmp') && !id.endsWith(CLAIM_SUFFIX)
+}
+
+/**
+ * Build the file name a task arrives under.
+ * @param id - task id.
+ * @returns the file name inside the inbox directory.
+ */
+export function taskFileName(id: string): string {
+  return `${TASK_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a result is published under.
+ * @param id - task id.
+ * @returns the file name inside the inbox directory.
+ */
+export function resultFileName(id: string): string {
+  return `${RESULT_PREFIX}${id}.md`
+}
+
+/**
+ * Build the intermediate name an atomic publish writes first.
+ * @param name - final file name.
+ * @returns the `.tmp` name readers ignore.
+ */
+export function temporaryFileName(name: string): string {
+  return name.endsWith('.md') ? `${name.slice(0, -3)}.tmp.md` : `${name}.tmp`
+}
+
+/** One task parsed out of a task file. */
+export interface InboxTask {
+  /** Task identity, from the file name and confirmed by `task_id`. */
+  readonly id: string
+  /** Absolute directory the work happens in; the sandbox boundary of the worker session. */
+  readonly cwd: string
+  /** Exact session to run in, or empty to create a new one. */
+  readonly sessionId: string
+  /** Requested behaviour, carried into the prompt. */
+  readonly mode: TaskMode
+  /** Wall clock the task may run for, in seconds. */
+  readonly timeoutSec: number
+  /** Markdown body, already trimmed. */
+  readonly body: string
+}
+
+/** Why a task file could not be accepted. */
+export interface TaskParseFailure {
+  readonly ok: false
+  /** Actionable explanation, written into the matching result file. */
+  readonly error: string
+}
+
+/** A parsed task or the reason it was rejected. */
+export type TaskParseResult = { readonly ok: true; readonly task: InboxTask } | TaskParseFailure
+
+/** One result written back for a task. */
+export interface InboxResult {
+  /** Task the result answers. */
+  readonly taskId: string
+  /** Terminal state. */
+  readonly status: ResultStatus
+  /** Session that ran the task, or empty when none was started. */
+  readonly sessionId: string
+  /** Directory the task named, echoed so the upstream need not re-read the task file. */
+  readonly cwd: string
+  /** Wall clock the attempt took. */
+  readonly durationSec: number
+  /** Why the attempt failed; present exactly for `error` and `timeout`. */
+  readonly error?: string
+  /** Model summary, already truncated to the configured budget. */
+  readonly body: string
+}
+
+/** One frontmatter block and the body that follows it. */
+interface FrontmatterBlock {
+  readonly fields: ReadonlyMap<string, string>
+  readonly body: string
+}
+
+/** Rejection with a message, used while parsing. */
+function reject(message: string): TaskParseFailure {
+  return { ok: false, error: message }
+}
+
+/**
+ * Split a leading frontmatter block from its body.
+ *
+ * Only the flat `key: value` subset this protocol uses is accepted. A line
+ * without a colon is rejected rather than skipped: a silently dropped `cwd`
+ * line would run the task in the wrong directory, which is worse than refusing
+ * the task.
+ * @param source - complete file contents.
+ * @returns the fields and body, or a failure message.
+ */
+export function splitFrontmatter(source: string): FrontmatterBlock | TaskParseFailure {
+  const text = source.startsWith('\uFEFF') ? source.slice(1) : source
+  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/u.exec(text)
+  if (match === null) {
+    return reject('task file must start with a YAML frontmatter block delimited by "---" lines')
+  }
+  const fields = new Map<string, string>()
+  for (const line of (match[1] ?? '').split(/\r?\n/u)) {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    const colon = trimmed.indexOf(':')
+    if (colon <= 0) return reject(`frontmatter line is not "key: value": ${JSON.stringify(trimmed)}`)
+    const key = trimmed.slice(0, colon).trim()
+    fields.set(key, unquote(trimmed.slice(colon + 1).trim()))
+  }
+  return { fields, body: text.slice(match[0].length) }
+}
+
+/**
+ * Remove one layer of matching quotes from a scalar.
+ *
+ * A double-quoted scalar is read as a JSON string literal, because that is how
+ * this plugin writes one: a value containing a quote, backslash, or newline must
+ * read back unchanged, and stripping the delimiters alone would leave the
+ * escapes in place.
+ * @param value - raw scalar as written.
+ * @returns the unquoted value.
+ */
+function unquote(value: string): string {
+  if (value.length < 2) return value
+  const quote = value[0]
+  if (quote !== '"' && quote !== "'") return value
+  if (value.at(-1) !== quote) return value
+  if (quote === '"') {
+    try {
+      const parsed: unknown = JSON.parse(value)
+      if (typeof parsed === 'string') return parsed
+    } catch {
+      // Not a JSON string literal — a hand-written value with an unescaped
+      // quote inside it. The delimiters are still the producer's intent, so the
+      // fallback below reads it the lenient way instead of refusing the task.
+    }
+  }
+  return value.slice(1, -1)
+}
+
+/**
+ * Read a non-negative integer from a frontmatter scalar.
+ * @param raw - scalar as written.
+ * @returns the number, or `undefined` when it is not a non-negative integer.
+ */
+function nonNegativeInteger(raw: string): number | undefined {
+  if (!/^\d+$/u.test(raw)) return undefined
+  const value = Number(raw)
+  return Number.isSafeInteger(value) ? value : undefined
+}
+
+/**
+ * Parse one task file into the work order it describes.
+ *
+ * `cwd` and a non-empty body are required; `mode` defaults to `read-only` so a
+ * producer that forgets the field gets the behaviour that cannot damage a tree.
+ * Unknown keys are ignored, so a newer upstream may add its own metadata.
+ * @param id - task id derived from the file name.
+ * @param source - complete task file contents.
+ * @param defaults - fallbacks a task file may omit.
+ * @param defaults.timeoutSec - wall clock used when `timeout_sec` is absent or zero.
+ * @returns the task, or the reason the file was refused.
+ */
+export function parseTask(
+  id: string,
+  source: string,
+  defaults: { readonly timeoutSec: number },
+): TaskParseResult {
+  if (!isTaskId(id)) return reject(`task file name does not encode a usable task id: ${JSON.stringify(id)}`)
+  const block = splitFrontmatter(source)
+  if ('ok' in block) return block
+
+  const declared = block.fields.get('task_id')
+  if (declared !== undefined && declared !== '' && declared !== id) {
+    return reject(`frontmatter task_id ${JSON.stringify(declared)} does not match file name id ${JSON.stringify(id)}`)
+  }
+
+  const cwd = block.fields.get('cwd')
+  if (cwd === undefined || cwd === '') return reject('frontmatter cwd is required')
+  if (cwd.includes('\0')) return reject('frontmatter cwd must not contain NUL')
+  if (!isAbsolute(cwd)) return reject(`frontmatter cwd must be absolute, got ${JSON.stringify(cwd)}`)
+
+  const sessionId = (block.fields.get('session_id') ?? '').trim()
+  if (/\s/u.test(sessionId)) return reject('frontmatter session_id must not contain whitespace')
+
+  const modeRaw = (block.fields.get('mode') ?? 'read-only').trim()
+  const mode = TASK_MODES.find(candidate => candidate === modeRaw)
+  if (mode === undefined) {
+    return reject(`frontmatter mode must be one of ${TASK_MODES.join(' | ')}, got ${JSON.stringify(modeRaw)}`)
+  }
+
+  const timeoutRaw = block.fields.get('timeout_sec')
+  let timeoutSec = defaults.timeoutSec
+  if (timeoutRaw !== undefined && timeoutRaw !== '') {
+    const parsed = nonNegativeInteger(timeoutRaw)
+    if (parsed === undefined) return reject(`frontmatter timeout_sec must be a whole number of seconds, got ${JSON.stringify(timeoutRaw)}`)
+    if (parsed > 0) timeoutSec = parsed
+  }
+
+  const body = block.body.trim()
+  if (body === '') return reject('task body is empty; put the work order below the frontmatter block')
+
+  return { ok: true, task: { id, cwd, sessionId, mode, timeoutSec, body } }
+}
+
+/**
+ * Quote one frontmatter scalar.
+ *
+ * JSON string escaping is a subset of the YAML double-quoted form, so a value
+ * containing a quote, backslash, or newline still reads back unchanged.
+ * @param value - scalar to write.
+ * @returns the quoted scalar.
+ */
+function quote(value: string): string {
+  return JSON.stringify(value)
+}
+
+/**
+ * Format one result file.
+ *
+ * Every result repeats the session identity and the directory the task named:
+ * the upstream stores one `session_id` and reuses it on the next task to keep a
+ * conversation going, and it never has to re-open the task file it may already
+ * have archived.
+ * @param result - the completed attempt.
+ * @returns complete file contents, newline-terminated.
+ */
+export function formatResult(result: InboxResult): string {
+  const lines = [
+    '---',
+    `task_id: ${quote(result.taskId)}`,
+    `status: ${quote(result.status)}`,
+    `session_id: ${quote(result.sessionId)}`,
+    `cwd: ${quote(result.cwd)}`,
+    `duration_sec: ${String(result.durationSec)}`,
+    ...(result.error === undefined ? [] : [`error: ${quote(result.error)}`]),
+    '---',
+    '',
+    result.body.trim(),
+    '',
+  ]
+  return lines.join('\n')
+}
+
+/**
+ * Cut model output down to the budget a result file is allowed.
+ * @param text - complete model output.
+ * @param maxChars - configured budget.
+ * @returns the text, or its head plus a marker naming what was removed.
+ */
+export function truncateResult(text: string, maxChars: number): string {
+  return truncateText(text, maxChars, '\n\n[truncated: {removed} characters omitted by dsh-task-inbox; raise maxResultChars to keep more]')
+}

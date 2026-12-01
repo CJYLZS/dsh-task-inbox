@@ -1,0 +1,22 @@
+# dsh-task-inbox bundle patch: one row, no official row takeover.
+#
+# The plugin adds one slash command (`/inbox`) and owns one directory watcher.
+# It registers no tool name and replaces no existing row, so a profile can add
+# it alongside any other plugin.
+#
+# `inboxDir` empty means "not watching until `/inbox on <dir>`". Naming an
+# absolute directory here starts the watcher at load instead, which is what a
+# deployment that always serves one upstream agent wants.
+- insert:
+    - id: task-inbox
+      name: 'dsh-task-inbox'
+      config:
+        # Absolute directory the upstream agent writes task files into.
+        inboxDir: ''
+        # Per-task wall clock when a task file omits `timeout_sec`.
+        defaultTimeoutSec: 300
+        # Model output kept in the result file; longer output is truncated.
+        maxResultChars: 20000
+        # Fallback directory scan interval, in milliseconds. `fs.watch` is the
+        # fast path; this catches events the platform backend drops.
+        sweepIntervalMs: 1000

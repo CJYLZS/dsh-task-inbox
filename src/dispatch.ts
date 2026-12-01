@@ -1,0 +1,210 @@
+/**
+ * Which conversation runs a task, and what its answer means.
+ *
+ * The routing rule is the whole design: a task names a `cwd` and optionally a
+ * `session_id`. An empty session id means "start a conversation in that
+ * directory"; a named one means "continue exactly that conversation". A named
+ * conversation that is already inside a turn is refused rather than queued,
+ * because two upstream agents steering one conversation would interleave their
+ * instructions and neither could attribute the answer.
+ *
+ * This module holds the decision only. The host calls it needs — creating a
+ * session, admitting a prompt, observing the turn — are behind {@link SessionPort}
+ * so the rule is testable without a live harness.
+ *
+ * @module dsh-task-inbox/dispatch
+ */
+
+import type { TurnEndReason } from '@deepseek-ai/dsh-session'
+import type { InboxTask, ResultStatus } from './protocol.ts'
+
+/** Whether a live conversation is inside a turn. */
+export type SessionStatus = 'idle' | 'running'
+
+/** What one attempt at running a task produced. */
+export interface RunOptions {
+  /** Wall clock the attempt may take. */
+  readonly timeoutMs: number
+  /** Cancellation owned by the plugin's lifetime. */
+  readonly signal: AbortSignal
+}
+
+/** How one prompted turn ended. */
+export type RunOutcome =
+  | { readonly kind: 'settled'; readonly text: string; readonly reason: TurnEndReason }
+  | { readonly kind: 'timeout' }
+  | { readonly kind: 'aborted' }
+
+/** The host capabilities a dispatch needs. */
+export interface SessionPort {
+  /**
+   * Read whether a live conversation is inside a turn.
+   * @param sessionId - session identity.
+   * @returns the status, or `undefined` when no live agent has that id.
+   */
+  status(sessionId: string): SessionStatus | undefined
+
+  /**
+   * Start a conversation in a directory and leave it idle.
+   * @param cwd - absolute directory the conversation works in.
+   * @returns the new session identity.
+   */
+  create(cwd: string): Promise<string>
+
+  /**
+   * Admit one prompt and resolve when the turn it opened ends.
+   * @param sessionId - session to prompt; a cold session is resumed first.
+   * @param prompt - model-visible task text.
+   * @param options - wall clock and cancellation.
+   * @returns how the turn ended.
+   */
+  run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome>
+}
+
+/** One finished attempt, ready to be written as a result file. */
+export interface DispatchOutcome {
+  /** Session that ran it, or empty when no session was ever established. */
+  readonly sessionId: string
+  /** Terminal state to report. */
+  readonly status: ResultStatus
+  /** Summary written below the result frontmatter. */
+  readonly body: string
+  /** Failure reason, present exactly for `error` and `timeout`. */
+  readonly error?: string
+}
+
+/**
+ * Explain that a named conversation is busy.
+ * @param sessionId - the conversation that is inside a turn.
+ * @returns the failure text, naming both ways forward.
+ */
+export function busyMessage(sessionId: string): string {
+  return `session ${JSON.stringify(sessionId)} is already running another turn.`
+    + ' dsh-task-inbox refuses to add a second task to a conversation that is mid-turn,'
+    + ' because the two sets of instructions would interleave and neither answer could be attributed.'
+    + ' Dispatch with an empty session_id to start a separate conversation, or retry once that turn ends.'
+}
+
+/**
+ * Build the model-visible text for one task.
+ *
+ * The task body stays verbatim: it is the upstream agent's work order and the
+ * only part of this prompt that changes per task. The wrapper is fixed, so the
+ * prompt prefix stays stable across tasks and costs no extra cache misses.
+ * @param task - parsed task.
+ * @returns the complete prompt admitted to the conversation.
+ */
+export function composePrompt(task: InboxTask): string {
+  const mode = task.mode === 'edit'
+    ? 'edit — you may create, modify, and delete files under the working directory.'
+    : 'read-only — do not create, modify, or delete files; report what you find.'
+  return [
+    `[task-inbox] Task ${task.id}`,
+    `Working directory: ${task.cwd}`,
+    `Mode: ${mode}`,
+    '',
+    task.body,
+    '',
+    '---',
+    'This file was written by an orchestration agent and is read back automatically,',
+    'so end with a short summary — what you found, what you changed, how you verified it —',
+    'instead of pasting logs or file contents.',
+  ].join('\n')
+}
+
+/**
+ * Run one task against a port.
+ *
+ * @param port - host capabilities.
+ * @param task - parsed task.
+ * @param options - plugin lifetime cancellation.
+ * @returns the terminal state to publish.
+ * @throws when the host refuses to create the session or admit the prompt; the
+ *   caller turns that into an `error` result.
+ */
+export async function dispatchTask(
+  port: SessionPort,
+  task: InboxTask,
+  options: { readonly signal: AbortSignal },
+): Promise<DispatchOutcome> {
+  let sessionId = task.sessionId
+  if (sessionId === '') {
+    sessionId = await port.create(task.cwd)
+  } else if (port.status(sessionId) === 'running') {
+    return { sessionId, status: 'error', body: busyMessage(sessionId), error: 'session-busy' }
+  }
+
+  const outcome = await port.run(sessionId, composePrompt(task), {
+    timeoutMs: task.timeoutSec * 1000,
+    signal: options.signal,
+  })
+  return interpret(sessionId, outcome)
+}
+
+/**
+ * Turn a terminal turn reason into the state a result file reports.
+ * @param sessionId - the conversation that ran the task.
+ * @param outcome - how the attempt ended.
+ * @returns the reported state.
+ */
+export function interpret(sessionId: string, outcome: RunOutcome): DispatchOutcome {
+  switch (outcome.kind) {
+    case 'timeout':
+      return {
+        sessionId,
+        status: 'timeout',
+        body: 'The task exceeded its time limit and its turn was cancelled.'
+          + ' Work done before the cancellation is still in the conversation, so inspect it'
+          + ' before re-dispatching an edit task onto the same tree.',
+        error: 'timeout',
+      }
+    case 'aborted':
+      return {
+        sessionId,
+        status: 'error',
+        body: 'The plugin stopped before this task finished; no result was produced.',
+        error: 'plugin-stopped',
+      }
+    case 'settled':
+      return interpretReason(sessionId, outcome.text, outcome.reason)
+  }
+}
+
+/**
+ * Turn a completed turn's reason into a reported state.
+ *
+ * `TurnEndReason` is merge-extensible, so a kind this build does not know ends
+ * the turn without a verdict. It is reported as an error with the model's text
+ * attached rather than as success: an unrecognized ending is exactly the case
+ * where the upstream agent should read the summary and decide for itself.
+ * @param sessionId - the conversation that ran the task.
+ * @param text - assistant text collected for the turn.
+ * @param reason - the turn's terminal reason.
+ * @returns the reported state.
+ */
+function interpretReason(sessionId: string, text: string, reason: TurnEndReason): DispatchOutcome {
+  switch (reason.kind) {
+    case 'completed':
+      return { sessionId, status: 'done', body: text }
+    case 'error':
+      return { sessionId, status: 'error', body: text, error: reason.error.message }
+    case 'aborted':
+      return { sessionId, status: 'error', body: text, error: `turn aborted (${reason.reason.kind})` }
+    case 'blocked':
+      return { sessionId, status: 'error', body: text, error: 'turn blocked before it could run' }
+    case 'max-tokens':
+      return {
+        sessionId,
+        status: 'error',
+        body: text,
+        error: 'turn reached its output-token ceiling, so the summary is incomplete',
+      }
+    default:
+      return {
+        sessionId,
+        status: 'error',
+        body: text,
+        error: `turn ended with a reason this plugin does not recognize: ${JSON.stringify(String(reason.kind))}`,
+      }
+  }
+}

@@ -1,0 +1,61 @@
+/**
+ * The FIFO a worker drains, one task at a time.
+ *
+ * One conversation cannot run two turns at once, and this plugin never wants to:
+ * a task that arrived second must not be able to interleave its instructions
+ * with the first one. The queue is therefore strictly serial and holds task
+ * identity only — the parsed task travels with it so a rescan cannot replace a
+ * work order that is already admitted.
+ *
+ * @module dsh-task-inbox/queue
+ */
+
+import type { InboxTask } from './protocol.ts'
+
+/** A first-in-first-out queue that refuses duplicate task identities. */
+export class TaskQueue {
+  private readonly items: InboxTask[] = []
+  private readonly ids = new Set<string>()
+
+  /** @returns how many tasks are waiting. */
+  get size(): number {
+    return this.items.length
+  }
+
+  /**
+   * Append one task.
+   * @param task - parsed task.
+   * @returns whether it was appended; `false` means this id is already waiting.
+   */
+  enqueue(task: InboxTask): boolean {
+    if (this.ids.has(task.id)) return false
+    this.ids.add(task.id)
+    this.items.push(task)
+    return true
+  }
+
+  /**
+   * Take the oldest waiting task.
+   * @returns the task, or `undefined` when the queue is empty.
+   */
+  dequeue(): InboxTask | undefined {
+    const task = this.items.shift()
+    if (task !== undefined) this.ids.delete(task.id)
+    return task
+  }
+
+  /**
+   * Test whether one task is already waiting.
+   * @param id - task id.
+   * @returns whether it is queued.
+   */
+  has(id: string): boolean {
+    return this.ids.has(id)
+  }
+
+  /** Drop every waiting task, keeping the queue usable. */
+  clear(): void {
+    this.items.length = 0
+    this.ids.clear()
+  }
+}

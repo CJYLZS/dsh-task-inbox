@@ -1,0 +1,7 @@
+# Standalone workspace boundary: pnpm stops its upward workspace search here,
+# so the plugin is managed independently of the dsh checkout it lives inside.
+packages:
+  - .
+
+# Keep the store inside the project (no writes outside the plugin directory).
+storeDir: .pnpm-store

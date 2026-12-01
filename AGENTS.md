@@ -1,0 +1,54 @@
+# AGENTS.md — dsh-task-inbox
+
+本目录是 harness 仓库之外的外部 dsh 插件：harness 的 `.gitignore` 忽略 `lib/`，所以本目录**自己是一个 git 仓库**，构建产物 `lib/` 随仓库提交（安装时无需构建）。本文件只约束在 `lib/dsh-task-inbox/` 里的工作。
+
+## 改动之后的最小集合
+
+`pnpm run typecheck && pnpm test && pnpm run build`——最后一步不能省，`lib/` 是提交进仓库的产物，不重新构建就会让仓库里的产物与源码不一致。
+
+## 目标版本与依赖纪律
+
+- 按 **0.2.2-rc.5** 开发与实测（`C:\Users\rookie\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 的 `desktopVersion` 就是这个值）；peer 只写地板 `>=0.2.2-rc.1`，dev 依赖精确钉版本。
+- **不要用 WSL 里的 `~/.dsh` 判断宿主版本。** WSL 的 `~` 是 `/home/<user>`，那里可能躺着一套更旧的 dsh；Windows 宿主的 profile 与运行时在 `C:\Users\<user>\.dsh`。判版本读 `dsh-runtimes/*/runtime.json`，不要读 `~/.dsh/profiles/node_modules`。
+- **运行时只允许 import 一个 `@deepseek-ai/*` 包：`@deepseek-ai/schemastery`**（`Config` schema）。其余一律 type-only：`dsh-agent` / `dsh-commands` / `dsh-session` / `dsh-api-session-controller` 都带进程级模块状态，第二份副本是首次调用才炸的静默故障。构建后 `lib/index.js` 的 import 列表只有 `@deepseek-ai/schemastery` 和 `node:*`，改动后对一眼。
+
+## 协议纪律（上游也读这些）
+
+- **文件协议不是可配置项。** 文件名、frontmatter 键、原子写规则写在 `src/protocol.ts`，上游 agent 按它读；`Config` 只放部署选择（目录、超时、结果上限、扫描间隔）。
+- **`cwd` 必填且必须是绝对路径。** 它同时是路由键和沙箱边界：会话的 `workspace-write` 范围是创建时的 `header.cwd`，改 `working-directory` 不会移动这条边界，所以把任务派给 cwd 不匹配的会话必然写到一半失败。
+- **认领靠一次 rename**（`task-<id>.md` → `task-<id>.md.running`），这是跨进程唯一的互斥点。不要改成"读文件 + 内存标记"，那会让两个 DSH 进程同时跑一个任务。
+- **结果必须原子发布**：先写 `.tmp` 再 rename，rename 带 1~3 次短重试（Windows 上杀毒/索引器会短暂占用目标）。
+- **重启不重跑。** 残留的 `.running` 写成 `error` 结果并删除认领文件，不恢复成 `task-*.md`：在半改完的树上重跑 edit 任务，比要求上游重新派单更糟。
+- **`mode` 是提示词约定，不是沙箱。** 不要在文档或注释里说它会阻止写入；真正拦写的是会话自己的 sandbox mode。
+
+## 调度纪律
+
+- **串行是设计，不是限制。** 一个对话不能同时跑两个回合；队列严格 FIFO 且拒绝重复 id。
+- **忙就拒绝，不排队。** 指名会话 `status === 'running'` 时立刻回 `error`：两个上游往同一会话塞指令会互相插队，回答无法归属。这是用户明确要的语义，不要改成"等它空闲再塞"。
+- **回合归属靠"订阅在投递之前"。** `session/event` 的监听必须在 `prompt()` 之前装上，然后取之后的第一个 `turn/start` 作为本次回合；事后读日志需要一条本插件不拥有的 durable cut。
+- **结算幂等。** 超时、取消、`turn/end` 三条路径都可能先到，`finish()` 只允许结算一次，并且要同时摘掉监听、定时器与 abort 回调。
+- **未知的 `TurnEndReason` 按 `error` 报**，不按 `done`：`TurnEndReasonMap` 是 merge-extensible 的，认不出的终止原因正是上游应该自己看一眼摘要的时候。
+- **每个任务都要有上限并观察取消。** `timeout_sec` 到点先 `agent.cancel({kind:'hook'})` 再回 `timeout`；插件卸载时用同一个 lifetime `AbortSignal` 取消在跑的回合。
+
+## 宿主能力
+
+- **建会话/投提示一律走 `ctx.sessionController`**（`create` / `prompt`），那是 GUI 自己在用的路径，会带上 preset、模型路由与工作区记账；自己拼 `ctx.agents.create` 会造出没有工具的会话。它随 web/desktop bundle 安装，因此**不做硬注入**：`ctx.get('sessionController')` 取不到时，把这一单写成 `error` 结果，而不是让插件加载失败。
+- **新会话必须挂到任务 cwd 对应的工作区**（`ctx.get('workspaceRegistry').create(cwd)` 是"创建或复用"，先 `mkdir` 满足它要求目录已存在）。不挂的会话落在 GUI 的「未分组」里，用户看不到也接管不了——那正好抹掉"DSH 作为 Worker 可被观察"的全部意义。没有 workspaceRegistry 的组成才退回 `create({ cwd })`。
+- **`commands` 与 `agents` 是硬注入。** 没有命令注册表就没人能开关监听器，加载一个惰性插件比加载失败更糟。
+- **注册一律进 `ctx.effect`。** `ctx.commands.register(...)` 的 disposer 与 watcher 的停止函数都必须挂在 effect 上，否则第二次 `apply()`（HMR、重载、`replace`）会现形。
+
+## 测试
+
+- `pnpm test` 就是 `node --test "test/**/*.test.ts"`：Node 24 原生剥离类型，**不要引入 tsx**；插件代码里不要用 `enum`、参数属性（`constructor(readonly x)`）这类不可擦除语法——它们会让测试以 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` 直接挂掉，而 `tsc` 完全看不出来。
+- 决策（路由、忙拒绝、终止原因映射、截断）用假 `SessionPort` 覆盖；目录行为（认领、扫描过滤、原子发布）用真实临时目录覆盖。只有"宿主真的这样装配"（命令出现在 UI 里、prompt 真的进了会话、回合真的收敛）才留给真机验证。
+- 测试文件结束后必须 `service.stop()`，否则 watcher 与定时器会留在事件循环里。
+
+## 真机验证（隔离在 `D:\dsh-verify\`）
+
+- **不要动 `C:\Users\<user>\.dsh`**（用户的 desktop profile 与全部会话都在里面）。每次验证用独立 `DSH_HOME`，起服务前先断言它落在 `D:\dsh-verify\` 之下。
+- 隔离 Web profile 必须自带 provider patch（只复制凭据不够，模型目录会是空的），并且用高位端口；服务是常驻进程，`run_in_background` + 重定向日志，不要对启动它的 job 用 `wait: true`。
+- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对。
+
+## 搜索
+
+- 搜索一律用 `rg -n`，从**尽可能窄**的路径起步（先包、再子目录、再具体文件），不要从仓库根开始扫。
