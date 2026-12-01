@@ -25,7 +25,14 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/t
 // Type-only: merges `workspaceRegistry` into Context. Resolved at call time so a
 // composition without workspaces keeps working.
 import type {} from '@deepseek-ai/dsh-workspace'
-import type { RunOptions, RunOutcome, SessionPort, SessionStatus } from './dispatch.ts'
+import {
+  CANCELLED_ABORT,
+  type AbortCause,
+  type RunOptions,
+  type RunOutcome,
+  type SessionPort,
+  type SessionStatus,
+} from './dispatch.ts'
 import { joinParagraphs } from './text.ts'
 
 /** Failure text for a composition that mounts no session controller. */
@@ -133,8 +140,12 @@ async function runTurn(
   timer.unref()
 
   const onAbort = (): void => {
-    cancelRunningTurn(ctx, target, 'plugin stopped')
-    finish({ kind: 'aborted' })
+    // The abort reason is the only thing the caller can tell us about why this
+    // attempt is over, and the two cases read differently in the result file:
+    // one asks the upstream to dispatch again, the other says it already decided.
+    const cause: AbortCause = options.signal.reason === CANCELLED_ABORT ? 'cancelled' : 'plugin-stopped'
+    cancelRunningTurn(ctx, target, cause === 'cancelled' ? 'cancelled by the upstream agent' : 'plugin stopped')
+    finish({ kind: 'aborted', cause })
   }
 
   /** Report one outcome at most once and release every listener. */

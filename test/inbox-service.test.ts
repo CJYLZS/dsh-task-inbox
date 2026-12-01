@@ -3,13 +3,14 @@
  * up, what it refuses, and what it leaves behind for the upstream agent.
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { InboxService, answerBoundMs } from '../src/inbox-service.ts'
 import type { InboxConfig } from '../src/config.ts'
-import type { RunOutcome, SessionPort, SessionStatus } from '../src/dispatch.ts'
+import { CANCELLED_ABORT } from '../src/dispatch.ts'
+import type { RunOutcome, RunOptions, SessionPort, SessionStatus } from '../src/dispatch.ts'
 import { formatResult, splitFrontmatter } from '../src/protocol.ts'
 
 /** Directories this test created, removed when it finishes. */
@@ -20,7 +21,14 @@ after(async () => {
 })
 
 /** Default configuration for these tests. */
-const CONFIG: InboxConfig = { inboxDir: '', defaultTimeoutSec: 60, maxResultChars: 2000, sweepIntervalMs: 60_000 }
+const CONFIG: InboxConfig = {
+  inboxDir: '',
+  autoWatch: false,
+  archiveAfterHours: 0,
+  defaultTimeoutSec: 60,
+  maxResultChars: 2000,
+  sweepIntervalMs: 60_000,
+}
 
 /** A port whose answers each test controls. */
 class FakePort implements SessionPort {
@@ -52,13 +60,27 @@ class FakePort implements SessionPort {
   /**
    * @param sessionId - session prompted.
    * @param prompt - model-visible text.
-   * @returns the outcome this fake was told to report.
+   * @param options - wall clock and cancellation.
+   * @returns the outcome this fake was told to report, or how the attempt was
+   *   abandoned if the worker gave up on it first.
    */
-  async run(sessionId: string, prompt: string): Promise<RunOutcome> {
+  async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt })
     if (this.failWith !== undefined) throw this.failWith
-    if (this.gate !== undefined) return this.gate
-    return this.outcome
+    if (this.gate === undefined) return this.outcome
+    // A held turn ends when the worker stops waiting for it, reported the way
+    // the real port reports it: the abort reason says which of the two it was.
+    const abandoned = new Promise<RunOutcome>((resolve) => {
+      const stop = (): void => {
+        resolve({
+          kind: 'aborted',
+          cause: options.signal.reason === CANCELLED_ABORT ? 'cancelled' : 'plugin-stopped',
+        })
+      }
+      if (options.signal.aborted) stop()
+      else options.signal.addEventListener('abort', stop, { once: true })
+    })
+    return Promise.race([this.gate, abandoned])
   }
 }
 
@@ -419,4 +441,153 @@ test('a query that already has an answer is not answered again', async () => {
 test('the answer bound covers one scan, its debounce, and the publish retries', () => {
   assert.equal(answerBoundMs(1000), 1150)
   assert.ok(answerBoundMs(5000) > answerBoundMs(1000))
+})
+
+test('a cancel for a queued task reports it and never runs it', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'cancel-c1.md'), '---\ntarget: "2"\nreason: "superseded by user"\n---\n')
+  const ack = await waitForFile(join(dir, 'cancel-ack-c1.md'))
+
+  const fields = fieldsOf(ack)
+  assert.equal(fields.get('ok'), 'true')
+  assert.equal(fields.get('target'), '2')
+  assert.equal(fields.get('worst_case_ms'), String(answerBoundMs(CONFIG.sweepIntervalMs)))
+  assert.deepEqual(bodyOf(ack), { outcome: 'cancelled_queued' })
+
+  // The result arrives without the task ever reaching the port: a queued task
+  // that is cancelled is answered from the queue, not from a conversation.
+  const result = await waitForFile(join(dir, 'result-2.md'))
+  assert.equal(fieldsOf(result).get('status'), 'error')
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  assert.match(result, /before it started/u)
+  assert.equal(port.prompts.length, 1)
+  assert.equal(service.status().cancels, 1)
+
+  held.resolve({ kind: 'settled', text: 'All done.', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-1.md'))
+  await service.stop()
+})
+
+test('a cancel that arrives with its task in the same scan wins the claim', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-t.md'), '---\ncwd: "d:/code/p"\nmode: "edit"\n---\n\nDo it.\n')
+  await writeFile(join(dir, 'cancel-c7.md'), '---\ntarget: "t"\n---\n')
+  const port = new FakePort()
+  const service = await worker(dir, port)
+
+  // Cancels are acted on before the scan admits work, so a task written but not
+  // yet claimed is still cancellable — and its result can echo what it named.
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'cancel-ack-c7.md'))), {
+    outcome: 'cancelled_queued',
+  })
+  const result = await waitForFile(join(dir, 'result-t.md'))
+  assert.equal(fieldsOf(result).get('status'), 'error')
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  assert.equal(fieldsOf(result).get('cwd'), 'd:/code/p')
+  assert.deepEqual(port.prompts, [])
+  await service.stop()
+})
+
+test('a cancel for the running task stops its turn and says so', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-r.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'cancel-c2.md'), '---\ntarget: "r"\n---\n')
+  // The acknowledgement is published within one scan even though the turn has
+  // not unwound yet: the upstream asked to stop, not to be told when it stopped.
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'cancel-ack-c2.md'))), {
+    outcome: 'cancelling_running',
+  })
+
+  const result = await waitForFile(join(dir, 'result-r.md'))
+  assert.equal(fieldsOf(result).get('status'), 'error')
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  assert.match(result, /cancelled this task while it was running/u)
+  await waitUntil(() => service.status().running === undefined)
+  await service.stop()
+})
+
+test('a cancel for a task that already finished leaves its result alone', async () => {
+  const dir = await inbox()
+  const service = await worker(dir, new FakePort())
+  await writeFile(join(dir, 'result-done.md'), 'previous answer')
+  await writeFile(join(dir, 'cancel-c3.md'), '---\ntarget: "done"\n---\n')
+
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'cancel-ack-c3.md'))), {
+    outcome: 'already_finished',
+  })
+  assert.equal(await readFile(join(dir, 'result-done.md'), 'utf8'), 'previous answer')
+  await service.stop()
+})
+
+test('a cancel for an id this worker never saw is acknowledged as unknown', async () => {
+  const dir = await inbox()
+  const service = await worker(dir, new FakePort())
+  await writeFile(join(dir, 'cancel-c4.md'), '---\ntarget: "ghost"\n---\n')
+
+  const ack = await waitForFile(join(dir, 'cancel-ack-c4.md'))
+  assert.equal(fieldsOf(ack).get('ok'), 'true')
+  assert.deepEqual(bodyOf(ack), { outcome: 'unknown' })
+  await service.stop()
+})
+
+test('a cancel file that cannot be read is refused, not ignored', async () => {
+  const dir = await inbox()
+  const service = await worker(dir, new FakePort())
+  await writeFile(join(dir, 'cancel-c5.md'), '---\nreason: "no target here"\n---\n')
+
+  const ack = await waitForFile(join(dir, 'cancel-ack-c5.md'))
+  const fields = fieldsOf(ack)
+  assert.equal(fields.get('ok'), 'false')
+  assert.match(fields.get('error') ?? '', /target is required/u)
+  assert.deepEqual(bodyOf(ack), { outcome: 'unknown' })
+  assert.deepEqual(await readdir(dir), ['cancel-ack-c5.md'])
+  await service.stop()
+})
+
+test('a cancel that already has an acknowledgement is not acted on twice', async () => {
+  const dir = await inbox()
+  const service = await worker(dir, new FakePort())
+  await writeFile(join(dir, 'cancel-c6.md'), '---\ntarget: "ghost"\n---\n')
+  await writeFile(join(dir, 'cancel-ack-c6.md'), 'earlier acknowledgement')
+  await new Promise(resolve => setTimeout(resolve, 150))
+
+  assert.equal(await readFile(join(dir, 'cancel-ack-c6.md'), 'utf8'), 'earlier acknowledgement')
+  assert.equal(service.status().cancels, 0)
+  await service.stop()
+})
+
+test('archiving stays off unless a deployment asks for it', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'result-old.md'), 'x')
+  const old = new Date(Date.now() - 100 * 3_600_000)
+  await utimes(join(dir, 'result-old.md'), old, old)
+  let settings: InboxConfig = CONFIG
+  const service = new InboxService({
+    port: new FakePort(),
+    config: () => settings,
+    logger: { warn: message => { warnings.push(message) } },
+  })
+  await service.start(dir)
+
+  assert.equal(await service.archiveExpired(), 0)
+  assert.deepEqual(await readdir(dir), ['result-old.md'])
+
+  settings = { ...CONFIG, archiveAfterHours: 1 }
+  assert.equal(await service.archiveExpired(), 1)
+  assert.deepEqual(await readdir(dir), ['archive'])
+  await service.stop()
 })

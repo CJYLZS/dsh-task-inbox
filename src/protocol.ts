@@ -1,11 +1,14 @@
 /**
  * The file contract between an upstream agent and this plugin.
  *
- * One directory holds both directions and both channels: `task-<id>.md` written
- * by the upstream with `result-<id>.md` written here, and `query-<id>.md` written
- * by the upstream with `answer-<id>.md` written here. This module owns the names
- * and the task document; `query.ts` owns the query and answer documents. Every
- * rule here is read by the other side, so none of it is configurable.
+ * One directory holds both directions and three channels: `task-<id>.md`
+ * written by the upstream with `result-<id>.md` written here, `query-<id>.md`
+ * written by the upstream with `answer-<id>.md` written here, and
+ * `cancel-<id>.md` written by the upstream with `cancel-ack-<id>.md` written
+ * here. This module owns every name and the task document; `query.ts` owns the
+ * query and answer documents, `cancel.ts` the cancel and acknowledgement
+ * documents. Every rule here is read by the other side, so none of it is
+ * configurable.
  *
  * Two rules make concurrent readers safe. Writers publish by renaming a `.tmp`
  * file, and readers only accept a name that does not contain `.tmp`. And a worker
@@ -30,6 +33,31 @@ export const QUERY_PREFIX = 'query-'
 
 /** Prefix of an answer file name. */
 export const ANSWER_PREFIX = 'answer-'
+
+/** Prefix of a cancel request file name. */
+export const CANCEL_PREFIX = 'cancel-'
+
+/** Prefix of a cancel acknowledgement file name. */
+export const CANCEL_ACK_PREFIX = 'cancel-ack-'
+
+/**
+ * Prefix a cancel id may not use.
+ *
+ * A cancel id becomes `cancel-<id>.md`, so an id starting with `ack-` would
+ * produce exactly the name of another request's acknowledgement. Refusing the
+ * id is cheaper than teaching every reader to disambiguate the two names, and
+ * listing the cancel channel filters the same fragment out.
+ */
+export const RESERVED_CANCEL_ID_PREFIX = 'ack-'
+
+/**
+ * Subdirectory finished files are moved into.
+ *
+ * On the protocol side because both sides write it: the consumer archives what
+ * it has read, and this plugin archives what nobody has read by the configured
+ * age. Neither side may pick its own name for the same directory.
+ */
+export const ARCHIVE_DIR_NAME = 'archive'
 
 /** Suffix the claim rename appends, so a claimed file no longer matches its published name. */
 export const CLAIM_SUFFIX = '.running'
@@ -102,6 +130,24 @@ export function queryFileName(id: string): string {
  */
 export function answerFileName(id: string): string {
   return `${ANSWER_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a cancel request arrives under.
+ * @param id - cancel id.
+ * @returns the file name inside the inbox directory.
+ */
+export function cancelFileName(id: string): string {
+  return `${CANCEL_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a cancel acknowledgement is published under.
+ * @param id - cancel id.
+ * @returns the file name inside the inbox directory.
+ */
+export function cancelAckFileName(id: string): string {
+  return `${CANCEL_ACK_PREFIX}${id}.md`
 }
 
 /**

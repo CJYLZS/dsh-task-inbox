@@ -21,11 +21,43 @@ import type { InboxTask, ResultStatus } from './protocol.ts'
 /** Whether a live conversation is inside a turn. */
 export type SessionStatus = 'idle' | 'running'
 
+/**
+ * Why an attempt was abandoned before its turn ended.
+ *
+ * The two are separate outcomes, not one: a plugin that stops leaves work the
+ * upstream still wants and should re-dispatch, while a cancel is the upstream
+ * saying it no longer wants it. Reporting both as `aborted` would hide that.
+ */
+export const ABORT_CAUSES = ['plugin-stopped', 'cancelled'] as const
+
+/** One reason an attempt was abandoned. */
+export type AbortCause = typeof ABORT_CAUSES[number]
+
+/**
+ * Abort reason that marks the plugin stopping.
+ *
+ * Every other value — including an `AbortError` from an `abort()` with no
+ * argument — reads as this one, because a stop the port did not ask for is the
+ * safe interpretation: it asks the upstream to dispatch again.
+ */
+export const ABORT_PLUGIN_STOPPED: AbortCause = 'plugin-stopped'
+
+/**
+ * Abort reason that marks a cancelled task.
+ *
+ * The abort channel carries exactly one datum — the reason — so the port reads
+ * it to tell "the upstream no longer wants this" from "the plugin is stopping".
+ */
+export const CANCELLED_ABORT: AbortCause = 'cancelled'
+
 /** What one attempt at running a task produced. */
 export interface RunOptions {
   /** Wall clock the attempt may take. */
   readonly timeoutMs: number
-  /** Cancellation owned by the plugin's lifetime. */
+  /**
+   * Cancellation of this attempt, from either side: the task's own cancel, or
+   * the plugin's lifetime. The abort reason says which.
+   */
   readonly signal: AbortSignal
 }
 
@@ -33,7 +65,7 @@ export interface RunOptions {
 export type RunOutcome =
   | { readonly kind: 'settled'; readonly text: string; readonly reason: TurnEndReason }
   | { readonly kind: 'timeout' }
-  | { readonly kind: 'aborted' }
+  | { readonly kind: 'aborted'; readonly cause: AbortCause }
 
 /** The host capabilities a dispatch needs. */
 export interface SessionPort {
@@ -159,12 +191,22 @@ export function interpret(sessionId: string, outcome: RunOutcome): DispatchOutco
         error: 'timeout',
       }
     case 'aborted':
-      return {
-        sessionId,
-        status: 'error',
-        body: 'The plugin stopped before this task finished; no result was produced.',
-        error: 'plugin-stopped',
-      }
+      return outcome.cause === 'cancelled'
+        ? {
+          sessionId,
+          status: 'error',
+          body: 'The upstream agent cancelled this task while it was running. Its turn was stopped'
+            + ' where it stood, and files it had already changed were left as they are, so inspect'
+            + ' the tree before re-dispatching an edit task onto it.',
+          error: 'cancelled',
+        }
+        : {
+          sessionId,
+          status: 'error',
+          body: 'The plugin stopped before this task finished; no result was produced.'
+            + ' Dispatch it again once the inbox is watching.',
+          error: 'plugin-stopped',
+        }
     case 'settled':
       return interpretReason(sessionId, outcome.text, outcome.reason)
   }

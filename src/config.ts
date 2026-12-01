@@ -30,10 +30,18 @@ const INBOX_DIR_NAME = 'inbox'
  * rendezvous with an upstream agent, and that agent addresses one machine, not
  * one project. Tasks carry their own `cwd`, so nothing about the inbox's
  * location constrains where work happens.
- * @param env - environment to read `DSH_HOME` from.
- * @returns the absolute default inbox directory.
+ *
+ * The order — `DSH_INBOX_DIR`, then `$DSH_HOME/inbox`, then `~/.dsh/inbox` — is
+ * the one `skills/dsh-worker/scripts/dsh-inbox.mjs` resolves, so an operator who
+ * exports a variable once gets both sides of the protocol pointing at the same
+ * directory. A bare variable is used verbatim, like the client's `--dir`: this
+ * side never rewrites a path the other side composed.
+ * @param env - environment to read `DSH_INBOX_DIR` and `DSH_HOME` from.
+ * @returns the default inbox directory.
  */
 export function defaultInboxDir(env: NodeJS.ProcessEnv = process.env): string {
+  const named = env.DSH_INBOX_DIR?.trim()
+  if (named !== undefined && named !== '') return named
   const configured = env.DSH_HOME?.trim()
   const home = configured !== undefined && configured !== '' ? configured : join(homedir(), DSH_HOME_DIR_NAME)
   return join(home, INBOX_DIR_NAME)
@@ -41,8 +49,12 @@ export function defaultInboxDir(env: NodeJS.ProcessEnv = process.env): string {
 
 /** Resolved plugin configuration. */
 export interface InboxConfig {
-  /** Absolute inbox directory; empty means "not configured, wait for `/inbox on`". */
+  /** Configured inbox directory; empty means "none named", which `autoWatch` may still act on. */
   inboxDir: string
+  /** Watch the default inbox at load even though `inboxDir` names none. */
+  autoWatch: boolean
+  /** Move finished files into `archive/` once they are this many hours old; `0` disables. */
+  archiveAfterHours: number
   /** Wall clock one task may run when its file omits `timeout_sec`. */
   defaultTimeoutSec: number
   /** Model output kept in a result file; the remainder is cut with a marker. */
@@ -59,6 +71,8 @@ export interface InboxConfig {
  */
 export interface InboxConfigVolatile {
   inboxDir: Volatile<string>
+  autoWatch: Volatile<boolean>
+  archiveAfterHours: Volatile<number>
   defaultTimeoutSec: Volatile<number>
   maxResultChars: Volatile<number>
   sweepIntervalMs: Volatile<number>
@@ -78,6 +92,8 @@ export type InboxConfigInput = Omit<InboxConfig, keyof InboxConfigVolatile> & In
 export function plainConfig(config: InboxConfigInput): InboxConfig {
   return {
     inboxDir: config.inboxDir.get(),
+    autoWatch: config.autoWatch.get(),
+    archiveAfterHours: config.archiveAfterHours.get(),
     defaultTimeoutSec: config.defaultTimeoutSec.get(),
     maxResultChars: config.maxResultChars.get(),
     sweepIntervalMs: config.sweepIntervalMs.get(),
@@ -85,14 +101,42 @@ export function plainConfig(config: InboxConfigInput): InboxConfig {
 }
 
 /**
+ * Decide what to watch when the plugin loads.
+ *
+ * Three ways to ask for watching from the start: name a directory in
+ * `inboxDir`, set `autoWatch`, or export `DSH_INBOX_DIR`. All three resolve
+ * through {@link defaultInboxDir}, so the directory this side watches and the
+ * directory the client script writes into are the same by construction rather
+ * than by a second setting an operator has to keep in sync. A deployment that
+ * says none of them stays inert until `/inbox on`, which is what a harness that
+ * is not serving an upstream agent should do.
+ * @param settings - resolved configuration.
+ * @param env - environment to read `DSH_INBOX_DIR` from.
+ * @returns the directory to watch at load, or `undefined` to wait for a command.
+ */
+export function startupInboxDir(
+  settings: InboxConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (settings.inboxDir !== '') return settings.inboxDir
+  const named = env.DSH_INBOX_DIR?.trim()
+  if (settings.autoWatch || (named !== undefined && named !== '')) return defaultInboxDir(env)
+  return undefined
+}
+
+/**
  * Schema for {@link InboxConfigInput}.
  *
  * The defaults describe a plugin that watches nothing until it is told where:
  * an inbox directory that does not exist yet is not a deployment choice, so
- * naming one is what starts the watcher.
+ * naming one — or setting `autoWatch` or `DSH_INBOX_DIR` — is what starts the
+ * watcher. Archiving is off by default too: moving a file the upstream has not
+ * read yet is worse than a directory that grows.
  */
 export const Config = z.object({
   inboxDir: z.string().default('').volatile(),
+  autoWatch: z.boolean().default(false).volatile(),
+  archiveAfterHours: z.natural().default(0).volatile(),
   defaultTimeoutSec: z.natural().min(1).default(300).volatile(),
   maxResultChars: z.natural().min(1).default(20000).volatile(),
   sweepIntervalMs: z.natural().min(50).default(1000).volatile(),

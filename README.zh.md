@@ -45,10 +45,37 @@
 /inbox off                  # 停止；正在跑的回合会被取消
 ```
 
-`/inbox on` 不带路径时用配置里的 `inboxDir`，再缺省则退到 `<DSH_HOME>/inbox`。
+`/inbox on` 不带路径时依次取配置里的 `inboxDir`、`$DSH_INBOX_DIR`、`$DSH_HOME/inbox`、
+`~/.dsh/inbox`。
 
 同一时间只监听一个目录，开关是**进程级**而非会话级：收件箱是信箱，每个任务自己说明该由哪个
 会话执行。
+
+固定当 Worker 用的部署不该需要这条命令：`autoWatch: true` 或导出 `DSH_INBOX_DIR` 之后，watcher
+跟着插件一起起来，Harness 重启就是从断开处继续，上游根本感知不到进程换了一个。
+
+## 上游 Agent 接入（Skill）
+
+仓库自带一个跨 Agent 通用的 Skill 目录 `skills/dsh-worker/`（包含 `SKILL.md` 与零依赖 Node 22+
+客户端 `scripts/dsh-inbox.mjs`），让 Antigravity、Claude Code、Codex 等上游编排器无需手拼文件
+或循环轮询即可派单。
+
+将 `skills/dsh-worker/` 复制或软链接到对应工具的 skills 目录（例如 Antigravity 的
+`~/.gemini/config/skills/dsh-worker` 或项目内 `.agents/skills/dsh-worker`，Claude Code 的
+`~/.claude/skills/dsh-worker`），即可使用：
+
+```sh
+node skills/dsh-worker/scripts/dsh-inbox.mjs status
+node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
+  --cwd "/abs/path/to/repo" \
+  --mode read-only \
+  --body "梳理 auth token 刷新流程并汇报关键文件路径。"
+node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id>
+```
+
+`dsh-inbox.mjs` 按 `--dir` > `$DSH_INBOX_DIR` > `$DSH_HOME/inbox` > `~/.dsh/inbox` 解析收件箱目录。
+`dispatch` 默认先做一次 `status` 探活，未监听时立即失败（退出码 `2`）；退出码 `0` 表示任务
+`done`，`1` 表示 Worker 返回 `error` 或 `timeout`。
 
 ## 文件契约
 
@@ -157,6 +184,54 @@ worst_case_ms: 1150
 没加载，或者没在监听这个目录——再等也不会有。`/inbox status` 里的 `Query answer bound` 打印的
 是同一个数。
 
+### 取消文件（上游写）
+
+```markdown
+---
+cancel_id: "c-20261201-160500"
+target: "20261201-152001"
+reason: "计划变了"
+---
+
+不要了。
+```
+
+| 键 | 必填 | 含义 |
+| --- | --- | --- |
+| `cancel_id` | 否 | 存在时必须与文件名一致。 |
+| `target` | **是** | 要放弃的任务 id，排队中或正在跑都行。 |
+| `reason` | 否 | 留给事后看结果的人的说明。 |
+
+正文被忽略。和其它请求一样原子写（先写 `cancel-<id>.tmp.md` 再 rename）；回执在一次扫描内
+写出，期限与查询相同。取消是**唯一会改变 Worker 行为**的请求，所以它自成一条通道而不是第三种
+查询——查询"重复回答永远安全"这个承诺，只有在回答不带副作用时才成立。
+
+### 取消回执（本插件写）
+
+```markdown
+---
+cancel_id: "c-20261201-160500"
+target: "20261201-152001"
+ok: "true"
+worst_case_ms: 1150
+---
+
+{
+  "outcome": "cancelling_running"
+}
+```
+
+| `outcome` | 发生了什么 |
+| --- | --- |
+| `cancelled_queued` | 还没开始，也不会开始了。`result-<target>.md` 已经是 `error` / `cancelled`。 |
+| `cancelling_running` | 已经让它的回合停下。摘要随后走普通结果路径，写进 `result-<target>.md`，`error` 为 `"cancelled"`。 |
+| `already_finished` | 结果已经存在，原样未动——覆盖一份上游可能已经读过的结果，比什么都不做更糟。 |
+| `unknown` | 该 id 既没在排队、没在跑，也没有结果。重新派单，不要等。 |
+
+`ok` 为 `"false"` 表示**请求本身**被拒绝（frontmatter 读不懂、没写 `target`、id 不能当文件名），
+原因在 `error` 里。无论接受还是拒绝，请求都会得到回执：沉默等于让上游一直等一个永远不出现的
+文件。
+
 ## 路由规则
 
 - **任务新开的会话会挂到对应工作区。** GUI 按工作区分组会话，所以为 `D:\work\api` 开的对话会成为
@@ -176,6 +251,11 @@ worst_case_ms: 1150
   下一次扫描重试；崩溃留下的已认领查询会在下次启动时被回答，而不是报成"被打断"。
 - **重启不会偷偷重跑。** 有 `.running` 但没结果的，会被写成 `error` 结果说明被重启打断——在
   半改完的树上重跑 edit 任务，比要求上游重新派单更糟。
+- **取消不排在任务后面。** 它在同一次扫描收新任务之前就被处理，所以不会出现"取消已经读到了，
+  它指名的任务却还是开跑了"。
+- **被取消的回合也是正常结果。** 停一个正在跑的任务走的是和超时相同的路径，所以结果是
+  `status: "error"` + `error: "cancelled"`，附上该回合已经产出的摘要；它已经改动过的文件保持
+  原样，不会回滚。
 
 ## 配置
 
@@ -184,13 +264,34 @@ worst_case_ms: 1150
     - id: task-inbox
       name: 'dsh-task-inbox'
       config:
-        inboxDir: ''            # 绝对路径；空 = 等 /inbox on
+        inboxDir: ''            # 绝对路径；空 = 没指定目录
+        autoWatch: false        # true = 加载时直接监听默认收件箱
+        archiveAfterHours: 0    # > 0 = 过期的成品文件移进 archive/YYYY-MM/
         defaultTimeoutSec: 300
         maxResultChars: 20000   # 结果文件里保留的模型输出上限
         sweepIntervalMs: 1000   # 兜底扫描间隔；fs.watch 是快路径
 ```
 
-`inboxDir` 非空就在加载时开始监听。四个字段都能在运行时改，不需要重挂插件。
+`inboxDir` 非空就在加载时开始监听；留空时改由 `autoWatch: true` 或导出的 `DSH_INBOX_DIR` 触发，
+且用的就是 `dsh-inbox.mjs` 解析出的那个目录——一个变量，协议两端。所有字段都能在运行时改，
+不需要重挂插件；只有 `autoWatch` 是加载时读一次：运行中把它改开并不会启动 watcher，启停归
+`/inbox on` 与 `/inbox off` 管。
+
+## 归档
+
+只有收件箱的两端能判断一个成品文件"用完了"，所以两边各给一个手段，互不依赖：
+
+- **消费方归档自己读过的。** `dsh-inbox.mjs` 支持 `--archive`（或 `DSH_INBOX_ARCHIVE=1`），打印完
+  结果/回答/回执后把它 rename 进 `<inboxDir>/archive/`。更推荐这一条：只有读的人知道文件被完整
+  消费了，不存在"刚写完就被收走"的窗口。
+- **插件按年龄归档。** `archiveAfterHours: 24` 会把超过 24 小时的 `result-*.md`、`answer-*.md`、
+  `cancel-ack-*.md` 移进 `<inboxDir>/archive/YYYY-MM/`，最多每十分钟扫一次，加载时先扫一次。
+  `task-*`、`query-*`、`cancel-*`、`.running` 认领文件和 `.tmp` 写入一律不动——没被读过的请求是
+  还没做完的活。
+
+两种目录布局并存：客户端平铺、按年龄的清理按月分桶，而这两处都没人再去读，觉得别扭就只用一种。
+归档有一个可见后果：结果被归档之后，针对它的 `task` 查询会答 `unknown`——查询读的是结果文件，
+文件已经搬走了。
 
 ## 已知限制
 
@@ -198,6 +299,7 @@ worst_case_ms: 1150
   `read-only` 任务仍然跑在一个允许编辑的会话里。
 - **任务 id 必须每次派单唯一。** 上一批结果被归档后，同 id 的新任务会被忽略，直到 Harness
   进程重启。查询 id 同理：复用一个已有答案的 id 不会再被回答，读到的是上一份答案。
+- **取消 id 必须每次请求唯一。** 回执已存在的请求不会被再次执行，复用 id 读到的是上一份回执。
 - **只有监听时才会回答查询。** `/inbox off` 之后没有状态可答，此时写下的查询要等下一次
   `/inbox on`——已经超过 `worst_case_ms` 了，那个上限就是用来告诉你这一点的。
 - **新建或唤醒冷会话需要 sessionController。** 它随 web / desktop bundle 安装。没有它的组成仍

@@ -12,6 +12,11 @@
  * orchestrator that lost a result can tell "still queued" from "never seen"
  * without waiting out a task it cannot see.
  *
+ * And it can abandon one. `cancel-<id>.md` names a task to stop — queued or
+ * already running — and `cancel-ack-<id>.md` reports what happened to it. That
+ * is the only channel whose handling is not a read, which is exactly why it is
+ * separate from the query channel rather than a third query kind.
+ *
  * Routing is by task content, not by plugin instance. A task names a `cwd` and
  * optionally a `session_id`; an empty id starts a new conversation in that
  * directory, a named one continues exactly that conversation. Because the
@@ -28,15 +33,18 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-workspace'
-import { plainConfig, type InboxConfig, type InboxConfigInput } from './config.ts'
+import { plainConfig, startupInboxDir, type InboxConfig, type InboxConfigInput } from './config.ts'
 import { InboxService } from './inbox-service.ts'
 import { inboxCommand } from './command.ts'
 import { createSessionPort } from './session-port.ts'
 
-export { Config, defaultInboxDir, plainConfig } from './config.ts'
+export { Config, defaultInboxDir, plainConfig, startupInboxDir } from './config.ts'
 export type { InboxConfig, InboxConfigInput } from './config.ts'
 export {
+  ARCHIVE_DIR_NAME,
   answerFileName,
+  cancelAckFileName,
+  cancelFileName,
   formatResult,
   isFileId,
   parseResult,
@@ -53,6 +61,8 @@ export type {
   TaskMode,
 } from './protocol.ts'
 export { formatAnswer, parseQuery } from './query.ts'
+export { CANCEL_OUTCOMES, formatCancelAck, parseCancel } from './cancel.ts'
+export type { CancelAck, CancelOutcome, InboxCancel } from './cancel.ts'
 export type {
   InboxAnswer,
   InboxQuery,
@@ -102,12 +112,15 @@ export function apply(ctx: Context, config: InboxConfigInput): void {
   ctx.effect(() => () => { void service.stop() }, 'dsh-task-inbox: watcher lifetime')
   ctx.effect(() => ctx.commands.register(inboxCommand(service, resolve)), 'dsh-task-inbox: command')
 
-  // A deployment that names a directory in cordis.yml wants it watched from the
-  // start; naming one is the whole opt-in, so no second switch is needed.
-  const configured = resolve().inboxDir
-  if (configured !== '') {
-    void service.start(configured).catch((error: unknown) => {
-      ctx.logger.warn(`dsh-task-inbox: cannot watch ${JSON.stringify(configured)} at load: ${String(error)}`)
+  // Watching from load is what makes a restart invisible to the upstream: it
+  // keeps writing into the same directory and never learns that this process is
+  // a new one. `startupInboxDir` owns the decision so a deployment can reach it
+  // by naming a directory, by setting `autoWatch`, or by exporting
+  // `DSH_INBOX_DIR` — the variable the client script already resolves.
+  const dir = startupInboxDir(resolve())
+  if (dir !== undefined) {
+    void service.start(dir).catch((error: unknown) => {
+      ctx.logger.warn(`dsh-task-inbox: cannot watch ${JSON.stringify(dir)} at load: ${String(error)}`)
     })
   }
 }

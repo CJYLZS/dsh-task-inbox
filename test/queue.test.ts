@@ -48,3 +48,27 @@ test('clearing drops everything and leaves the queue usable', () => {
   assert.equal(queue.has('a'), false)
   assert.equal(queue.enqueue(task('a')), true)
 })
+
+test('a waiting task can be taken out by identity, for the cancel channel', () => {
+  const queue = new TaskQueue()
+  queue.enqueue(task('first'))
+  queue.enqueue(task('second'))
+  assert.equal(queue.remove('first')?.id, 'first')
+  assert.equal(queue.has('first'), false)
+  assert.deepEqual(queue.waitingIds(), ['second'])
+  assert.deepEqual(queue.dequeue()?.id, 'second')
+})
+
+test('removing a task that is not waiting reports nothing', () => {
+  const queue = new TaskQueue()
+  queue.enqueue(task('first'))
+  assert.equal(queue.remove('second'), undefined)
+  assert.deepEqual(queue.waitingIds(), ['first'])
+})
+
+test('a task removed for cancellation can be queued again', () => {
+  const queue = new TaskQueue()
+  queue.enqueue(task('a'))
+  queue.remove('a')
+  assert.equal(queue.enqueue(task('a')), true)
+})

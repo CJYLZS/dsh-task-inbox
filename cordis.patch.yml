@@ -4,15 +4,25 @@
 # It registers no tool name and replaces no existing row, so a profile can add
 # it alongside any other plugin.
 #
-# `inboxDir` empty means "not watching until `/inbox on <dir>`". Naming an
-# absolute directory here starts the watcher at load instead, which is what a
-# deployment that always serves one upstream agent wants.
+# Three ways to have the watcher running at load, and none of them needs a
+# command: name `inboxDir`, set `autoWatch`, or export `DSH_INBOX_DIR` — the
+# variable the bundled client script resolves too. With all three off the plugin
+# stays inert until `/inbox on <dir>`, which is what a harness that is not
+# serving an upstream agent wants.
 - insert:
     - id: task-inbox
       name: 'dsh-task-inbox'
       config:
         # Absolute directory the upstream agent writes task files into.
+        # Empty means "no directory named here"; see `autoWatch`.
         inboxDir: ''
+        # Watch the default inbox ($DSH_INBOX_DIR, else $DSH_HOME/inbox, else
+        # ~/.dsh/inbox) at load, without waiting for `/inbox on`.
+        autoWatch: false
+        # Move spent results, answers and cancel acknowledgements into
+        # `archive/YYYY-MM/` once they are this many hours old. 0 disables it;
+        # requests, claims and half-written files are never moved.
+        archiveAfterHours: 0
         # Per-task wall clock when a task file omits `timeout_sec`.
         defaultTimeoutSec: 300
         # Model output kept in the result file; longer output is truncated.

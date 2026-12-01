@@ -1,10 +1,10 @@
 /**
  * The directory operations the protocol depends on: a scan that ignores
- * half-written files, a claim exactly one worker can win, and a publish a
- * reader never sees half of.
+ * half-written files, a claim exactly one worker can win, a publish a reader
+ * never sees half of, and an archive sweep that moves only what nobody needs.
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -87,4 +87,87 @@ test('scanning an absent directory reports no work instead of throwing', async (
   const directory = new InboxDirectory(dir)
   assert.deepEqual(await directory.listTasks(), [])
   assert.deepEqual(await directory.listInterrupted(), [])
+})
+
+test('a cancel acknowledgement is never mistaken for a cancel request', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'cancel-c1.md'), 'x')
+  await writeFile(join(directory.dir, 'cancel-ack-c1.md'), 'x')
+  await writeFile(join(directory.dir, 'cancel-c2.md.running'), 'x')
+  await writeFile(join(directory.dir, 'cancel-c3.tmp.md'), 'x')
+  assert.deepEqual(await directory.listCancels(), ['c1'])
+  assert.deepEqual(await directory.listClaimedCancels(), ['c2'])
+})
+
+test('a cancel claim is the same exclusive rename as a task claim', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'cancel-c1.md'), 'x')
+  assert.equal(await directory.claimCancel('c1'), true)
+  assert.equal(await directory.claimCancel('c1'), false)
+  assert.deepEqual(await readdir(directory.dir), ['cancel-c1.md.running'])
+  assert.equal(await directory.readClaimedCancel('c1'), 'x')
+  await directory.dropCancelClaim('c1')
+  assert.deepEqual(await readdir(directory.dir), [])
+})
+
+test('an acknowledgement is published atomically under its own name', async () => {
+  const directory = await inbox()
+  assert.equal(await directory.hasCancelAck('c1'), false)
+  await directory.publishCancelAck('c1', 'contents')
+  assert.equal(await directory.hasCancelAck('c1'), true)
+  assert.deepEqual(await readdir(directory.dir), ['cancel-ack-c1.md'])
+})
+
+test('archiving moves expired finished files and leaves every input alone', async () => {
+  const directory = await inbox()
+  const names = [
+    'result-old.md',
+    'answer-old.md',
+    'cancel-ack-old.md',
+    'task-waiting.md',
+    'query-q.md',
+    'cancel-c.md',
+    'task-claimed.md.running',
+    'result-half.tmp.md',
+    'notes.txt',
+  ]
+  for (const name of names) await writeFile(join(directory.dir, name), 'x')
+  const old = new Date(Date.now() - 3 * 3_600_000)
+  for (const name of names) await utimes(join(directory.dir, name), old, old)
+  // Written after the sweep's own clock, so it is young however old the rest is.
+  await writeFile(join(directory.dir, 'result-fresh.md'), 'x')
+
+  const moved = await directory.archiveExpired(3_600_000)
+
+  assert.deepEqual(moved.sort(), ['answer-old.md', 'cancel-ack-old.md', 'result-old.md'])
+  const buckets = await readdir(join(directory.dir, 'archive'))
+  assert.equal(buckets.length, 1)
+  const bucket = buckets[0] ?? ''
+  assert.match(bucket, /^\d{4}-\d{2}$/u)
+  assert.deepEqual(
+    (await readdir(join(directory.dir, 'archive', bucket))).sort(),
+    ['answer-old.md', 'cancel-ack-old.md', 'result-old.md'],
+  )
+  assert.deepEqual((await readdir(directory.dir)).sort(), [
+    'archive',
+    'cancel-c.md',
+    'notes.txt',
+    'query-q.md',
+    'result-fresh.md',
+    'result-half.tmp.md',
+    'task-claimed.md.running',
+    'task-waiting.md',
+  ])
+})
+
+test('archiving a directory with nothing expired moves nothing', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'result-new.md'), 'x')
+  assert.deepEqual(await directory.archiveExpired(3_600_000), [])
+  assert.deepEqual(await readdir(directory.dir), ['result-new.md'])
+})
+
+test('an absent directory archives nothing instead of throwing', async () => {
+  const dir = join(tmpdir(), `dsh-task-inbox-absent-${String(Date.now())}`)
+  assert.deepEqual(await new InboxDirectory(dir).archiveExpired(0), [])
 })

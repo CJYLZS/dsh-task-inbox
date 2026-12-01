@@ -59,6 +59,7 @@ export function renderStatus(status: InboxStatus): string {
     `Queued: ${String(status.queuedIds.length)}`,
     `Last result: ${status.last === undefined ? '(none)' : `${status.last.id} → ${status.last.status}`}`,
     `Queries answered: ${String(status.answered)}`,
+    `Cancels acknowledged: ${String(status.cancels)}`,
     `Query answer bound: ${String(status.answerBoundMs)} ms`,
     '',
     INBOX_USAGE,

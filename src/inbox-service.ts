@@ -6,9 +6,16 @@
  * makes the routing rule testable: this module can be driven with a fake
  * directory and a fake port.
  *
- * The same scan also answers queries. A query never joins the task queue: it is
- * a read of this worker's own state, so it must not wait behind a task that may
- * run for minutes, and it must survive a restart it never asked for.
+ * The same scan also answers queries and acts on cancels. Neither joins the task
+ * queue: a query is a read of this worker's own state, so it must not wait
+ * behind a task that may run for minutes, and a cancel exists precisely because
+ * waiting for that task is no longer wanted. Both are answered from memory and
+ * from the directory, never from a model.
+ *
+ * Finished files are optionally archived by age, for an upstream that forgets
+ * to clean up after itself. Nothing a request still needs is ever moved, and the
+ * upstream may archive on its own instead — the consumer is the only one that
+ * knows a file was fully read.
  *
  * @module dsh-task-inbox/inbox-service
  */
@@ -16,7 +23,13 @@
 import type { InboxDirectory } from './inbox-directory.ts'
 import { InboxDirectory as Directory, PUBLISH_RENAME_BUDGET_MS, WATCH_DEBOUNCE_MS } from './inbox-directory.ts'
 import { TaskQueue } from './queue.ts'
-import { dispatchTask, type DispatchOutcome, type SessionPort } from './dispatch.ts'
+import {
+  ABORT_PLUGIN_STOPPED,
+  CANCELLED_ABORT,
+  dispatchTask,
+  type DispatchOutcome,
+  type SessionPort,
+} from './dispatch.ts'
 import {
   formatResult,
   parseResult,
@@ -26,6 +39,12 @@ import {
   type InboxTask,
   type ResultStatus,
 } from './protocol.ts'
+import {
+  formatCancelAck,
+  parseCancel,
+  type CancelAck,
+  type InboxCancel,
+} from './cancel.ts'
 import {
   formatAnswer,
   parseQuery,
@@ -58,6 +77,8 @@ export interface InboxStatus {
   readonly last: LastResult | undefined
   /** Queries answered since this watcher started. */
   readonly answered: number
+  /** Cancel requests acknowledged since this watcher started. */
+  readonly cancels: number
   /** Longest a query can wait for its answer, in milliseconds. */
   readonly answerBoundMs: number
 }
@@ -96,6 +117,19 @@ export interface InboxServiceOptions {
   readonly logger: InboxLogger
 }
 
+/**
+ * How often an archive sweep may run, in milliseconds.
+ *
+ * Age is measured in hours, so a sweep every ten minutes is already far more
+ * often than needed; the interval exists only to keep a large directory from
+ * being re-`stat`ed once per scan.
+ */
+export const ARCHIVE_SWEEP_INTERVAL_MS = 10 * 60_000
+
+/** Message written for a task the upstream cancelled before it started. */
+const CANCELLED_BEFORE_START = 'The upstream agent cancelled this task before it started; nothing ran'
+  + ' and no conversation was opened. Dispatch it again if it is wanted after all.'
+
 /** Message written for a task a restart interrupted. */
 const INTERRUPTED_MESSAGE = 'interrupted by a harness restart before this task wrote its result;'
   + ' re-dispatch it to retry. The task file was not restored, because re-running an edit'
@@ -113,6 +147,9 @@ export class InboxService {
   private scanning = false
   private last: LastResult | undefined
   private answeredQueries = 0
+  private answeredCancels = 0
+  private lastArchiveAt = 0
+  private runningAbort: AbortController | undefined
   private lifetime = new AbortController()
 
   /**
@@ -140,6 +177,7 @@ export class InboxService {
       running: this.running,
       last: this.last,
       answered: this.answeredQueries,
+      cancels: this.answeredCancels,
       answerBoundMs: answerBoundMs(this.options.config().sweepIntervalMs),
     }
   }
@@ -160,9 +198,11 @@ export class InboxService {
     await directory.ensure()
     this.directory = directory
     this.lifetime = new AbortController()
+    this.lastArchiveAt = 0
     await this.recoverInterrupted(directory)
     this.stopWatching = directory.watch(() => { void this.scan() }, this.options.config().sweepIntervalMs)
     await this.scan()
+    this.maybeArchive()
   }
 
   /** Stop watching, drop what is queued, and cancel a running turn. */
@@ -174,17 +214,20 @@ export class InboxService {
     this.handled.clear()
     this.directory = undefined
     this.running = undefined
+    this.runningAbort = undefined
     this.answeredQueries = 0
+    this.answeredCancels = 0
   }
 
   /**
-   * Accept every claimable task currently in the directory, after answering
-   * every query it holds.
+   * Act on every cancel, answer every query, then accept every claimable task.
    *
-   * Queries go first so an answer never waits for a task that arrived in the
-   * same scan. A scan failure is logged rather than thrown: the interval will
-   * try again, and a transient directory error must not take the watcher down
-   * with it.
+   * The order is the order of urgency. A cancel decides what *not* to do, so it
+   * runs before this scan can start a task the upstream just abandoned, and
+   * before a query that would report a state about to change. Queries come next
+   * so an answer never waits for a task that arrived in the same scan. A scan
+   * failure is logged rather than thrown: the interval will try again, and a
+   * transient directory error must not take the watcher down with it.
    */
   async scan(): Promise<void> {
     // Overlapping scans would answer the same query twice and race for the same
@@ -194,11 +237,43 @@ export class InboxService {
     try {
       const directory = this.directory
       if (directory === undefined) return
+      await this.answerCancels(directory)
       await this.answerQueries(directory)
       await this.acceptTasks(directory)
+      this.maybeArchive()
     } finally {
       this.scanning = false
     }
+  }
+
+  /**
+   * Move finished files nobody has read into `archive/YYYY-MM/`.
+   *
+   * Runs on its own schedule rather than inline with every scan, and only when
+   * `archiveAfterHours` is set. A file that moves here stops answering a `task`
+   * query, because that query reads the result file: archiving trades a stale
+   * answer for a directory that does not grow without bound.
+   * @returns how many files moved.
+   */
+  async archiveExpired(): Promise<number> {
+    const directory = this.directory
+    const hours = this.options.config().archiveAfterHours
+    if (directory === undefined || hours <= 0) return 0
+    try {
+      return (await directory.archiveExpired(hours * 3_600_000)).length
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot archive finished files in ${directory.dir}: ${describe(error)}`)
+      return 0
+    }
+  }
+
+  /** Run an archive sweep when the configured age and the sweep interval allow one. */
+  private maybeArchive(): void {
+    if (this.options.config().archiveAfterHours <= 0) return
+    const now = Date.now()
+    if (now - this.lastArchiveAt < ARCHIVE_SWEEP_INTERVAL_MS) return
+    this.lastArchiveAt = now
+    void this.archiveExpired()
   }
 
   /**
@@ -214,6 +289,227 @@ export class InboxService {
       return
     }
     for (const id of ids) await this.accept(directory, id)
+  }
+
+  /**
+   * Act on every cancel request the directory holds.
+   *
+   * Claimed requests come first for the same reason as queries: a claim file is
+   * this worker's own leftover from an acknowledgement that did not finish, and
+   * acting on a cancel twice is harmless — the second look finds the task gone.
+   * @param directory - bound directory.
+   */
+  private async answerCancels(directory: InboxDirectory): Promise<void> {
+    let claimed: string[] = []
+    try {
+      claimed = await directory.listClaimedCancels()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list claimed cancels in ${directory.dir}: ${describe(error)}`)
+    }
+    for (const id of claimed) await this.cancelClaimed(directory, id)
+    let published: string[] = []
+    try {
+      published = await directory.listCancels()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list cancels in ${directory.dir}: ${describe(error)}`)
+      return
+    }
+    for (const id of published) {
+      try {
+        // An acknowledged request is one this worker already acted on; acting
+        // again would rewrite the acknowledgement with a later outcome.
+        if (await directory.hasCancelAck(id)) continue
+        if (!await directory.claimCancel(id)) continue
+      } catch (error: unknown) {
+        this.options.logger.warn(`dsh-task-inbox: cannot take cancel ${id}: ${describe(error)}`)
+        continue
+      }
+      await this.cancelClaimed(directory, id)
+    }
+  }
+
+  /**
+   * Act on one claimed cancel request and release its claim.
+   *
+   * The claim is released only once the acknowledgement is on disk, so a failed
+   * write is retried by the next scan. Until then the upstream keeps waiting for
+   * a file it has a deadline for — which is the failure mode it can act on.
+   * @param directory - bound directory.
+   * @param id - cancel id.
+   */
+  private async cancelClaimed(directory: InboxDirectory, id: string): Promise<void> {
+    let source: string
+    try {
+      source = await directory.readClaimedCancel(id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot read cancel ${id}: ${describe(error)}`)
+      return
+    }
+    const ack = await this.cancelFor(directory, id, source)
+    try {
+      await directory.publishCancelAck(id, formatCancelAck(ack))
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot publish the acknowledgement for ${id}: ${describe(error)}`)
+      return
+    }
+    this.answeredCancels += 1
+    try {
+      await directory.dropCancelClaim(id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot release the claim for ${id}: ${describe(error)}`)
+    }
+  }
+
+  /**
+   * Build one acknowledgement, turning an internal failure into a refusal the
+   * upstream can read instead of a file that never arrives.
+   * @param directory - bound directory.
+   * @param id - cancel id.
+   * @param source - complete request file contents.
+   * @returns the acknowledgement to write.
+   */
+  private async cancelFor(directory: InboxDirectory, id: string, source: string): Promise<CancelAck> {
+    const worstCaseMs = answerBoundMs(this.options.config().sweepIntervalMs)
+    const parsed = parseCancel(id, source)
+    if (!parsed.ok) {
+      return { cancelId: id, target: '', ok: false, outcome: 'unknown', worstCaseMs, error: parsed.error }
+    }
+    try {
+      return await this.applyCancel(directory, parsed.cancel, worstCaseMs)
+    } catch (error: unknown) {
+      return {
+        cancelId: id,
+        target: parsed.cancel.target,
+        ok: false,
+        outcome: 'unknown',
+        worstCaseMs,
+        error: `cannot cancel this task: ${describe(error)}`,
+      }
+    }
+  }
+
+  /**
+   * Stop one task, or report that there is nothing to stop.
+   *
+   * The three real cases are mutually exclusive and each leaves the upstream
+   * with something different to do: a queued task becomes a published result
+   * immediately, a running one gets its turn cancelled and reports through the
+   * ordinary result path, and a finished one is left alone because overwriting a
+   * result the upstream may already have read would be worse than doing nothing.
+   * @param directory - bound directory.
+   * @param cancel - the request.
+   * @param worstCaseMs - deadline to repeat in the acknowledgement.
+   * @returns the acknowledgement to write.
+   */
+  private async applyCancel(
+    directory: InboxDirectory,
+    cancel: InboxCancel,
+    worstCaseMs: number,
+  ): Promise<CancelAck> {
+    const base = { cancelId: cancel.id, target: cancel.target, worstCaseMs }
+    const removed = this.queue.remove(cancel.target)
+    if (removed !== undefined) {
+      const written = await this.publishCancelled(directory, removed)
+      return {
+        ...base,
+        ok: written,
+        outcome: 'cancelled_queued',
+        ...written
+          ? {}
+          : {
+            error: 'the task was taken out of the queue but its result could not be written;'
+              + ' it will be reported as interrupted the next time the inbox starts',
+          },
+      }
+    }
+    if (this.running === cancel.target) {
+      // The turn reports its own result through `execute`: this only starts the
+      // stop, so the acknowledgement can be published within one scan instead of
+      // waiting for a conversation to unwind.
+      this.runningAbort?.abort(CANCELLED_ABORT)
+      return { ...base, ok: true, outcome: 'cancelling_running' }
+    }
+    if (await directory.hasResult(cancel.target)) {
+      return { ...base, ok: true, outcome: 'already_finished' }
+    }
+    const unstarted = await this.claimUnstarted(directory, cancel.target)
+    if (unstarted !== undefined) {
+      const parsed = parseTask(cancel.target, unstarted, {
+        timeoutSec: this.options.config().defaultTimeoutSec,
+      })
+      // A task that cannot be parsed is still one the upstream does not want;
+      // reporting the parse failure would answer a question it stopped asking.
+      const task: InboxTask = parsed.ok
+        ? parsed.task
+        : { id: cancel.target, cwd: '', sessionId: '', mode: 'read-only', timeoutSec: 0, body: '' }
+      const written = await this.publishCancelled(directory, task)
+      return {
+        ...base,
+        ok: written,
+        outcome: 'cancelled_queued',
+        ...written
+          ? {}
+          : {
+            error: 'the task was claimed but its result could not be written;'
+              + ' it will be reported as interrupted the next time the inbox starts',
+          },
+      }
+    }
+    return { ...base, ok: true, outcome: 'unknown' }
+  }
+
+  /**
+   * Take a published task nobody has admitted yet.
+   *
+   * A task file written but not scanned is cancellable, and the claim rename is
+   * what makes that safe: a task claimed here cannot be admitted afterwards,
+   * because no worker lists it any more. Losing the rename means someone else
+   * owns it, which turns the cancel into a question about them — answered by the
+   * branches above on the next scan.
+   * @param directory - bound directory.
+   * @param id - task id named by the request.
+   * @returns the task file contents when this worker won the claim, otherwise
+   *   `undefined`.
+   */
+  private async claimUnstarted(directory: InboxDirectory, id: string): Promise<string | undefined> {
+    let source: string
+    try {
+      source = await directory.readTask(id)
+    } catch {
+      // Not published: already claimed, or never dispatched at all.
+      return undefined
+    }
+    return await directory.claim(id) ? source : undefined
+  }
+
+  /**
+   * Publish the result of a task that will never run.
+   *
+   * Used both for a task taken out of the queue and for one claimed out of the
+   * directory before admission; in either case the upstream asked for it to be
+   * abandoned, and what it needs back is the same file.
+   * @param directory - bound directory.
+   * @param task - the task that will not run.
+   * @returns whether the result reached the directory.
+   */
+  private async publishCancelled(directory: InboxDirectory, task: InboxTask): Promise<boolean> {
+    const written = await this.publish(directory, {
+      taskId: task.id,
+      status: 'error',
+      sessionId: task.sessionId,
+      cwd: task.cwd,
+      durationSec: 0,
+      error: 'cancelled',
+      body: CANCELLED_BEFORE_START,
+    })
+    if (!written) return false
+    this.last = { id: task.id, status: 'error' }
+    try {
+      await directory.dropClaim(task.id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot release the claim for ${task.id}: ${describe(error)}`)
+    }
+    return true
   }
 
   /**
@@ -453,9 +749,15 @@ export class InboxService {
     if (directory === undefined) return
     const started = Date.now()
     this.running = task.id
+    // One controller per task, fed by the plugin's lifetime and by the cancel
+    // channel. Which of the two aborted it is what the result file reports, so
+    // the port has to see the reason rather than a shared "stopped" flag.
+    const taskAbort = new AbortController()
+    this.runningAbort = taskAbort
+    const releaseAbort = forwardAbort(this.lifetime.signal, taskAbort)
     let outcome: DispatchOutcome
     try {
-      outcome = await dispatchTask(this.options.port, task, { signal: this.lifetime.signal })
+      outcome = await dispatchTask(this.options.port, task, { signal: taskAbort.signal })
     } catch (error: unknown) {
       const message = describe(error)
       outcome = { sessionId: task.sessionId, status: 'error', body: message, error: message }
@@ -474,6 +776,8 @@ export class InboxService {
       await directory.dropClaim(task.id)
       this.last = { id: task.id, status: outcome.status }
     } finally {
+      releaseAbort()
+      this.runningAbort = undefined
       // Released only once the result is on disk: a `task` query that arrives in
       // this window must see `running`, never `unknown`.
       this.running = undefined
@@ -484,12 +788,15 @@ export class InboxService {
    * Write one result file, reporting a failure instead of throwing it.
    * @param directory - bound directory.
    * @param result - result to publish.
+   * @returns whether the result reached the directory.
    */
-  private async publish(directory: InboxDirectory, result: InboxResult): Promise<void> {
+  private async publish(directory: InboxDirectory, result: InboxResult): Promise<boolean> {
     try {
       await directory.publishResult(result.taskId, formatResult(result))
+      return true
     } catch (error: unknown) {
       this.options.logger.warn(`dsh-task-inbox: cannot publish result for ${result.taskId}: ${describe(error)}`)
+      return false
     }
   }
 
@@ -525,6 +832,27 @@ export class InboxService {
       }
     }
   }
+}
+
+/**
+ * Forward the plugin's lifetime abort into one task's controller.
+ *
+ * A composite signal would be shorter, but it cannot answer the question the
+ * port actually asks — *why* did this attempt end — and `AbortSignal.any` leaves
+ * a listener on the long-lived lifetime signal for every task ever run. An
+ * explicit listener does one thing and is released when the task settles.
+ * @param lifetime - the plugin's own signal.
+ * @param task - controller owned by this task.
+ * @returns disposer to call when the task settles.
+ */
+function forwardAbort(lifetime: AbortSignal, task: AbortController): () => void {
+  if (lifetime.aborted) {
+    task.abort(ABORT_PLUGIN_STOPPED)
+    return () => {}
+  }
+  const forward = (): void => { task.abort(ABORT_PLUGIN_STOPPED) }
+  lifetime.addEventListener('abort', forward, { once: true })
+  return () => { lifetime.removeEventListener('abort', forward) }
 }
 
 /**

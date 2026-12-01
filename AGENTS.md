@@ -24,10 +24,17 @@
 - **读不懂的查询也要写回答。** `ok: "false"` + `error` 是唯一可接受的失败形态；沉默等于上游永远阻塞。`answerFor()` 用 try/catch 把内部异常也变成一次 `ok:false` 回答。
 - **答案落盘之后才释放认领。** 写失败就留着 `query-*.md.running` 给下一次扫描重试——这一点与任务相反（任务重启不重跑），因为查询是只读的，重答永远安全。
 - **`worst_case_ms` 必须由 `answerBoundMs()` 算**，不要把 1150 写死：它由 `sweepIntervalMs` + watcher 去抖 + rename 重试预算组成，是上游的放弃期限。
+- **取消自成一条通道，不要做成第三种查询。** 查询向外的承诺是"只读、重复回答永远安全"；取消会改变行为，混进去那条承诺就废了。文件是 `cancel-<id>.md` → `cancel-ack-<id>.md`。
+- **取消回执无论接受还是拒绝都要写。** 接受时 `ok: "true"` + `outcome`（`cancelled_queued` / `cancelling_running` / `already_finished` / `unknown`），拒绝时 `ok: "false"` + `error`。不写等于上游永远阻塞，和查询一个道理。
+- **取消的分支各有归属。** 在队列里：`queue.remove()` + 立刻发布 `error` / `cancelled` 结果并释放认领；正在跑：`runningAbort.abort(CANCELLED_ABORT)`，结果由 `execute()` 自己写（回执不等回合收敛）；已有结果：**不许覆盖**，回 `already_finished`；已发布但还没被认领：先赢下那次 claim rename 再删掉（赢了它就进不了队列），同样回 `cancelled_queued`；其余一律 `unknown`，不要猜。判断顺序必须是 队列 → 在跑 → 有结果 → 已发布 → unknown，否则"上游重投一个已完成的任务 id"会被当成可取消而覆盖掉旧结果。
+- **取消 id 不能以 `ack-` 开头**，否则它的请求文件名就是别人的回执名；列 `cancel-` 通道时也要把 `cancel-ack-` 滤掉。
+- **每个任务一个 `AbortController`，不要直接传 lifetime。** 端口要靠 abort reason 区分"插件停了"（`plugin-stopped`）和"上游取消了"（`cancelled`），两者对上游的含义相反。也不要图省事用 `AbortSignal.any`：它留不下原因，而且每跑一个任务就在 lifetime 上挂一个监听器。
+- **归档只动成品文件。** 只有 `result-*`、`answer-*`、`cancel-ack-*` 会被按年龄移进 `archive/YYYY-MM/`；`task-*`、`query-*`、`cancel-*`、`.running` 认领、`.tmp` 写入一律不动——没被读过的请求是还没做完的活。`archiveAfterHours` 默认 0（关闭）。
+- **归档会让 `task` 查询答 `unknown`**，因为查询读的是结果文件。这是有意的取舍，文档里必须写着。
 
 ## 调度纪律
 
-- **扫描先答查询、再接任务**，并且 `scan()` 有重入守卫：两次并发扫描会把同一条查询答两遍、抢同一个认领。
+- **扫描顺序是 cancel → query → task**，并且 `scan()` 有重入守卫：两次并发扫描会把同一条查询答两遍、抢同一个认领。取消排在最前，是为了不出现"取消已经读到了，它指名的任务却还是开跑了"。
 - **串行是设计，不是限制。** 一个对话不能同时跑两个回合；队列严格 FIFO 且拒绝重复 id。
 - **忙就拒绝，不排队。** 指名会话 `status === 'running'` 时立刻回 `error`：两个上游往同一会话塞指令会互相插队，回答无法归属。这是用户明确要的语义，不要改成"等它空闲再塞"。
 - **回合归属靠"订阅在投递之前"。** `session/event` 的监听必须在 `prompt()` 之前装上，然后取之后的第一个 `turn/start` 作为本次回合；事后读日志需要一条本插件不拥有的 durable cut。
@@ -40,6 +47,7 @@
 - **建会话/投提示一律走 `ctx.sessionController`**（`create` / `prompt`），那是 GUI 自己在用的路径，会带上 preset、模型路由与工作区记账；自己拼 `ctx.agents.create` 会造出没有工具的会话。它随 web/desktop bundle 安装，因此**不做硬注入**：`ctx.get('sessionController')` 取不到时，把这一单写成 `error` 结果，而不是让插件加载失败。
 - **新会话必须挂到任务 cwd 对应的工作区**（`ctx.get('workspaceRegistry').create(cwd)` 是"创建或复用"，先 `mkdir` 满足它要求目录已存在）。不挂的会话落在 GUI 的「未分组」里，用户看不到也接管不了——那正好抹掉"DSH 作为 Worker 可被观察"的全部意义。没有 workspaceRegistry 的组成才退回 `create({ cwd })`。
 - **`commands` 与 `agents` 是硬注入。** 没有命令注册表就没人能开关监听器，加载一个惰性插件比加载失败更糟。
+- **加载即监听由 `startupInboxDir()` 决定**：`inboxDir` 非空 → 用它；否则 `autoWatch` 或非空的 `DSH_INBOX_DIR` → `defaultInboxDir()`；都没有就保持惰性。`defaultInboxDir()` 的优先级（`DSH_INBOX_DIR` > `$DSH_HOME/inbox` > `~/.dsh/inbox`）必须和 `skills/dsh-worker/scripts/dsh-inbox.mjs` 一致，改一边就得改另一边。
 - **注册一律进 `ctx.effect`。** `ctx.commands.register(...)` 的 disposer 与 watcher 的停止函数都必须挂在 effect 上，否则第二次 `apply()`（HMR、重载、`replace`）会现形。
 
 ## 测试
@@ -52,7 +60,7 @@
 
 - **不要动 `C:\Users\<user>\.dsh`**（用户的 desktop profile 与全部会话都在里面）。每次验证用独立 `DSH_HOME`，起服务前先断言它落在 `D:\dsh-verify\` 之下。
 - 隔离 Web profile 必须自带 provider patch（只复制凭据不够，模型目录会是空的），并且用高位端口；服务是常驻进程，`run_in_background` + 重定向日志，不要对启动它的 job 用 `wait: true`。
-- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对；投一个 `kind: "status"` 查询能在任务跑着的时候拿到 `answer-*.md`，并且 `worst_case_ms` 与实际耗时相符。
+- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；`autoWatch: true`（或导出 `DSH_INBOX_DIR`）时不用命令就已经在监听；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对；投一个 `kind: "status"` 查询能在任务跑着的时候拿到 `answer-*.md`，并且 `worst_case_ms` 与实际耗时相符；投一个 `cancel-*.md` 取消正在跑的会话，会话确实中止且结果是 `error` / `cancelled`；`archiveAfterHours` 打开后过期的结果落到 `archive/YYYY-MM/` 而输入文件一个没动。
 
 ## 搜索
 

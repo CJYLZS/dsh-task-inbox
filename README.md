@@ -47,11 +47,39 @@ your machine.
 /inbox off                  # stop; a running turn is cancelled
 ```
 
-`/inbox on` with no path uses `inboxDir` from configuration, and falls back to
-`<DSH_HOME>/inbox`.
+`/inbox on` with no path uses `inboxDir` from configuration, then `$DSH_INBOX_DIR`, then
+`$DSH_HOME/inbox`, then `~/.dsh/inbox`.
 
 Watching is on for one directory at a time, and the switch is per Harness process, not per
 conversation: the inbox is a mailbox, and every task says which conversation should open it.
+
+A deployment that always serves an upstream agent should not need the command at all: with
+`autoWatch: true`, or with `DSH_INBOX_DIR` exported, the watcher starts with the plugin, so a
+Harness restart resumes where it left off and the upstream never learns the process changed.
+
+## Upstream Agent Skill
+
+The repository bundles a cross-agent skill in `skills/dsh-worker/` (`SKILL.md` + a zero-dependency
+Node 22+ client `scripts/dsh-inbox.mjs`) so an orchestrator such as Antigravity, Claude Code, or
+Codex can delegate work without hand-crafting files or polling in a loop.
+
+Copy or symlink `skills/dsh-worker/` into your agent's skills directory (for example,
+`~/.gemini/config/skills/dsh-worker` or `.agents/skills/dsh-worker` for Antigravity,
+`~/.claude/skills/dsh-worker` for Claude Code), then invoke:
+
+```sh
+node skills/dsh-worker/scripts/dsh-inbox.mjs status
+node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
+  --cwd "/abs/path/to/repo" \
+  --mode read-only \
+  --body "Summarize how auth token refresh works."
+node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id>
+```
+
+`dsh-inbox.mjs` resolves the inbox directory from `--dir`, `$DSH_INBOX_DIR`, `$DSH_HOME/inbox`, or
+`~/.dsh/inbox`. Before writing a task, `dispatch` probes `status` by default so an unwatched inbox
+fails fast (exit code `2`); exit code `0` means `done`, and `1` means the worker returned `error`
+or `timeout`.
 
 ## The file contract
 
@@ -165,6 +193,56 @@ scan interval, the watcher debounce, and the publish retry budget. With the defa
 it is not watching that directory — and waiting longer will not help. `/inbox status` prints the
 same value as `Query answer bound`.
 
+### Cancel — written by the upstream
+
+```markdown
+---
+cancel_id: "c-20261201-160500"
+target: "20261201-152001"
+reason: "the plan changed"
+---
+
+Abandon it.
+```
+
+| key | required | meaning |
+| --- | --- | --- |
+| `cancel_id` | no | Must match the file name when present. |
+| `target` | **yes** | Task id to abandon, queued or running. |
+| `reason` | no | Free text for the human reading the result afterwards. |
+
+The body is ignored. Write it atomically like any other request (`cancel-<id>.tmp.md`, then
+rename); it is acknowledged within one scan, the same bound a query has. Cancelling is the only
+request that changes what the worker does, which is why it is a channel of its own rather than a
+third query kind — a query stays safe to repeat only as long as answering it never acts.
+
+### Cancel acknowledgement — written by this plugin
+
+```markdown
+---
+cancel_id: "c-20261201-160500"
+target: "20261201-152001"
+ok: "true"
+worst_case_ms: 1150
+---
+
+{
+  "outcome": "cancelling_running"
+}
+```
+
+| `outcome` | what happened |
+| --- | --- |
+| `cancelled_queued` | It had not started and never will. `result-<target>.md` already says `error` / `cancelled`. |
+| `cancelling_running` | Its turn was asked to stop. `result-<target>.md` follows through the ordinary result path with `error: "cancelled"`, so wait for that file for the summary. |
+| `already_finished` | A result already existed and was left untouched — overwriting one the upstream may have read would be worse than doing nothing. |
+| `unknown` | Nothing was queued, running, or finished under that id. Dispatch again rather than wait. |
+
+`ok: "false"` means the request itself was refused — unreadable frontmatter, a missing `target`,
+an id that cannot be a file name — and `error` carries the reason. Every request is
+acknowledged, refused or not, because silence leaves the upstream waiting for a file that will
+never appear.
+
 ## Routing rules
 
 - **A task that starts a conversation attaches it to a workspace.** The GUI groups
@@ -191,6 +269,11 @@ same value as `Query answer bound`.
 - **A restart does not silently retry.** A `.running` file with no result becomes an `error`
   result naming the interruption, because re-running an edit task on a half-applied tree is
   worse than asking for a fresh attempt.
+- **A cancel never waits behind a task.** It is acted on before the same scan accepts new work,
+  so a cancel cannot arrive and then have the task it names start anyway.
+- **A cancelled turn is a normal result.** Stopping a running task aborts its turn through the
+  same path a timeout uses, so a cancelled task reports `status: "error"`, `error: "cancelled"`
+  and whatever summary the turn had produced. Files it had already changed are left as they are.
 
 ## Configuration
 
@@ -199,14 +282,38 @@ same value as `Query answer bound`.
     - id: task-inbox
       name: 'dsh-task-inbox'
       config:
-        inboxDir: ''            # absolute; empty means "wait for /inbox on"
+        inboxDir: ''            # absolute; empty means "no directory named"
+        autoWatch: false        # true: watch the default inbox at load
+        archiveAfterHours: 0    # > 0: move spent files to archive/YYYY-MM/ when old
         defaultTimeoutSec: 300
         maxResultChars: 20000   # model output kept in a result file
         sweepIntervalMs: 1000   # fallback scan; fs.watch is the fast path
 ```
 
-`inboxDir` non-empty starts the watcher at load. All four fields are editable at runtime
-without remounting the plugin.
+A non-empty `inboxDir` starts the watcher at load. With it empty, `autoWatch: true` or an
+exported `DSH_INBOX_DIR` starts it instead, on the same directory `dsh-inbox.mjs` resolves — one
+variable, both ends of the protocol. Every field is editable at runtime without remounting the
+plugin, except that `autoWatch` is read at load: flipping it mid-run starts nothing, because
+starting and stopping belongs to `/inbox on` and `/inbox off`.
+
+## Archiving
+
+Only the two ends of the inbox can decide when a finished file is spent, so both offer a way, and
+they are independent:
+
+- **The consumer archives what it has read.** `dsh-inbox.mjs` takes `--archive` (or
+  `DSH_INBOX_ARCHIVE=1`) and renames each result, answer, or acknowledgement into
+  `<inboxDir>/archive/` after printing it. This is the better default: the reader is the only one
+  that knows a file was fully consumed, so nothing can be moved out from under it.
+- **The plugin archives by age.** `archiveAfterHours: 24` moves `result-*.md`, `answer-*.md` and
+  `cancel-ack-*.md` that are older than that into `<inboxDir>/archive/YYYY-MM/`, at most once
+  every ten minutes and once at load. It never moves `task-*`, `query-*`, `cancel-*`, a
+  `.running` claim, or a `.tmp` write: an unread request is work not yet done.
+
+The two layouts coexist — the client archives flat, the age sweep buckets by month, and nothing
+reads either — so use whichever you prefer if the difference matters. Archiving has one visible
+consequence: a `task` query for an archived result answers `unknown`, because the query reads the
+result file and the file has moved.
 
 ## Known limitations
 
@@ -217,6 +324,8 @@ without remounting the plugin.
   result was archived is ignored until the Harness process restarts. The same holds for query
   ids: a query that reuses an id whose answer still exists is not answered again, so the answer
   read is the earlier one.
+- **A cancel id must be unique per request.** A request whose acknowledgement already exists is
+  not acted on again, so a reused id reads the earlier acknowledgement.
 - **Queries are only answered while watching.** There is nothing to answer them from when
   `/inbox off`, so a query written then waits for the next `/inbox on` — past `worst_case_ms`,
   which is what that bound exists to tell you.

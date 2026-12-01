@@ -20,7 +20,14 @@ after(async () => {
 })
 
 /** Configuration these tests run under. */
-const CONFIG: InboxConfig = { inboxDir: '', defaultTimeoutSec: 60, maxResultChars: 2000, sweepIntervalMs: 60_000 }
+const CONFIG: InboxConfig = {
+  inboxDir: '',
+  autoWatch: false,
+  archiveAfterHours: 0,
+  defaultTimeoutSec: 60,
+  maxResultChars: 2000,
+  sweepIntervalMs: 60_000,
+}
 
 /** A port that never runs anything; the command tests do not dispatch. */
 const PORT: SessionPort = {
@@ -75,6 +82,7 @@ test('status output names every fact an operator needs', () => {
     running: 'a1',
     last: { id: 'a0', status: 'done' },
     answered: 4,
+    cancels: 2,
     answerBoundMs: 1175,
   })
   assert.match(text, /Inbox: watching/u)
@@ -83,6 +91,7 @@ test('status output names every fact an operator needs', () => {
   assert.match(text, /Queued: 2/u)
   assert.match(text, /Last result: a0 → done/u)
   assert.match(text, /Queries answered: 4/u)
+  assert.match(text, /Cancels acknowledged: 2/u)
   assert.match(text, /Query answer bound: 1175 ms/u)
   assert.match(text, /Usage:/u)
 })
@@ -95,6 +104,7 @@ test('status output says so when nothing is bound', () => {
     running: undefined,
     last: undefined,
     answered: 0,
+    cancels: 0,
     answerBoundMs: 1175,
   })
   assert.match(text, /Inbox: stopped/u)

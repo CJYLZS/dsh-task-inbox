@@ -9,14 +9,22 @@
  * @module dsh-task-inbox/inbox-directory
  */
 
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { watch } from 'node:fs'
 import {
+  ANSWER_PREFIX,
+  ARCHIVE_DIR_NAME,
+  CANCEL_ACK_PREFIX,
+  CANCEL_PREFIX,
   CLAIM_SUFFIX,
   QUERY_PREFIX,
+  RESERVED_CANCEL_ID_PREFIX,
+  RESULT_PREFIX,
   TASK_PREFIX,
   answerFileName,
+  cancelAckFileName,
+  cancelFileName,
   isFileId,
   queryFileName,
   resultFileName,
@@ -90,6 +98,28 @@ export class InboxDirectory {
   }
 
   /**
+   * List the cancel ids waiting to be acted on.
+   *
+   * A cancel acknowledgement shares the `cancel-` prefix, so its ids are
+   * filtered out: without that, an acknowledgement would be read as a request
+   * to cancel a task named `ack-…`.
+   * @returns cancel ids in directory order.
+   */
+  async listCancels(): Promise<string[]> {
+    return (await this.publishedIds(CANCEL_PREFIX))
+      .filter(id => !id.startsWith(RESERVED_CANCEL_ID_PREFIX))
+  }
+
+  /**
+   * List the cancel ids a previous process claimed but never acknowledged.
+   * @returns cancel ids whose claim file survives.
+   */
+  async listClaimedCancels(): Promise<string[]> {
+    return (await this.claimedIds(CANCEL_PREFIX))
+      .filter(id => !id.startsWith(RESERVED_CANCEL_ID_PREFIX))
+  }
+
+  /**
    * Read one task file.
    * @param id - task id.
    * @returns the file contents.
@@ -112,6 +142,15 @@ export class InboxDirectory {
   }
 
   /**
+   * Read one claimed cancel request.
+   * @param id - cancel id.
+   * @returns the file contents.
+   */
+  async readClaimedCancel(id: string): Promise<string> {
+    return this.readNamed(claimedName(cancelFileName(id)))
+  }
+
+  /**
    * Test whether a result was already published for one task.
    * @param id - task id.
    * @returns whether `result-<id>.md` exists.
@@ -127,6 +166,15 @@ export class InboxDirectory {
    */
   async hasAnswer(id: string): Promise<boolean> {
     return this.hasNamed(answerFileName(id))
+  }
+
+  /**
+   * Test whether an acknowledgement was already published for one cancel.
+   * @param id - cancel id.
+   * @returns whether `cancel-ack-<id>.md` exists.
+   */
+  async hasCancelAck(id: string): Promise<boolean> {
+    return this.hasNamed(cancelAckFileName(id))
   }
 
   /**
@@ -151,6 +199,15 @@ export class InboxDirectory {
   }
 
   /**
+   * Claim one cancel request by renaming it out of its namespace.
+   * @param id - cancel id.
+   * @returns whether this worker now owns the request.
+   */
+  async claimCancel(id: string): Promise<boolean> {
+    return this.claimNamed(cancelFileName(id))
+  }
+
+  /**
    * Publish one result file atomically.
    *
    * Written under a `.tmp` name first and renamed into place, so a reader never
@@ -170,6 +227,15 @@ export class InboxDirectory {
    */
   async publishAnswer(id: string, contents: string): Promise<void> {
     await this.publishNamed(answerFileName(id), contents)
+  }
+
+  /**
+   * Publish one cancel acknowledgement atomically.
+   * @param id - cancel id.
+   * @param contents - complete acknowledgement file text.
+   */
+  async publishCancelAck(id: string, contents: string): Promise<void> {
+    await this.publishNamed(cancelAckFileName(id), contents)
   }
 
   /**
@@ -204,6 +270,57 @@ export class InboxDirectory {
    */
   async dropQueryClaim(id: string): Promise<void> {
     await this.dropClaimNamed(queryFileName(id))
+  }
+
+  /**
+   * Remove the claim file left by an interrupted cancel acknowledgement.
+   * @param id - cancel id.
+   */
+  async dropCancelClaim(id: string): Promise<void> {
+    await this.dropClaimNamed(cancelFileName(id))
+  }
+
+  /**
+   * Move finished files nobody has read into `archive/YYYY-MM/`, by age.
+   *
+   * Only terminal products move: a result, an answer, an acknowledgement. Every
+   * input file stays where the protocol put it, because an unread request is
+   * work not yet done, and a `.running` claim belongs to a worker that may still
+   * be executing it. The caller decides when this is safe; this method only
+   * refuses to move a file younger than `olderThanMs`.
+   * @param olderThanMs - age at which a finished file is archived.
+   * @param now - clock to compare modification times against.
+   * @returns the entry names that moved.
+   */
+  async archiveExpired(olderThanMs: number, now: number = Date.now()): Promise<string[]> {
+    const entries = await this.readEntries()
+    const moved: string[] = []
+    for (const name of entries) {
+      if (!isArchivable(name)) continue
+      const source = join(this.dir, name)
+      let writtenAt: number
+      try {
+        const info = await stat(source)
+        if (!info.isFile()) continue
+        writtenAt = info.mtimeMs
+      } catch (error: unknown) {
+        if (isMissing(error)) continue
+        throw error
+      }
+      if (now - writtenAt <= olderThanMs) continue
+      const monthDir = join(this.dir, ARCHIVE_DIR_NAME, monthOf(writtenAt))
+      try {
+        await mkdir(monthDir, { recursive: true })
+        await renameWithRetry(source, join(monthDir, name))
+        moved.push(name)
+      } catch (error: unknown) {
+        // The consumer archived this file first, or the host holds it open.
+        // Either way the next sweep is ten minutes away, not a lost file: both
+        // paths leave the contents somewhere the upstream can still find.
+        if (!isMissing(error)) throw error
+      }
+    }
+    return moved
   }
 
   /**
@@ -351,6 +468,28 @@ export class InboxDirectory {
  */
 function claimedName(name: string): string {
   return `${name}${CLAIM_SUFFIX}`
+}
+
+/**
+ * Test whether one entry is a finished product this plugin may archive.
+ * @param name - directory entry name.
+ * @returns whether it is a published result, answer, or acknowledgement.
+ */
+function isArchivable(name: string): boolean {
+  if (!name.endsWith('.md') || name.includes('.tmp.')) return false
+  const prefix = [RESULT_PREFIX, ANSWER_PREFIX, CANCEL_ACK_PREFIX].find(candidate => name.startsWith(candidate))
+  if (prefix === undefined) return false
+  return isFileId(name.slice(prefix.length, -3))
+}
+
+/**
+ * Build the archive bucket name one timestamp falls in.
+ * @param ms - modification time, in milliseconds since the epoch.
+ * @returns `YYYY-MM` in local time, which is what a human browsing the tree expects.
+ */
+function monthOf(ms: number): string {
+  const at = new Date(ms)
+  return `${String(at.getFullYear())}-${String(at.getMonth() + 1).padStart(2, '0')}`
 }
 
 /**

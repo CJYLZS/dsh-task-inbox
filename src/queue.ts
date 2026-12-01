@@ -58,6 +58,23 @@ export class TaskQueue {
     return this.ids.has(id)
   }
 
+  /**
+   * Take one waiting task out of the queue by identity.
+   *
+   * Used by the cancel channel: a task that has not started cannot be stopped
+   * any other way, and removing it here is what keeps it from running after the
+   * upstream said it is no longer wanted.
+   * @param id - task id.
+   * @returns the task that was waiting, or `undefined` when it was not queued.
+   */
+  remove(id: string): InboxTask | undefined {
+    const index = this.items.findIndex(task => task.id === id)
+    if (index < 0) return undefined
+    const [removed] = this.items.splice(index, 1)
+    this.ids.delete(id)
+    return removed
+  }
+
   /** Drop every waiting task, keeping the queue usable. */
   clear(): void {
     this.items.length = 0

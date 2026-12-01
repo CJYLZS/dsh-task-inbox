@@ -1,0 +1,150 @@
+---
+name: dsh-worker
+description: >-
+  Delegate heavy coding, codebase exploration, multi-file refactoring, or long
+  test-fix loops to a local DeepSeek Harness (DSH) worker through the
+  dsh-task-inbox file protocol, keeping this orchestrator's context small.
+  Use when a task requires broad file searching, large edits, or iterative test
+  runs that can be summarized back cleanly.
+---
+
+# Delegating Work to DeepSeek Harness (`dsh-worker`)
+
+Use the bundled zero-dependency Node script `scripts/dsh-inbox.mjs` (relative to
+this skill's directory) to talk to a local DeepSeek Harness running the
+`dsh-task-inbox` plugin. Never hand-craft task files with shell redirections or
+poll the inbox directory in a loop — the script handles atomic writes, liveness
+probing, cancellation, and zero-token waiting.
+
+## When to Delegate
+
+- **Delegate to DSH**: broad codebase investigation, multi-file refactors,
+  iterative bug-fix + test loops, log analysis, or repetitive edits where you
+  only need the final summary.
+- **Do it yourself**: reading 1–3 known files, small targeted edits, or quick
+  commands that do not justify a full worker turn.
+
+## Inbox Directory Resolution
+
+`dsh-inbox.mjs` resolves the inbox directory in this order:
+1. `--dir <path>`
+2. `$DSH_INBOX_DIR`
+3. `$DSH_HOME/inbox`
+4. `~/.dsh/inbox`
+
+## Commands
+
+### 1. Check worker liveness & queue
+
+```sh
+node <skill-dir>/scripts/dsh-inbox.mjs status
+```
+
+Returns `watching`, watched `dir`, currently `running` task id, `queued` ids,
+`last` result, and `worst_case_ms`. Exits `2` if DSH is not running or not
+watching that directory.
+
+### 2. Dispatch a task and wait for its summary
+
+```sh
+node <skill-dir>/scripts/dsh-inbox.mjs dispatch \
+  --cwd "/abs/path/to/repo" \
+  --mode read-only \
+  --timeout 300 \
+  --body "Investigate how auth tokens are refreshed. Report only: file paths, call chain, and any race conditions."
+```
+
+For multi-line or complex prompts, avoid shell quoting issues by passing
+`--body-file <path>` or piping stdin:
+
+```sh
+node <skill-dir>/scripts/dsh-inbox.mjs dispatch \
+  --cwd "/abs/path/to/repo" \
+  --mode edit \
+  --session "session-3f2a91c4" \
+  --body-file /path/to/task.txt
+```
+
+Key flags:
+- `--cwd <abs-path>` (**required**): absolute directory the worker operates in.
+  It is also the DSH session's sandbox boundary.
+- `--mode read-only|edit` (default: `read-only`): prompt directive telling the
+  worker whether it may modify files. Note that `mode` is a prompt convention,
+  not a hard sandbox — verify `--cwd` points to the intended repository.
+- `--session <id>` (optional): omit to start a new DSH conversation attached to
+  the `--cwd` workspace; pass the `session_id` from a previous result to
+  continue that warm conversation.
+- `--timeout <sec>` (optional): wall-clock cap for the worker turn.
+- `--no-wait`: publish the task and return the `task_id` immediately.
+- `--archive` (or `DSH_INBOX_ARCHIVE=1`): once the result has been printed, move
+  `result-<task-id>.md` into `<inbox-dir>/archive/`. Use it when this
+  orchestrator runs unattended and will never re-read a result; leave it off
+  when a human may want to open the file later.
+- `--json`: emit machine-readable JSON on stdout.
+
+### 3. Query a specific task
+
+```sh
+node <skill-dir>/scripts/dsh-inbox.mjs task <task-id>
+```
+
+Reports `unknown`, `queued`, `running`, or `finished` (with the result fields
+and body). `unknown` means the worker never saw that task id.
+
+`status` and `task` are read-only: they never change a task, a result, or a
+queued item, so query as often as you need. Add `--archive` (or export
+`DSH_INBOX_ARCHIVE=1`) when you also want the answer file they read moved into
+`<inbox-dir>/archive/`; without it every answer stays where it was for another
+reader.
+
+### 4. Cancel a superseded task
+
+Use this when you dispatched a task and then stopped wanting its result: the
+user redirected you, the plan changed, or the task went to the wrong repository.
+Cancelling is the cheap way to abandon it — it costs one file and one
+acknowledgement instead of waiting out the task, and it frees the worker's
+serial queue for the task that actually matters now.
+
+```sh
+node <skill-dir>/scripts/dsh-inbox.mjs cancel <task-id> --reason "superseded by user"
+```
+
+The CLI writes one `cancel-<cancel-id>.md` request, waits for
+`cancel-ack-<cancel-id>.md`, and prints what happened to the target:
+
+| Outcome | Meaning |
+| --- | --- |
+| `cancelled_queued` | Dequeued before it started; `result-<task-id>.md` now says `error`/`cancelled`. |
+| `cancelling_running` | The running turn was asked to stop; `result-<task-id>.md` arrives shortly. |
+| `already_finished` | Nothing was left to cancel; `result-<task-id>.md` was left untouched, so read it if you still want that work. |
+| `unknown` | The worker never saw that task id — a typo, or the wrong inbox directory. |
+
+Flags:
+- `--reason <text>` (optional): recorded with the request so the result file
+  explains why the work stopped.
+- `--timeout <sec>` (optional): cap on the ack wait; the default is the
+  `worst_case_ms` the liveness probe reported plus 60 seconds of grace.
+- `--archive` (or `DSH_INBOX_ARCHIVE=1`): move the ack into
+  `<inbox-dir>/archive/` once it has been read.
+
+## Writing a Good Work Order
+
+Every task body should be self-contained and specify:
+1. **Goal & scope**: exact module, bug, or feature to investigate or change.
+2. **Constraints**: files to avoid, coding conventions, or tests that must pass.
+3. **Verification**: exact build/typecheck/test command to run (for `edit` tasks).
+4. **Output format**: explicitly ask for a concise summary (e.g., *root cause,
+   files changed, verification output*) rather than raw logs or full files.
+
+## Handling Exit Codes & Follow-ups
+
+| Exit code | Meaning | Next step |
+| --- | --- | --- |
+| `0` | Task `done` | Read the summary; save `session_id` if you plan a follow-up turn in the same context. |
+| `1` | Task returned `error` or `timeout` | Inspect `error` and the result body. If `error` is `session-busy`, either omit `--session` to start a separate conversation or wait until it finishes. On `timeout`, narrow the scope or increase `--timeout`. |
+| `2` | Worker unreachable / CLI error | Confirm DSH is running and watching the inbox (`/inbox on <dir>` or `inboxDir` set in profile config), and that `--dir` / `DSH_INBOX_DIR` matches. |
+
+`cancel` uses the same `0` (acknowledged), `1` (refused, with the worker's
+`error` printed) and `2` (not watching, nothing written) codes, and adds `3`:
+the request was written but no acknowledgement arrived before the deadline, so
+the task may still be running and its result file may still appear.
