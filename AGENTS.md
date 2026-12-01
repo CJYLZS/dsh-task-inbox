@@ -8,7 +8,7 @@
 
 ## 目标版本与依赖纪律
 
-- 按 **0.2.2-rc.5** 开发与实测（`C:\Users\rookie\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 的 `desktopVersion` 就是这个值）；peer 只写地板 `>=0.2.2-rc.1`，dev 依赖精确钉版本。
+- 按 **0.2.2-rc.5** 开发与实测（`C:\Users\<user>\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 的 `desktopVersion` 就是这个值）；peer 只写地板 `>=0.2.2-rc.1`，dev 依赖精确钉版本。
 - **不要用 WSL 里的 `~/.dsh` 判断宿主版本。** WSL 的 `~` 是 `/home/<user>`，那里可能躺着一套更旧的 dsh；Windows 宿主的 profile 与运行时在 `C:\Users\<user>\.dsh`。判版本读 `dsh-runtimes/*/runtime.json`，不要读 `~/.dsh/profiles/node_modules`。
 - **运行时只允许 import 一个 `@deepseek-ai/*` 包：`@deepseek-ai/schemastery`**（`Config` schema）。其余一律 type-only：`dsh-agent` / `dsh-commands` / `dsh-session` / `dsh-api-session-controller` 都带进程级模块状态，第二份副本是首次调用才炸的静默故障。构建后 `lib/index.js` 的 import 列表只有 `@deepseek-ai/schemastery` 和 `node:*`，改动后对一眼。
 
