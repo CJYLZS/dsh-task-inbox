@@ -8,7 +8,9 @@ inside the Harness conversation; only the summary travels back. The orchestrator
 stays small no matter how much work the worker did.
 
 It can also ask what became of a dispatch: `query-<id>.md` is answered from the plugin's own
-state into `answer-<id>.md`, without waiting for a task or touching a conversation.
+state into `answer-<id>.md`, without waiting for a task or touching a conversation. While a task
+is still running, that answer reports what its turn is doing — recent assistant text and the tools
+it has called — so an orchestrator can tell a busy turn from a stuck one.
 
 ```
 upstream agent                          .dsh-inbox/                     this plugin
@@ -148,11 +150,13 @@ target: "20261201-152001"
 | `query_id` | no | Must match the file name when present. |
 | `kind` | **yes** | `status` or `task`. |
 | `target` | for `task` | Task id to report on. |
+| `progress_limit` | no | Samples a `running` answer may carry: default 5, at most 20. |
+| `progress_window_sec` | no | Only sample the last this many seconds of the turn; `0` or omitted means the whole turn. |
 
 | kind | what comes back |
 | --- | --- |
 | `status` | Watched directory, the running task, the queued task ids, the last result. |
-| `task` | `unknown`, `queued`, `running`, or `finished` for one task id — with the published result's fields and body when there is one. |
+| `task` | `unknown`, `queued`, `running`, or `finished` for one task id — with the published result's fields and body when there is one, and the running turn's recent progress while it is still running. |
 
 `unknown` is the answer that matters: the plugin never saw that task id, so the dispatch was lost
 or its result was never written. Send it again. The body of a query file is free-form and
@@ -193,6 +197,51 @@ scan interval, the watcher debounce, and the publish retry budget. With the defa
 it is not watching that directory — and waiting longer will not help. `/inbox status` prints the
 same value as `Query answer bound`.
 
+#### Progress while a task runs
+
+A `task` query answered while the worker is inside that task's turn carries a `progress` object as
+well. It is sampled from the session events this process already receives and kept in memory:
+nothing is written to disk, nothing is replayed, and no model is asked anything.
+
+```json
+{
+  "state": "running",
+  "result": null,
+  "body": "",
+  "progress": {
+    "session_id": "session-3f2a91c4",
+    "elapsed_sec": 320,
+    "last_activity_sec_ago": 5,
+    "tool_calls": 14,
+    "last_tool": "run_command",
+    "window_sec": 600,
+    "omitted_entries": 6,
+    "recent": [{ "at_sec": 210, "text": "The retry loop is the suspect." }]
+  }
+}
+```
+
+| field | meaning |
+| --- | --- |
+| `session_id` | Conversation running the task; `null` only in the moment before a new one exists. |
+| `elapsed_sec` | Seconds since the task started. |
+| `last_activity_sec_ago` | Seconds since the last sampled message or tool call. |
+| `tool_calls`, `last_tool` | How many tools the turn has called, and the most recent one. |
+| `window_sec` | Window the answer applied; `0` means the whole turn. |
+| `omitted_entries` | Samples the window held but the answer did not carry, so `recent.length + omitted_entries` is what it held. |
+| `recent` | Oldest first; `at_sec` is seconds from the start of the task. |
+
+Read `last_activity_sec_ago` against `tool_calls`: a rising gap with the count still climbing is a
+turn working quietly, while both standing still is a turn that has stalled. Only assistant text is
+sampled — never reasoning, never tool arguments, never tool output — because the question is
+whether the work is moving in the right direction, and tool traffic is both the bulkiest and the
+least trustworthy thing to forward.
+
+Each sample keeps at most 300 characters, and the whole list is capped by `maxProgressChars` (2000
+by default). Over budget, the oldest samples go first, so the newest progress always survives and
+`omitted_entries` says how much was dropped. `progress` is absent for `queued`, `finished` and
+`unknown` answers, so a consumer written before this existed still parses them unchanged.
+
 ### Cancel — written by the upstream
 
 ```markdown
@@ -209,7 +258,7 @@ Abandon it.
 | --- | --- | --- |
 | `cancel_id` | no | Must match the file name when present. |
 | `target` | **yes** | Task id to abandon, queued or running. |
-| `reason` | no | Free text for the human reading the result afterwards. |
+| `reason` | no | Why it is no longer wanted; repeated as `Reason: …` in the result body. |
 
 The body is ignored. Write it atomically like any other request (`cancel-<id>.tmp.md`, then
 rename); it is acknowledged within one scan, the same bound a query has. Cancelling is the only
@@ -274,6 +323,8 @@ never appear.
 - **A cancelled turn is a normal result.** Stopping a running task aborts its turn through the
   same path a timeout uses, so a cancelled task reports `status: "error"`, `error: "cancelled"`
   and whatever summary the turn had produced. Files it had already changed are left as they are.
+  The request's `reason`, when it had one, is repeated in the body below a `Reason:` line — the
+  same for a task stopped before it started.
 
 ## Configuration
 
@@ -287,6 +338,7 @@ never appear.
         archiveAfterHours: 0    # > 0: move spent files to archive/YYYY-MM/ when old
         defaultTimeoutSec: 300
         maxResultChars: 20000   # model output kept in a result file
+        maxProgressChars: 2000  # characters a task query spends on live progress
         sweepIntervalMs: 1000   # fallback scan; fs.watch is the fast path
 ```
 
@@ -329,6 +381,9 @@ result file and the file has moved.
 - **Queries are only answered while watching.** There is nothing to answer them from when
   `/inbox off`, so a query written then waits for the next `/inbox on` — past `worst_case_ms`,
   which is what that bound exists to tell you.
+- **Progress is memory-only, and only for the turn that is running.** A `task` query sees nothing
+  before the turn starts or after it ends, and a restart starts the sample empty: the events that
+  fed it belong to a process that is gone.
 - **The session controller is required for new or cold conversations.** It ships with the web
   and desktop bundles. A composition without it can still serve tasks to conversations that
   are already live; creating or resuming one reports an `error` result instead.

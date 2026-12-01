@@ -59,6 +59,8 @@ export interface InboxConfig {
   defaultTimeoutSec: number
   /** Model output kept in a result file; the remainder is cut with a marker. */
   maxResultChars: number
+  /** Characters a `task` query may spend on the running task's progress samples. */
+  maxProgressChars: number
   /** Fallback directory scan interval, in milliseconds. */
   sweepIntervalMs: number
 }
@@ -75,6 +77,7 @@ export interface InboxConfigVolatile {
   archiveAfterHours: Volatile<number>
   defaultTimeoutSec: Volatile<number>
   maxResultChars: Volatile<number>
+  maxProgressChars: Volatile<number>
   sweepIntervalMs: Volatile<number>
 }
 
@@ -96,6 +99,7 @@ export function plainConfig(config: InboxConfigInput): InboxConfig {
     archiveAfterHours: config.archiveAfterHours.get(),
     defaultTimeoutSec: config.defaultTimeoutSec.get(),
     maxResultChars: config.maxResultChars.get(),
+    maxProgressChars: config.maxProgressChars.get(),
     sweepIntervalMs: config.sweepIntervalMs.get(),
   }
 }
@@ -139,5 +143,6 @@ export const Config = z.object({
   archiveAfterHours: z.natural().default(0).volatile(),
   defaultTimeoutSec: z.natural().min(1).default(300).volatile(),
   maxResultChars: z.natural().min(1).default(20000).volatile(),
+  maxProgressChars: z.natural().min(1).default(2000).volatile(),
   sweepIntervalMs: z.natural().min(50).default(1000).volatile(),
 })

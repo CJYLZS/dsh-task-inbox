@@ -10,7 +10,9 @@
  * It can also ask what became of a dispatch. `query-<id>.md` is answered from
  * this plugin's own state — no model, no queue — into `answer-<id>.md`, so an
  * orchestrator that lost a result can tell "still queued" from "never seen"
- * without waiting out a task it cannot see.
+ * without waiting out a task it cannot see. A `task` query answered while the
+ * turn is still running also reports what that turn is doing, sampled from the
+ * session events this process already receives.
  *
  * And it can abandon one. `cancel-<id>.md` names a task to stop — queued or
  * already running — and `cancel-ack-<id>.md` reports what happened to it. That
@@ -72,6 +74,14 @@ export type {
   TaskResult,
   TaskState,
 } from './query.ts'
+export {
+  PROGRESS_BUFFER_CAPACITY,
+  PROGRESS_DEFAULT_LIMIT,
+  PROGRESS_ENTRY_CHARS,
+  PROGRESS_MAX_LIMIT,
+  ProgressBuffer,
+} from './progress.ts'
+export type { ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
 export { answerBoundMs } from './inbox-service.ts'
 export type { InboxStatus } from './inbox-service.ts'
 export { composePrompt, dispatchTask } from './dispatch.ts'

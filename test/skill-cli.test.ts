@@ -10,7 +10,9 @@ import { join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { InboxService } from '../src/inbox-service.ts'
 import type { InboxConfig } from '../src/config.ts'
-import type { RunOutcome, SessionPort, SessionStatus } from '../src/dispatch.ts'
+import { CANCELLED_ABORT } from '../src/dispatch.ts'
+import type { RunOptions, RunOutcome, SessionPort, SessionStatus } from '../src/dispatch.ts'
+import type { ProgressEvent } from '../src/progress.ts'
 
 const CLI_PATH = resolve(import.meta.dirname, '..', 'skills', 'dsh-worker', 'scripts', 'dsh-inbox.mjs')
 
@@ -28,6 +30,7 @@ const FAST_CONFIG: InboxConfig = {
   archiveAfterHours: 0,
   defaultTimeoutSec: 30,
   maxResultChars: 4000,
+  maxProgressChars: 2000,
   sweepIntervalMs: 80,
 }
 
@@ -35,7 +38,11 @@ class FakePort implements SessionPort {
   readonly created: string[] = []
   readonly prompts: { sessionId: string; prompt: string }[] = []
   readonly statuses = new Map<string, SessionStatus>()
+  /** Facts reported as soon as a turn starts, standing in for session events. */
+  readonly emits: ProgressEvent[] = []
   outcome: RunOutcome = { kind: 'settled', text: 'Summary: all checks passed.', reason: { kind: 'completed' } }
+  /** When set, `run` waits on it so a test can hold one turn open. */
+  gate: Promise<RunOutcome> | undefined
 
   status(sessionId: string): SessionStatus | undefined {
     return this.statuses.get(sessionId)
@@ -46,9 +53,21 @@ class FakePort implements SessionPort {
     return 'session-cli-1'
   }
 
-  async run(sessionId: string, prompt: string): Promise<RunOutcome> {
+  async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt })
-    return this.outcome
+    for (const event of this.emits) options.onProgress(event)
+    if (this.gate === undefined) return this.outcome
+    const abandoned = new Promise<RunOutcome>((resolve) => {
+      const stop = (): void => {
+        resolve({
+          kind: 'aborted',
+          cause: options.signal.reason === CANCELLED_ABORT ? 'cancelled' : 'plugin-stopped',
+        })
+      }
+      if (options.signal.aborted) stop()
+      else options.signal.addEventListener('abort', stop, { once: true })
+    })
+    return Promise.race([this.gate, abandoned])
   }
 }
 
@@ -696,4 +715,63 @@ test('status and task archive only the answer they read, and only when asked', a
   } finally {
     await worker.stop()
   }
+})
+test('task --limit and --window-sec narrow the progress block the plugin answers with', async () => {
+  const dir = await makeInbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.emits.push(
+    { kind: 'text', at: Date.now(), text: 'Checking the parser first.' },
+    { kind: 'tool', at: Date.now(), name: 'read' },
+  )
+  const service = new InboxService({
+    port,
+    config: () => FAST_CONFIG,
+    logger: { warn: () => {} },
+  })
+  await service.start(dir)
+  try {
+    await publish(dir, 'task-live-1.md', `---\ncwd: ${JSON.stringify(dir)}\n---\n\nFind the regression.\n`)
+    const deadline = Date.now() + 3000
+    while (port.prompts.length === 0) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for the task to be admitted')
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+
+    const queried = await runCli([
+      'task', 'live-1',
+      '--dir', dir,
+      '--probe-ms', '1500',
+      '--limit', '2',
+      '--window-sec', '60',
+    ])
+    assert.equal(queried.code, 0, queried.stderr)
+    assert.match(queried.stdout, /state: running/u)
+    assert.match(queried.stdout, /window_sec: 60/u)
+    assert.match(queried.stdout, /Checking the parser first\./u)
+    assert.match(queried.stdout, /tool_calls: 1 \(last: read\)/u)
+  } finally {
+    held.resolve({ kind: 'settled', text: 'Found it.', reason: { kind: 'completed' } })
+    await service.stop()
+  }
+})
+
+test('the task query writes its progress parameters verbatim and refuses a zero limit', async () => {
+  // No worker: the request stays on disk unanswered, which is how this test
+  // reads back what the client actually serialized.
+  const dir = await makeInbox()
+
+  const pending = await runCli(['task', 'live-1', '--dir', dir, '--probe-ms', '300', '--limit', '2', '--window-sec', '60'])
+  assert.equal(pending.code, 2)
+  const queries = (await readdir(dir)).filter(name => name.startsWith('query-') && name.endsWith('.md'))
+  assert.equal(queries.length, 1)
+  const request = await readFile(join(dir, queries[0] ?? ''), 'utf8')
+  assert.match(request, /progress_limit: 2/u)
+  assert.match(request, /progress_window_sec: 60/u)
+
+  const refused = await runCli(['task', 'live-1', '--dir', dir, '--probe-ms', '200', '--limit', '0'])
+  assert.equal(refused.code, 2)
+  assert.match(refused.stderr, /--limit must be a positive integer/u)
+  assert.equal((await readdir(dir)).filter(name => name.startsWith('query-')).length, 1)
 })

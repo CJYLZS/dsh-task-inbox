@@ -18,11 +18,17 @@
 
 import {
   isFileId,
+  nonNegativeInteger,
   quoteScalar,
   splitFrontmatter,
   type ParseFailure,
   type ResultStatus,
 } from './protocol.ts'
+import {
+  PROGRESS_DEFAULT_LIMIT,
+  PROGRESS_MAX_LIMIT,
+  type ProgressSnapshot,
+} from './progress.ts'
 
 /** The questions this plugin answers. */
 export const QUERY_KINDS = ['status', 'task'] as const
@@ -44,6 +50,13 @@ export interface InboxQuery {
   readonly kind: QueryKind
   /** Task id a `task` query asks about; empty for `status`. */
   readonly target: string
+  /**
+   * Samples a `task` answer may carry, from `progress_limit`; already clamped
+   * to {@link PROGRESS_MAX_LIMIT}.
+   */
+  readonly progressLimit: number
+  /** Window a `task` answer may sample from, from `progress_window_sec`; `0` is unlimited. */
+  readonly progressWindowSec: number
 }
 
 /** A parsed query or the reason it was rejected. */
@@ -83,6 +96,14 @@ export interface TaskPayload {
   readonly result: TaskResult | null
   /** Result body, already truncated to the configured budget. */
   readonly body: string
+  /**
+   * What the running turn is doing, present exactly when `state` is `running`.
+   *
+   * Absent for every other state rather than `null`: a finished task already
+   * has a result to read, and omitting the field keeps those answers byte for
+   * byte what they were before progress existed.
+   */
+  readonly progress?: ProgressSnapshot
 }
 
 /** An answered query, as it is written to disk. */
@@ -117,6 +138,10 @@ function reject(message: string): ParseFailure {
  * `kind` is required: the payload differs per kind, and a default here would
  * answer a question the upstream did not ask. A free-form body is ignored, so
  * an upstream may leave notes in the file it writes.
+ *
+ * A `task` query may also narrow the progress block with `progress_limit` and
+ * `progress_window_sec`; both are optional, and both keep their defaults when a
+ * file written before they existed omits them.
  * @param id - query id derived from the file name.
  * @param source - complete query file contents.
  * @returns the query, or the reason the file was refused.
@@ -145,7 +170,30 @@ export function parseQuery(id: string, source: string): QueryParseResult {
     }
   }
 
-  return { ok: true, query: { id, kind, target } }
+  const limitRaw = block.fields.get('progress_limit')
+  let progressLimit = PROGRESS_DEFAULT_LIMIT
+  if (limitRaw !== undefined && limitRaw !== '') {
+    const parsed = nonNegativeInteger(limitRaw)
+    if (parsed === undefined || parsed === 0) {
+      return reject(`frontmatter progress_limit must be a positive whole number, got ${JSON.stringify(limitRaw)}`)
+    }
+    // Asking for more than the ceiling is honoured as the ceiling rather than
+    // refused: the upstream gets a bounded answer either way, and the count it
+    // did not receive is reported as `omitted_entries`.
+    progressLimit = Math.min(parsed, PROGRESS_MAX_LIMIT)
+  }
+
+  const windowRaw = block.fields.get('progress_window_sec')
+  let progressWindowSec = 0
+  if (windowRaw !== undefined && windowRaw !== '') {
+    const parsed = nonNegativeInteger(windowRaw)
+    if (parsed === undefined) {
+      return reject(`frontmatter progress_window_sec must be a whole number of seconds, got ${JSON.stringify(windowRaw)}`)
+    }
+    progressWindowSec = parsed
+  }
+
+  return { ok: true, query: { id, kind, target, progressLimit, progressWindowSec } }
 }
 
 /**

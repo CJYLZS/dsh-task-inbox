@@ -28,6 +28,7 @@ const BASE: InboxConfig = {
   archiveAfterHours: 0,
   defaultTimeoutSec: 60,
   maxResultChars: 2000,
+  maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
 }
 
@@ -44,6 +45,7 @@ function configInput(overrides: Partial<InboxConfig> = {}): InboxConfigInput {
     archiveAfterHours: { get: () => plain.archiveAfterHours },
     defaultTimeoutSec: { get: () => plain.defaultTimeoutSec },
     maxResultChars: { get: () => plain.maxResultChars },
+    maxProgressChars: { get: () => plain.maxProgressChars },
     sweepIntervalMs: { get: () => plain.sweepIntervalMs },
   } as unknown as InboxConfigInput
 }

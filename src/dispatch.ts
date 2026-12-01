@@ -17,6 +17,7 @@
 
 import type { TurnEndReason } from '@deepseek-ai/dsh-session'
 import type { InboxTask, ResultStatus } from './protocol.ts'
+import type { ProgressEvent } from './progress.ts'
 
 /** Whether a live conversation is inside a turn. */
 export type SessionStatus = 'idle' | 'running'
@@ -59,6 +60,13 @@ export interface RunOptions {
    * the plugin's lifetime. The abort reason says which.
    */
   readonly signal: AbortSignal
+  /**
+   * Sink for the facts a `task` query reports while the turn runs.
+   *
+   * Called synchronously from the session listener, so it must stay cheap: the
+   * worker appends to a bounded in-memory buffer and writes nothing.
+   */
+  readonly onProgress: (event: ProgressEvent) => void
 }
 
 /** How one prompted turn ended. */
@@ -149,7 +157,9 @@ export function composePrompt(task: InboxTask): string {
  *
  * @param port - host capabilities.
  * @param task - parsed task.
- * @param options - plugin lifetime cancellation.
+ * @param options - plugin lifetime cancellation and the progress sink.
+ * @param options.signal - cancellation for this attempt.
+ * @param options.onProgress - sink for live progress facts.
  * @returns the terminal state to publish.
  * @throws when the host refuses to create the session or admit the prompt; the
  *   caller turns that into an `error` result.
@@ -157,7 +167,7 @@ export function composePrompt(task: InboxTask): string {
 export async function dispatchTask(
   port: SessionPort,
   task: InboxTask,
-  options: { readonly signal: AbortSignal },
+  options: { readonly signal: AbortSignal; readonly onProgress: (event: ProgressEvent) => void },
 ): Promise<DispatchOutcome> {
   let sessionId = task.sessionId
   if (sessionId === '') {
@@ -166,9 +176,15 @@ export async function dispatchTask(
     return { sessionId, status: 'error', body: busyMessage(sessionId), error: 'session-busy' }
   }
 
+  // Reported before the turn starts, so a `task` query that arrives once the
+  // worker is busy always names the conversation it is waiting on — including
+  // the one this dispatch just created and the upstream has not seen yet.
+  options.onProgress({ kind: 'session', sessionId })
+
   const outcome = await port.run(sessionId, composePrompt(task), {
     timeoutMs: task.timeoutSec * 1000,
     signal: options.signal,
+    onProgress: options.onProgress,
   })
   return interpret(sessionId, outcome)
 }

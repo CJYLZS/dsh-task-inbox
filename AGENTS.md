@@ -28,6 +28,11 @@
 - **取消回执无论接受还是拒绝都要写。** 接受时 `ok: "true"` + `outcome`（`cancelled_queued` / `cancelling_running` / `already_finished` / `unknown`），拒绝时 `ok: "false"` + `error`。不写等于上游永远阻塞，和查询一个道理。
 - **取消的分支各有归属。** 在队列里：`queue.remove()` + 立刻发布 `error` / `cancelled` 结果并释放认领；正在跑：`runningAbort.abort(CANCELLED_ABORT)`，结果由 `execute()` 自己写（回执不等回合收敛）；已有结果：**不许覆盖**，回 `already_finished`；已发布但还没被认领：先赢下那次 claim rename 再删掉（赢了它就进不了队列），同样回 `cancelled_queued`；其余一律 `unknown`，不要猜。判断顺序必须是 队列 → 在跑 → 有结果 → 已发布 → unknown，否则"上游重投一个已完成的任务 id"会被当成可取消而覆盖掉旧结果。
 - **取消 id 不能以 `ack-` 开头**，否则它的请求文件名就是别人的回执名；列 `cancel-` 通道时也要把 `cancel-ack-` 滤掉。
+- **取消的 `reason` 必须落进结果正文。** 两条取消路径（排队中被移除、回合被中止）写的都是固定文案，`reason` 非空时追加一行 `Reason: <reason>`，否则上游写了等于没写。运行中的那条靠 `runningCancelReason` 暂存、`execute()` 结算时读取，结算后随 `runningProgress` 一起清空——不清就会串到下一单。
+- **进度只采助手文本，且只存在内存里。** `session-port` 把 `assistant/message` 的文本和 `tool/call` 的工具名同步给 `InboxService` 的 `ProgressBuffer`（容量 50），绝不采 reasoning、工具入参或工具输出：要回答的是"方向对不对"，而工具流量既最占篇幅又最不可信。空文本不算活动，否则只会调工具的回合看起来像在说话。
+- **进度的预算是两道，且从最旧的开始淘汰。** 单条 300 字符，总量由 `maxProgressChars`（默认 2000）约束；`omitted_entries` = 窗口内的条数 − 回答带上的条数，调用方据此知道少看了多少。`progress_limit` 超过 20 按 20 算（夹紧而不是拒绝），`progress_window_sec` 为 0 表示不限窗口。
+- **`progress` 只在 `state === "running"` 时出现**，其余状态连字段都不写：已完成的任务有结果可读，省略字段让旧消费方读到的答案一字不差。
+- **进度缓冲属于一次尝试，不属于 worker。** `execute()` 开头新建、`finally` 里连同 `runningCancelReason` 一起清空；留着它就会让下一单的 `task` 查询看到上一单的采样。
 - **每个任务一个 `AbortController`，不要直接传 lifetime。** 端口要靠 abort reason 区分"插件停了"（`plugin-stopped`）和"上游取消了"（`cancelled`），两者对上游的含义相反。也不要图省事用 `AbortSignal.any`：它留不下原因，而且每跑一个任务就在 lifetime 上挂一个监听器。
 - **归档只动成品文件。** 只有 `result-*`、`answer-*`、`cancel-ack-*` 会被按年龄移进 `archive/YYYY-MM/`；`task-*`、`query-*`、`cancel-*`、`.running` 认领、`.tmp` 写入一律不动——没被读过的请求是还没做完的活。`archiveAfterHours` 默认 0（关闭）。
 - **归档会让 `task` 查询答 `unknown`**，因为查询读的是结果文件。这是有意的取舍，文档里必须写着。
@@ -60,7 +65,7 @@
 
 - **不要动 `C:\Users\<user>\.dsh`**（用户的 desktop profile 与全部会话都在里面）。每次验证用独立 `DSH_HOME`，起服务前先断言它落在 `D:\dsh-verify\` 之下。
 - 隔离 Web profile 必须自带 provider patch（只复制凭据不够，模型目录会是空的），并且用高位端口；服务是常驻进程，`run_in_background` + 重定向日志，不要对启动它的 job 用 `wait: true`。
-- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；`autoWatch: true`（或导出 `DSH_INBOX_DIR`）时不用命令就已经在监听；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对；投一个 `kind: "status"` 查询能在任务跑着的时候拿到 `answer-*.md`，并且 `worst_case_ms` 与实际耗时相符；投一个 `cancel-*.md` 取消正在跑的会话，会话确实中止且结果是 `error` / `cancelled`；`archiveAfterHours` 打开后过期的结果落到 `archive/YYYY-MM/` 而输入文件一个没动。
+- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；`autoWatch: true`（或导出 `DSH_INBOX_DIR`）时不用命令就已经在监听；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对；投一个 `kind: "status"` 查询能在任务跑着的时候拿到 `answer-*.md`，并且 `worst_case_ms` 与实际耗时相符；对正在跑的任务投 `kind: "task"` 查询能拿到 `progress`（`recent` 里有这一回合说过的话、`tool_calls` 与 `last_tool` 对得上、`session_id` 是那一单），且结果出来之后再查就没有 `progress` 了；投一个带 `reason` 的 `cancel-*.md`，结果正文里出现 `Reason:`；`archiveAfterHours` 打开后过期的结果落到 `archive/YYYY-MM/` 而输入文件一个没动。
 
 ## 搜索
 

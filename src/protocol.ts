@@ -274,10 +274,14 @@ function unquote(value: string): string {
 
 /**
  * Read a non-negative integer from a frontmatter scalar.
+ *
+ * Shared by every document that counts something — a timeout, a duration, a
+ * number of progress samples — so one rule decides what counts as a number in
+ * this protocol.
  * @param raw - scalar as written.
  * @returns the number, or `undefined` when it is not a non-negative integer.
  */
-function nonNegativeInteger(raw: string): number | undefined {
+export function nonNegativeInteger(raw: string): number | undefined {
   if (!/^\d+$/u.test(raw)) return undefined
   const value = Number(raw)
   return Number.isSafeInteger(value) ? value : undefined

@@ -49,10 +49,12 @@ import {
   formatAnswer,
   parseQuery,
   type InboxAnswer,
+  type InboxQuery,
   type StatusPayload,
   type TaskPayload,
   type TaskResult,
 } from './query.ts'
+import { ProgressBuffer, type ProgressSnapshot } from './progress.ts'
 import type { InboxConfig } from './config.ts'
 
 /** What the last finished task reported. */
@@ -150,6 +152,8 @@ export class InboxService {
   private answeredCancels = 0
   private lastArchiveAt = 0
   private runningAbort: AbortController | undefined
+  private runningProgress: ProgressBuffer | undefined
+  private runningCancelReason: string | undefined
   private lifetime = new AbortController()
 
   /**
@@ -215,6 +219,8 @@ export class InboxService {
     this.directory = undefined
     this.running = undefined
     this.runningAbort = undefined
+    this.runningProgress = undefined
+    this.runningCancelReason = undefined
     this.answeredQueries = 0
     this.answeredCancels = 0
   }
@@ -409,7 +415,7 @@ export class InboxService {
     const base = { cancelId: cancel.id, target: cancel.target, worstCaseMs }
     const removed = this.queue.remove(cancel.target)
     if (removed !== undefined) {
-      const written = await this.publishCancelled(directory, removed)
+      const written = await this.publishCancelled(directory, removed, cancel.reason)
       return {
         ...base,
         ok: written,
@@ -425,7 +431,10 @@ export class InboxService {
     if (this.running === cancel.target) {
       // The turn reports its own result through `execute`: this only starts the
       // stop, so the acknowledgement can be published within one scan instead of
-      // waiting for a conversation to unwind.
+      // waiting for a conversation to unwind. The reason is stashed here because
+      // the abort channel carries only which of the two causes it was; `execute`
+      // reads it while settling and clears it with the rest of the attempt.
+      this.runningCancelReason = cancel.reason
       this.runningAbort?.abort(CANCELLED_ABORT)
       return { ...base, ok: true, outcome: 'cancelling_running' }
     }
@@ -442,7 +451,7 @@ export class InboxService {
       const task: InboxTask = parsed.ok
         ? parsed.task
         : { id: cancel.target, cwd: '', sessionId: '', mode: 'read-only', timeoutSec: 0, body: '' }
-      const written = await this.publishCancelled(directory, task)
+      const written = await this.publishCancelled(directory, task, cancel.reason)
       return {
         ...base,
         ok: written,
@@ -490,9 +499,10 @@ export class InboxService {
    * abandoned, and what it needs back is the same file.
    * @param directory - bound directory.
    * @param task - the task that will not run.
+   * @param reason - the upstream's own explanation, repeated in the body.
    * @returns whether the result reached the directory.
    */
-  private async publishCancelled(directory: InboxDirectory, task: InboxTask): Promise<boolean> {
+  private async publishCancelled(directory: InboxDirectory, task: InboxTask, reason: string): Promise<boolean> {
     const written = await this.publish(directory, {
       taskId: task.id,
       status: 'error',
@@ -500,7 +510,7 @@ export class InboxService {
       cwd: task.cwd,
       durationSec: 0,
       error: 'cancelled',
-      body: CANCELLED_BEFORE_START,
+      body: withCancelReason(CANCELLED_BEFORE_START, reason),
     })
     if (!written) return false
     this.last = { id: task.id, status: 'error' }
@@ -615,7 +625,7 @@ export class InboxService {
             kind: query.kind,
             target: query.target,
             worstCaseMs,
-            payload: await this.taskPayload(directory, query.target),
+            payload: await this.taskPayload(directory, query),
           }
         default:
           // QUERY_KINDS is closed and parseQuery refuses anything outside it, so
@@ -651,13 +661,23 @@ export class InboxService {
    * `running` even while its result is being written, then a published result
    * makes it `finished`, and everything this worker never saw is `unknown` —
    * which is the signal that a dispatch was lost and should be sent again.
+   *
+   * Only a running task carries progress, and it is read from memory: the
+   * buffer belongs to the attempt, so a finished task cannot report the progress
+   * of the one that replaced it.
    * @param directory - bound directory.
-   * @param target - task id asked about.
+   * @param query - the `task` query, whose target and progress parameters are read.
    * @returns the reported state.
    * @throws when the result file exists but cannot be read.
    */
-  private async taskPayload(directory: InboxDirectory, target: string): Promise<TaskPayload> {
-    if (this.running === target) return { state: 'running', result: null, body: '' }
+  private async taskPayload(directory: InboxDirectory, query: InboxQuery): Promise<TaskPayload> {
+    const target = query.target
+    if (this.running === target) {
+      const progress = this.progressSnapshot(query)
+      return progress === undefined
+        ? { state: 'running', result: null, body: '' }
+        : { state: 'running', result: null, body: '', progress }
+    }
     if (this.queue.has(target)) return { state: 'queued', result: null, body: '' }
     const text = await directory.readResult(target)
     if (text === undefined) return { state: 'unknown', result: null, body: '' }
@@ -683,6 +703,26 @@ export class InboxService {
       result,
       body: truncateResult(published.body, this.options.config().maxResultChars),
     }
+  }
+
+  /**
+   * Read the running attempt's progress through the query's own limits.
+   *
+   * The character budget is a deployment setting and the entry limit and window
+   * are the query's; neither can grow the answer past what the configuration
+   * allows, because the total budget is applied last and drops the oldest
+   * samples first.
+   * @param query - the `task` query that asked.
+   * @returns the block to report, or `undefined` when no attempt is running.
+   */
+  private progressSnapshot(query: InboxQuery): ProgressSnapshot | undefined {
+    const progress = this.runningProgress
+    if (progress === undefined) return undefined
+    return progress.snapshot({
+      limit: query.progressLimit,
+      windowSec: query.progressWindowSec,
+      maxChars: this.options.config().maxProgressChars,
+    })
   }
 
   /**
@@ -755,9 +795,17 @@ export class InboxService {
     const taskAbort = new AbortController()
     this.runningAbort = taskAbort
     const releaseAbort = forwardAbort(this.lifetime.signal, taskAbort)
+    // Progress is bound to this attempt, not to the worker: a query answered
+    // after the result is published must not see this task's samples again.
+    const progress = new ProgressBuffer(started)
+    this.runningProgress = progress
+    this.runningCancelReason = undefined
     let outcome: DispatchOutcome
     try {
-      outcome = await dispatchTask(this.options.port, task, { signal: taskAbort.signal })
+      outcome = await dispatchTask(this.options.port, task, {
+        signal: taskAbort.signal,
+        onProgress: event => { progress.record(event) },
+      })
     } catch (error: unknown) {
       const message = describe(error)
       outcome = { sessionId: task.sessionId, status: 'error', body: message, error: message }
@@ -769,7 +817,11 @@ export class InboxService {
       cwd: task.cwd,
       durationSec: Math.max(0, Math.round((Date.now() - started) / 1000)),
       ...outcome.error === undefined ? {} : { error: outcome.error },
-      body: truncateResult(outcome.body, this.options.config().maxResultChars),
+      body: truncateResult(
+        // The upstream's own words, repeated where a human reads the outcome.
+        outcome.error === 'cancelled' ? withCancelReason(outcome.body, this.runningCancelReason) : outcome.body,
+        this.options.config().maxResultChars,
+      ),
     }
     try {
       await this.publish(directory, result)
@@ -778,6 +830,8 @@ export class InboxService {
     } finally {
       releaseAbort()
       this.runningAbort = undefined
+      this.runningProgress = undefined
+      this.runningCancelReason = undefined
       // Released only once the result is on disk: a `task` query that arrives in
       // this window must see `running`, never `unknown`.
       this.running = undefined
@@ -853,6 +907,22 @@ function forwardAbort(lifetime: AbortSignal, task: AbortController): () => void 
   const forward = (): void => { task.abort(ABORT_PLUGIN_STOPPED) }
   lifetime.addEventListener('abort', forward, { once: true })
   return () => { lifetime.removeEventListener('abort', forward) }
+}
+
+/**
+ * Repeat the upstream's own explanation under a cancellation body.
+ *
+ * Both cancellation paths — dequeued before it started, and stopped mid-turn —
+ * write fixed prose that says what the state means, and the one thing that
+ * makes it specific is the reason the request carried. Appending it keeps the
+ * fixed part intact while answering "why did this stop" where a human looks.
+ * @param body - fixed cancellation text.
+ * @param reason - the request's `reason`; empty or absent when it gave none.
+ * @returns the body, with the reason below it when there is one.
+ */
+function withCancelReason(body: string, reason: string | undefined): string {
+  if (reason === undefined || reason === '') return body
+  return `${body}\n\nReason: ${reason}`
 }
 
 /**

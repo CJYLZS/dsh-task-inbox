@@ -259,6 +259,8 @@ async function runQuery(dir, kind, target, waitMs, options = {}) {
     `query_id: ${JSON.stringify(queryId)}`,
     `kind: ${JSON.stringify(kind)}`,
     ...(target ? [`target: ${JSON.stringify(target)}`] : []),
+    ...(options.progressLimit === undefined ? [] : [`progress_limit: ${options.progressLimit}`]),
+    ...(options.progressWindowSec === undefined ? [] : [`progress_window_sec: ${options.progressWindowSec}`]),
     '---',
     '',
   ]
@@ -324,6 +326,14 @@ function parsePositiveInt(raw, flagName) {
   return num
 }
 
+function parseNonNegativeInt(raw, flagName) {
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error(`${flagName} must be a whole number of 0 or more, got ${JSON.stringify(raw)}`)
+  }
+  return num
+}
+
 function formatStatusText(res) {
   const p = res.payload ?? {}
   const lines = [
@@ -352,6 +362,24 @@ function formatTaskQueryText(res) {
   }
   if (p.body) {
     lines.push('', p.body)
+  }
+  if (p.progress) {
+    const progress = p.progress
+    lines.push(
+      '',
+      `progress: ${progress.elapsed_sec}s elapsed, last sign of life ${progress.last_activity_sec_ago}s ago`,
+      `session_id: ${progress.session_id ?? '(not created yet)'}`,
+      `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
+      `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
+      `omitted_entries: ${progress.omitted_entries}`,
+    )
+    const recent = Array.isArray(progress.recent) ? progress.recent : []
+    if (recent.length === 0) {
+      lines.push('recent: (nothing said yet)')
+    } else {
+      lines.push('recent:')
+      for (const sample of recent) lines.push(`  [+${sample.at_sec}s] ${sample.text}`)
+    }
   }
   return lines.join('\n')
 }
@@ -430,6 +458,10 @@ function printUsage() {
     '                         (also enabled by DSH_INBOX_ARCHIVE=1)',
     '  --json                 Emit machine-readable JSON on stdout',
     '',
+    'Task query options:',
+    '  --limit <n>            Progress samples to report while the task runs (default: 5, max: 20)',
+    '  --window-sec <sec>     Only sample the last <sec> seconds of the turn (0 = no window)',
+    '',
     'Dispatch options:',
     '  --cwd <abs-path>       Absolute working directory for the worker (required)',
     '  --mode <mode>          read-only (default) or edit',
@@ -478,6 +510,8 @@ async function cmdTask(argv) {
     options: {
       dir: { type: 'string' },
       'probe-ms': { type: 'string' },
+      limit: { type: 'string' },
+      'window-sec': { type: 'string' },
       archive: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
@@ -489,7 +523,13 @@ async function cmdTask(argv) {
   }
   const dir = values.dir?.trim() || defaultInboxDir()
   const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
-  const res = await runQuery(dir, 'task', target, probeMs, { archive: shouldArchive(values) })
+  const res = await runQuery(dir, 'task', target, probeMs, {
+    archive: shouldArchive(values),
+    // Omitted rather than defaulted here: the plugin owns the defaults, and a
+    // client that restated them would drift from the one place they are decided.
+    progressLimit: values.limit ? parsePositiveInt(values.limit, '--limit') : undefined,
+    progressWindowSec: values['window-sec'] ? parseNonNegativeInt(values['window-sec'], '--window-sec') : undefined,
+  })
   if (values.json) {
     console.log(JSON.stringify(res, null, 2))
   } else if (res.ok) {

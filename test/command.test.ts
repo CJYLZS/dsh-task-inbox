@@ -26,6 +26,7 @@ const CONFIG: InboxConfig = {
   archiveAfterHours: 0,
   defaultTimeoutSec: 60,
   maxResultChars: 2000,
+  maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
 }
 

@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { splitFrontmatter } from '../src/protocol.ts'
+import { PROGRESS_MAX_LIMIT } from '../src/progress.ts'
 import { formatAnswer, parseQuery } from '../src/query.ts'
 
 /**
@@ -21,14 +22,86 @@ function readAnswer(text: string): { fields: ReadonlyMap<string, string>; body: 
 
 test('a status query needs nothing but its kind', () => {
   const parsed = parseQuery('q1', '---\nkind: "status"\n---\n')
-  assert.deepEqual(parsed, { ok: true, query: { id: 'q1', kind: 'status', target: '' } })
+  assert.deepEqual(parsed, {
+    ok: true,
+    query: { id: 'q1', kind: 'status', target: '', progressLimit: 5, progressWindowSec: 0 },
+  })
 })
 
 test('a task query carries the task it asks about', () => {
   const parsed = parseQuery('q2', '---\nquery_id: "q2"\nkind: "task"\ntarget: "20261201-152001"\n---\n')
   assert.deepEqual(parsed, {
     ok: true,
-    query: { id: 'q2', kind: 'task', target: '20261201-152001' },
+    query: { id: 'q2', kind: 'task', target: '20261201-152001', progressLimit: 5, progressWindowSec: 0 },
+  })
+})
+
+test('a task query may ask for fewer samples and a narrower window', () => {
+  const parsed = parseQuery(
+    'q10',
+    '---\nkind: "task"\ntarget: "a1"\nprogress_limit: 2\nprogress_window_sec: 600\n---\n',
+  )
+  assert.deepEqual(parsed, {
+    ok: true,
+    query: { id: 'q10', kind: 'task', target: 'a1', progressLimit: 2, progressWindowSec: 600 },
+  })
+})
+
+test('asking for more samples than the ceiling is answered with the ceiling', () => {
+  const parsed = parseQuery('q11', '---\nkind: "task"\ntarget: "a1"\nprogress_limit: 500\n---\n')
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.equal(parsed.query.progressLimit, PROGRESS_MAX_LIMIT)
+})
+
+test('a progress limit of zero is refused, because it asks for nothing', () => {
+  const parsed = parseQuery('q12', '---\nkind: "task"\ntarget: "a1"\nprogress_limit: 0\n---\n')
+  assert.equal(parsed.ok, false)
+  if (!parsed.ok) assert.match(parsed.error, /progress_limit must be a positive whole number/u)
+})
+
+test('a progress window that is not a whole number of seconds is refused', () => {
+  const parsed = parseQuery('q13', '---\nkind: "task"\ntarget: "a1"\nprogress_window_sec: "-5"\n---\n')
+  assert.equal(parsed.ok, false)
+  if (!parsed.ok) assert.match(parsed.error, /progress_window_sec must be a whole number/u)
+})
+
+test('a running answer carries the progress block', () => {
+  const text = formatAnswer({
+    queryId: 'q14',
+    kind: 'task',
+    target: 'a1',
+    worstCaseMs: 1150,
+    payload: {
+      state: 'running',
+      result: null,
+      body: '',
+      progress: {
+        session_id: 'session-3f2a91c4',
+        elapsed_sec: 320,
+        last_activity_sec_ago: 5,
+        tool_calls: 14,
+        last_tool: 'run_command',
+        window_sec: 600,
+        omitted_entries: 6,
+        recent: [{ at_sec: 210, text: 'The retry loop is the suspect.' }],
+      },
+    },
+  })
+  const { body } = readAnswer(text)
+  assert.deepEqual(body, {
+    state: 'running',
+    result: null,
+    body: '',
+    progress: {
+      session_id: 'session-3f2a91c4',
+      elapsed_sec: 320,
+      last_activity_sec_ago: 5,
+      tool_calls: 14,
+      last_tool: 'run_command',
+      window_sec: 600,
+      omitted_entries: 6,
+      recent: [{ at_sec: 210, text: 'The retry loop is the suspect.' }],
+    },
   })
 })
 

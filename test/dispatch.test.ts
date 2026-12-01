@@ -6,7 +6,17 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { composePrompt, dispatchTask, interpret, type RunOutcome, type SessionPort, type SessionStatus } from '../src/dispatch.ts'
+import {
+  composePrompt,
+  dispatchTask,
+  interpret,
+  type DispatchOutcome,
+  type RunOptions,
+  type RunOutcome,
+  type SessionPort,
+  type SessionStatus,
+} from '../src/dispatch.ts'
+import type { ProgressEvent } from '../src/progress.ts'
 import type { InboxTask } from '../src/protocol.ts'
 
 /** A port that records what the dispatcher asked of it. */
@@ -36,11 +46,12 @@ class FakePort implements SessionPort {
   /**
    * @param sessionId - session prompted.
    * @param prompt - model-visible text.
-   * @param options - wall clock and cancellation.
+   * @param options - wall clock, cancellation, and the progress sink.
    * @returns the outcome this fake was told to report.
    */
-  async run(sessionId: string, prompt: string, options: { timeoutMs: number; signal: AbortSignal }): Promise<RunOutcome> {
+  async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt, timeoutMs: options.timeoutMs })
+    options.onProgress({ kind: 'tool', at: 0, name: 'read' })
     return this.outcome
   }
 }
@@ -62,9 +73,24 @@ function task(overrides: Partial<InboxTask> = {}): InboxTask {
   }
 }
 
+/**
+ * Dispatch one task through a progress sink this test can inspect.
+ * @param port - fake host.
+ * @param target - task to run.
+ * @returns the outcome and the facts the dispatcher reported while running it.
+ */
+async function dispatch(port: FakePort, target: InboxTask): Promise<{ outcome: DispatchOutcome; events: ProgressEvent[] }> {
+  const events: ProgressEvent[] = []
+  const outcome = await dispatchTask(port, target, {
+    signal: new AbortController().signal,
+    onProgress: event => { events.push(event) },
+  })
+  return { outcome, events }
+}
+
 test('an empty session id starts a conversation in the task directory', async () => {
   const port = new FakePort()
-  const outcome = await dispatchTask(port, task(), { signal: new AbortController().signal })
+  const { outcome } = await dispatch(port, task())
   assert.deepEqual(port.created, ['d:/code/project'])
   assert.equal(port.prompts[0]?.sessionId, 'session-new')
   assert.equal(outcome.sessionId, 'session-new')
@@ -75,7 +101,7 @@ test('an empty session id starts a conversation in the task directory', async ()
 test('a named idle conversation is continued and nothing is created', async () => {
   const port = new FakePort()
   port.statuses.set('session-abc', 'idle')
-  const outcome = await dispatchTask(port, task({ sessionId: 'session-abc' }), { signal: new AbortController().signal })
+  const { outcome } = await dispatch(port, task({ sessionId: 'session-abc' }))
   assert.deepEqual(port.created, [])
   assert.equal(port.prompts[0]?.sessionId, 'session-abc')
   assert.equal(outcome.sessionId, 'session-abc')
@@ -84,18 +110,21 @@ test('a named idle conversation is continued and nothing is created', async () =
 test('a named conversation inside a turn is refused before anything is admitted', async () => {
   const port = new FakePort()
   port.statuses.set('session-abc', 'running')
-  const outcome = await dispatchTask(port, task({ sessionId: 'session-abc' }), { signal: new AbortController().signal })
+  const { outcome, events } = await dispatch(port, task({ sessionId: 'session-abc' }))
   assert.deepEqual(port.prompts, [])
   assert.deepEqual(port.created, [])
   assert.equal(outcome.status, 'error')
   assert.equal(outcome.error, 'session-busy')
   assert.match(outcome.body, /already running another turn/u)
   assert.match(outcome.body, /empty session_id/u)
+  // Nothing ran, so there is no session to report progress for: a `task` query
+  // answered during this dispatch must not name a conversation as running.
+  assert.deepEqual(events, [])
 })
 
 test('a cold named conversation is handed to the host to resume', async () => {
   const port = new FakePort()
-  const outcome = await dispatchTask(port, task({ sessionId: 'session-cold' }), { signal: new AbortController().signal })
+  const { outcome } = await dispatch(port, task({ sessionId: 'session-cold' }))
   assert.deepEqual(port.created, [])
   assert.equal(port.prompts[0]?.sessionId, 'session-cold')
   assert.equal(outcome.status, 'done')
@@ -103,8 +132,17 @@ test('a cold named conversation is handed to the host to resume', async () => {
 
 test('the task timeout is what the port is given, in milliseconds', async () => {
   const port = new FakePort()
-  await dispatchTask(port, task({ timeoutSec: 42 }), { signal: new AbortController().signal })
+  await dispatch(port, task({ timeoutSec: 42 }))
   assert.equal(port.prompts[0]?.timeoutMs, 42_000)
+})
+
+test('the session is reported before the turn starts, and the port reports into the same sink', async () => {
+  const port = new FakePort()
+  const { events } = await dispatch(port, task())
+  assert.deepEqual(events, [
+    { kind: 'session', sessionId: 'session-new' },
+    { kind: 'tool', at: 0, name: 'read' },
+  ])
 })
 
 test('a completed turn is a done result carrying the model text', () => {

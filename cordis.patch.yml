@@ -27,6 +27,9 @@
         defaultTimeoutSec: 300
         # Model output kept in the result file; longer output is truncated.
         maxResultChars: 20000
+        # Characters a `task` query may spend on the running turn's progress
+        # samples. Older samples are dropped first when the budget is spent.
+        maxProgressChars: 2000
         # Fallback directory scan interval, in milliseconds. `fs.watch` is the
         # fast path; this catches events the platform backend drops.
         sweepIntervalMs: 1000

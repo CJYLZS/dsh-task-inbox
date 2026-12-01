@@ -7,7 +7,8 @@
 干了多少活，上游的上下文都不会变大。
 
 它还可以查已派出的单子怎么样了：`query-<id>.md` 由插件用自己的状态直接回答成
-`answer-<id>.md`，既不等任务、也不碰对话。
+`answer-<id>.md`，既不等任务、也不碰对话。任务还在跑时，这个回答会带上那一回合正在干什么——
+最近的助手文本和调用过的工具——所以上游能分清"在忙"和"卡住了"。
 
 ```
 上游 agent                              .dsh-inbox/                     本插件
@@ -142,11 +143,13 @@ target: "20261201-152001"
 | `query_id` | 否 | 出现时必须与文件名一致。 |
 | `kind` | **是** | `status` 或 `task`。 |
 | `target` | `task` 必填 | 要问的任务 id。 |
+| `progress_limit` | 否 | `running` 的回答最多带几条进度采样：默认 5，上限 20。 |
+| `progress_window_sec` | 否 | 只取这一回合最近这么多秒的采样；`0` 或省略表示整回合。 |
 
 | kind | 回什么 |
 | --- | --- |
 | `status` | 正在监听的目录、正在跑的任务、排队的任务 id、上一条结果。 |
-| `task` | 某个任务 id 处于 `unknown`、`queued`、`running`、`finished` 中的哪一态；已完成时附上结果文件的字段与正文。 |
+| `task` | 某个任务 id 处于 `unknown`、`queued`、`running`、`finished` 中的哪一态；已完成时附上结果文件的字段与正文，正在跑时附上这一回合最近的进展。 |
 
 `unknown` 才是真正有用的那个答案：插件从没见过这个任务 id，说明派单丢了、或者结果压根没写出来。
 重新派一次。查询文件的正文是自由文本，插件不读，上游可以拿它写备注。
@@ -184,6 +187,47 @@ worst_case_ms: 1150
 没加载，或者没在监听这个目录——再等也不会有。`/inbox status` 里的 `Query answer bound` 打印的
 是同一个数。
 
+#### 任务在跑时的进度
+
+任务正处于这一回合里时，`task` 查询的回答会多一个 `progress` 对象。它取自本进程**已经在收**的
+会话事件，只存在内存里：不落盘、不重放、也不问模型任何东西。
+
+```json
+{
+  "state": "running",
+  "result": null,
+  "body": "",
+  "progress": {
+    "session_id": "session-3f2a91c4",
+    "elapsed_sec": 320,
+    "last_activity_sec_ago": 5,
+    "tool_calls": 14,
+    "last_tool": "run_command",
+    "window_sec": 600,
+    "omitted_entries": 6,
+    "recent": [{ "at_sec": 210, "text": "可疑的是重试循环。" }]
+  }
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `session_id` | 正在跑这一单的对话；新对话刚建出来之前那一刻是 `null`。 |
+| `elapsed_sec` | 任务开始到现在多少秒。 |
+| `last_activity_sec_ago` | 距离最近一次采样（消息或工具调用）多少秒。 |
+| `tool_calls`、`last_tool` | 这一回合调了几次工具，最近一次是哪个。 |
+| `window_sec` | 这次回答实际用的时间窗口；`0` 表示整个回合。 |
+| `omitted_entries` | 窗口里有、回答没带上的条数，所以 `recent.length + omitted_entries` 才是窗口里的总数。 |
+| `recent` | 按时间正序；`at_sec` 是从任务开始算的秒数。 |
+
+把 `last_activity_sec_ago` 和 `tool_calls` 放在一起看：间隔在涨而计数也在涨，是在闷头干活；
+两个都不动，就是卡住了。只采助手文本——不采推理、不采工具入参、不采工具输出——因为要判断的
+是"方向对不对"，而工具流量既最占篇幅又最不可信。
+
+单条采样最多 300 字符，整个 `recent` 受 `maxProgressChars`（默认 2000）约束；超预算时先淘汰最早
+的，所以最新的进展一定留得下，淘汰了多少写在 `omitted_entries` 里。`queued`、`finished`、
+`unknown` 的回答里没有 `progress` 字段，所以在这之前写好的消费方照样能解析。
+
 ### 取消文件（上游写）
 
 ```markdown
@@ -200,7 +244,7 @@ reason: "计划变了"
 | --- | --- | --- |
 | `cancel_id` | 否 | 存在时必须与文件名一致。 |
 | `target` | **是** | 要放弃的任务 id，排队中或正在跑都行。 |
-| `reason` | 否 | 留给事后看结果的人的说明。 |
+| `reason` | 否 | 为什么不要了；会以 `Reason: …` 的形式重复写进结果正文。 |
 
 正文被忽略。和其它请求一样原子写（先写 `cancel-<id>.tmp.md` 再 rename）；回执在一次扫描内
 写出，期限与查询相同。取消是**唯一会改变 Worker 行为**的请求，所以它自成一条通道而不是第三种
@@ -255,7 +299,8 @@ worst_case_ms: 1150
   它指名的任务却还是开跑了"。
 - **被取消的回合也是正常结果。** 停一个正在跑的任务走的是和超时相同的路径，所以结果是
   `status: "error"` + `error: "cancelled"`，附上该回合已经产出的摘要；它已经改动过的文件保持
-  原样，不会回滚。
+  原样，不会回滚。请求里的 `reason` 会以 `Reason:` 一行重复写在正文里——还没开跑就被取消的任务
+  同样如此。
 
 ## 配置
 
@@ -269,6 +314,7 @@ worst_case_ms: 1150
         archiveAfterHours: 0    # > 0 = 过期的成品文件移进 archive/YYYY-MM/
         defaultTimeoutSec: 300
         maxResultChars: 20000   # 结果文件里保留的模型输出上限
+        maxProgressChars: 2000  # task 查询用于实时进度的字符预算
         sweepIntervalMs: 1000   # 兜底扫描间隔；fs.watch 是快路径
 ```
 
@@ -302,6 +348,8 @@ worst_case_ms: 1150
 - **取消 id 必须每次请求唯一。** 回执已存在的请求不会被再次执行，复用 id 读到的是上一份回执。
 - **只有监听时才会回答查询。** `/inbox off` 之后没有状态可答，此时写下的查询要等下一次
   `/inbox on`——已经超过 `worst_case_ms` 了，那个上限就是用来告诉你这一点的。
+- **进度只存在内存里，而且只属于正在跑的那一回合。** 回合开始前和结束后 `task` 查询都看不到它；
+  重启之后采样从空开始，因为喂它的那些事件属于一个已经不在的进程。
 - **新建或唤醒冷会话需要 sessionController。** 它随 web / desktop bundle 安装。没有它的组成仍
   然能给"已经在跑"的会话派活；新建或恢复会返回 `error` 结果。
 - **暂时没有 UI 表面。** `/inbox status` 就是状态条，没有客户端半边，也没有设置页。

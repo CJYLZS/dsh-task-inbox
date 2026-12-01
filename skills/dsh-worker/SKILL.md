@@ -91,6 +91,24 @@ node <skill-dir>/scripts/dsh-inbox.mjs task <task-id>
 Reports `unknown`, `queued`, `running`, or `finished` (with the result fields
 and body). `unknown` means the worker never saw that task id.
 
+While the task is `running`, the answer also carries that turn's recent
+progress: `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, and
+a few sampled assistant messages. Narrow it with two flags:
+
+```sh
+node <skill-dir>/scripts/dsh-inbox.mjs task <task-id> --limit 3 --window-sec 600
+```
+
+- `--limit <n>`: how many samples to report (default 5, at most 20).
+- `--window-sec <sec>`: only sample the last `<sec>` seconds; `0` or omitted
+  means the whole turn.
+
+Read `last_activity_sec_ago` against `tool_calls`: a recent sign of life with the
+tool count rising means the turn is working quietly, both standing still means
+it has stalled, and samples naming the wrong files mean it went off track. Only
+assistant text is sampled — never reasoning, never tool arguments or output — so
+the block stays small and says where the work is going, not what it ran.
+
 `status` and `task` are read-only: they never change a task, a result, or a
 queued item, so query as often as you need. Add `--archive` (or export
 `DSH_INBOX_ARCHIVE=1`) when you also want the answer file they read moved into
@@ -120,8 +138,9 @@ The CLI writes one `cancel-<cancel-id>.md` request, waits for
 | `unknown` | The worker never saw that task id — a typo, or the wrong inbox directory. |
 
 Flags:
-- `--reason <text>` (optional): recorded with the request so the result file
-  explains why the work stopped.
+- `--reason <text>` (optional): recorded with the request and repeated as a
+  `Reason: <text>` line in `result-<task-id>.md`, so the result explains why the
+  work stopped instead of only that it did.
 - `--timeout <sec>` (optional): cap on the ack wait; the default is the
   `worst_case_ms` the liveness probe reported plus 60 seconds of grace.
 - `--archive` (or `DSH_INBOX_ARCHIVE=1`): move the ack into

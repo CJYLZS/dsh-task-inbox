@@ -12,6 +12,11 @@
  * task opened, and its `turn/end` is what settles the attempt. Reading the log
  * afterwards instead would need a durable cut this plugin does not own.
  *
+ * The same listener feeds the progress sink: assistant text and tool names go
+ * to `options.onProgress` as they are seen, and nothing else does. Keeping the
+ * sampling here rather than in the worker is what makes it free — the events
+ * are already in hand, so a `task` query costs no extra read of the session log.
+ *
  * @module dsh-task-inbox/session-port
  */
 
@@ -120,7 +125,18 @@ async function runTurn(
       case 'assistant/message':
         if (turn !== undefined && event.data.turn === turn) {
           const text = textOf(event.data.message)
-          if (text !== '') parts.push(text)
+          if (text !== '') {
+            parts.push(text)
+            options.onProgress({ kind: 'text', at: Date.now(), text })
+          }
+        }
+        return
+      case 'tool/call':
+        if (turn !== undefined && event.data.turn === turn) {
+          // The name only: a `task` query reports what the turn is reaching for,
+          // never the arguments or the result, which is where the bulk and the
+          // untrusted text live.
+          options.onProgress({ kind: 'tool', at: Date.now(), name: event.data.name })
         }
         return
       case 'turn/end':

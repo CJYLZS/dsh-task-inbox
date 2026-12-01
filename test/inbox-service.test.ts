@@ -11,6 +11,7 @@ import { InboxService, answerBoundMs } from '../src/inbox-service.ts'
 import type { InboxConfig } from '../src/config.ts'
 import { CANCELLED_ABORT } from '../src/dispatch.ts'
 import type { RunOutcome, RunOptions, SessionPort, SessionStatus } from '../src/dispatch.ts'
+import type { ProgressEvent } from '../src/progress.ts'
 import { formatResult, splitFrontmatter } from '../src/protocol.ts'
 
 /** Directories this test created, removed when it finishes. */
@@ -27,6 +28,7 @@ const CONFIG: InboxConfig = {
   archiveAfterHours: 0,
   defaultTimeoutSec: 60,
   maxResultChars: 2000,
+  maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
 }
 
@@ -35,6 +37,8 @@ class FakePort implements SessionPort {
   readonly created: string[] = []
   readonly prompts: { sessionId: string; prompt: string }[] = []
   readonly statuses = new Map<string, SessionStatus>()
+  /** Facts reported as soon as a turn starts, standing in for session events. */
+  readonly emits: ProgressEvent[] = []
   outcome: RunOutcome = { kind: 'settled', text: 'All done.', reason: { kind: 'completed' } }
   failWith: Error | undefined
   /** When set, `run` waits on it so a test can hold one turn open. */
@@ -66,6 +70,7 @@ class FakePort implements SessionPort {
    */
   async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt })
+    for (const event of this.emits) options.onProgress(event)
     if (this.failWith !== undefined) throw this.failWith
     if (this.gate === undefined) return this.outcome
     // A held turn ends when the worker stops waiting for it, reported the way
@@ -166,6 +171,21 @@ function fieldsOf(text: string): ReadonlyMap<string, string> {
   assert.equal('ok' in block, false, 'result must carry frontmatter')
   if ('ok' in block) throw new Error(block.error)
   return block.fields
+}
+
+/** A `task` answer narrowed to the fields these tests read. */
+interface LiveAnswer {
+  readonly state: string
+  readonly progress?: {
+    readonly session_id: string | null
+    readonly elapsed_sec: number
+    readonly last_activity_sec_ago: number
+    readonly tool_calls: number
+    readonly last_tool: string | null
+    readonly window_sec: number
+    readonly omitted_entries: number
+    readonly recent: readonly { readonly at_sec: number; readonly text: string }[]
+  }
 }
 
 test('a task already in the directory runs and reports the session that ran it', async () => {
@@ -443,6 +463,77 @@ test('the answer bound covers one scan, its debounce, and the publish retries', 
   assert.ok(answerBoundMs(5000) > answerBoundMs(1000))
 })
 
+test('a task query answered while the task runs reports what the turn is doing', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-live.md'), '---\ncwd: "d:/code/p"\n---\n\nFind the regression.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const started = Date.now()
+  port.emits.push(
+    { kind: 'text', at: started, text: 'Reading the retry loop first.' },
+    { kind: 'tool', at: started, name: 'read' },
+  )
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(
+    join(dir, 'query-q-live.md'),
+    '---\nkind: "task"\ntarget: "live"\nprogress_limit: 3\nprogress_window_sec: 600\n---\n',
+  )
+  const body = bodyOf(await waitForFile(join(dir, 'answer-q-live.md'))) as LiveAnswer
+
+  assert.equal(body.state, 'running')
+  const progress = body.progress
+  assert.ok(progress !== undefined, 'a running task must carry progress')
+  assert.equal(progress.session_id, 'session-new')
+  assert.equal(progress.window_sec, 600)
+  assert.equal(progress.tool_calls, 1)
+  assert.equal(progress.last_tool, 'read')
+  assert.deepEqual(progress.recent.map(sample => sample.text), ['Reading the retry loop first.'])
+  assert.equal(progress.omitted_entries, 0)
+
+  held.resolve({ kind: 'settled', text: 'Found it.', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-live.md'))
+
+  // Once the result exists there is nothing to watch, so the answer carries the
+  // result and no progress: the buffer belonged to the attempt that just ended.
+  await writeFile(join(dir, 'query-q-after.md'), '---\nkind: "task"\ntarget: "live"\n---\n')
+  const after = bodyOf(await waitForFile(join(dir, 'answer-q-after.md'))) as LiveAnswer
+  assert.equal(after.state, 'finished')
+  assert.equal('progress' in after, false)
+  await service.stop()
+})
+
+test('progress from a finished task never reaches the next one', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-one.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
+  const port = new FakePort()
+  const first = Promise.withResolvers<RunOutcome>()
+  port.gate = first.promise
+  port.emits.push({ kind: 'text', at: Date.now(), text: 'first task thinking' })
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+  first.resolve({ kind: 'settled', text: 'done', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-one.md'))
+
+  port.emits.length = 0
+  port.emits.push({ kind: 'text', at: Date.now(), text: 'second task thinking' })
+  const second = Promise.withResolvers<RunOutcome>()
+  port.gate = second.promise
+  await writeFile(join(dir, 'task-two.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  await waitUntil(() => port.prompts.length === 2)
+
+  await writeFile(join(dir, 'query-q-two.md'), '---\nkind: "task"\ntarget: "two"\n---\n')
+  const body = bodyOf(await waitForFile(join(dir, 'answer-q-two.md'))) as LiveAnswer
+  assert.deepEqual(body.progress?.recent.map(sample => sample.text), ['second task thinking'])
+  assert.equal(body.progress?.tool_calls, 0)
+
+  second.resolve({ kind: 'settled', text: 'done', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-two.md'))
+  await service.stop()
+})
+
 test('a cancel for a queued task reports it and never runs it', async () => {
   const dir = await inbox()
   await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
@@ -516,6 +607,45 @@ test('a cancel for the running task stops its turn and says so', async () => {
   assert.equal(fieldsOf(result).get('status'), 'error')
   assert.equal(fieldsOf(result).get('error'), 'cancelled')
   assert.match(result, /cancelled this task while it was running/u)
+  await waitUntil(() => service.status().running === undefined)
+  await service.stop()
+})
+
+test('a queued cancel repeats the upstream reason in the result', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-q1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-q2.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'cancel-cr1.md'), '---\ntarget: "q2"\nreason: "the plan changed"\n---\n')
+  const result = await waitForFile(join(dir, 'result-q2.md'))
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  assert.match(result, /nothing ran/u)
+  assert.match(result, /Reason: the plan changed/u)
+
+  held.resolve({ kind: 'settled', text: 'All done.', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-q1.md'))
+  await service.stop()
+})
+
+test('a cancel that stops a running turn repeats its reason in the result', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-r1.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'cancel-cr2.md'), '---\ntarget: "r1"\nreason: "superseded by the user"\n---\n')
+  const result = await waitForFile(join(dir, 'result-r1.md'))
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  assert.match(result, /cancelled this task while it was running/u)
+  assert.match(result, /Reason: superseded by the user/u)
   await waitUntil(() => service.status().running === undefined)
   await service.stop()
 })
