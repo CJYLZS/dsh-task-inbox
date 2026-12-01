@@ -6,14 +6,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  answerFileName,
   formatResult,
+  isFileId,
+  parseResult,
   parseTask,
+  queryFileName,
   resultFileName,
+  splitFrontmatter,
   taskFileName,
   temporaryFileName,
   truncateResult,
-  isTaskId,
-  splitFrontmatter,
 } from '../src/protocol.ts'
 
 /** A complete, valid task file. */
@@ -125,9 +128,9 @@ test('an unknown mode names both accepted values', () => {
   }
 })
 
-test('an unusable task id is refused before any file operation', () => {
+test('an unusable file id is refused before any file operation', () => {
   for (const id of ['', '../escape', '.hidden', 'has space', 'ends.tmp']) {
-    assert.equal(isTaskId(id), false, id)
+    assert.equal(isFileId(id), false, id)
     assert.equal(parseTask(id, VALID, { timeoutSec: 300 }).ok, false, id)
   }
 })
@@ -135,6 +138,8 @@ test('an unusable task id is refused before any file operation', () => {
 test('file names the two sides agree on', () => {
   assert.equal(taskFileName('a1'), 'task-a1.md')
   assert.equal(resultFileName('a1'), 'result-a1.md')
+  assert.equal(queryFileName('q1'), 'query-q1.md')
+  assert.equal(answerFileName('q1'), 'answer-q1.md')
   assert.equal(temporaryFileName('result-a1.md'), 'result-a1.tmp.md')
 })
 

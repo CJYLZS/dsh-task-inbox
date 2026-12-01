@@ -1,9 +1,11 @@
 /**
  * The file contract between an upstream agent and this plugin.
  *
- * One directory holds both directions: `task-<id>.md` written by the upstream,
- * `result-<id>.md` written here. Every rule in this module is read by the other
- * side, so none of it is configurable.
+ * One directory holds both directions and both channels: `task-<id>.md` written
+ * by the upstream with `result-<id>.md` written here, and `query-<id>.md` written
+ * by the upstream with `answer-<id>.md` written here. This module owns the names
+ * and the task document; `query.ts` owns the query and answer documents. Every
+ * rule here is read by the other side, so none of it is configurable.
  *
  * Two rules make concurrent readers safe. Writers publish by renaming a `.tmp`
  * file, and readers only accept a name that does not contain `.tmp`. And a worker
@@ -23,7 +25,13 @@ export const TASK_PREFIX = 'task-'
 /** Prefix of a result file name. */
 export const RESULT_PREFIX = 'result-'
 
-/** Suffix the claim rename appends, so a claimed task no longer matches `task-*.md`. */
+/** Prefix of a query file name. */
+export const QUERY_PREFIX = 'query-'
+
+/** Prefix of an answer file name. */
+export const ANSWER_PREFIX = 'answer-'
+
+/** Suffix the claim rename appends, so a claimed file no longer matches its published name. */
 export const CLAIM_SUFFIX = '.running'
 
 /** The two behaviours a task may ask for. */
@@ -39,21 +47,25 @@ export const RESULT_STATUSES = ['done', 'error', 'timeout'] as const
 export type ResultStatus = typeof RESULT_STATUSES[number]
 
 /**
- * Characters a task id may contain.
+ * Characters an id may contain.
  *
- * The id becomes part of two file names, so it is restricted to characters that
- * are portable across filesystems and never spell a traversal. Leading `.` is
- * excluded so an id can never produce a hidden file.
+ * An id becomes part of a file name on both channels, so it is restricted to
+ * characters that are portable across filesystems and never spell a traversal.
+ * Leading `.` is excluded so an id can never produce a hidden file.
  */
-const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+const FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
 
 /**
- * Test whether one string can be used as a task id.
- * @param id - candidate id, without the `task-` prefix or `.md` suffix.
+ * Test whether one string can be used as a file-id fragment.
+ *
+ * Tasks, results, queries, and answers each interpolate an id into a file name,
+ * so they share one rule. A query id and a task id may be equal: the prefixes
+ * keep the four namespaces apart.
+ * @param id - candidate id, without a prefix or `.md` suffix.
  * @returns whether the id is usable as a file-name fragment.
  */
-export function isTaskId(id: string): boolean {
-  return TASK_ID_PATTERN.test(id) && !id.endsWith('.tmp') && !id.endsWith(CLAIM_SUFFIX)
+export function isFileId(id: string): boolean {
+  return FILE_ID_PATTERN.test(id) && !id.endsWith('.tmp') && !id.endsWith(CLAIM_SUFFIX)
 }
 
 /**
@@ -72,6 +84,24 @@ export function taskFileName(id: string): string {
  */
 export function resultFileName(id: string): string {
   return `${RESULT_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a query arrives under.
+ * @param id - query id.
+ * @returns the file name inside the inbox directory.
+ */
+export function queryFileName(id: string): string {
+  return `${QUERY_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name an answer is published under.
+ * @param id - query id.
+ * @returns the file name inside the inbox directory.
+ */
+export function answerFileName(id: string): string {
+  return `${ANSWER_PREFIX}${id}.md`
 }
 
 /**
@@ -99,15 +129,15 @@ export interface InboxTask {
   readonly body: string
 }
 
-/** Why a task file could not be accepted. */
-export interface TaskParseFailure {
+/** Why an inbox document could not be accepted. */
+export interface ParseFailure {
   readonly ok: false
-  /** Actionable explanation, written into the matching result file. */
+  /** Actionable explanation, written into the matching result or answer file. */
   readonly error: string
 }
 
 /** A parsed task or the reason it was rejected. */
-export type TaskParseResult = { readonly ok: true; readonly task: InboxTask } | TaskParseFailure
+export type TaskParseResult = { readonly ok: true; readonly task: InboxTask } | ParseFailure
 
 /** One result written back for a task. */
 export interface InboxResult {
@@ -134,7 +164,7 @@ interface FrontmatterBlock {
 }
 
 /** Rejection with a message, used while parsing. */
-function reject(message: string): TaskParseFailure {
+function reject(message: string): ParseFailure {
   return { ok: false, error: message }
 }
 
@@ -146,13 +176,15 @@ function reject(message: string): TaskParseFailure {
  * line would run the task in the wrong directory, which is worse than refusing
  * the task.
  * @param source - complete file contents.
+ * @param subject - noun used in the failure message, so a rejected query does
+ *   not blame a task file.
  * @returns the fields and body, or a failure message.
  */
-export function splitFrontmatter(source: string): FrontmatterBlock | TaskParseFailure {
+export function splitFrontmatter(source: string, subject = 'task'): FrontmatterBlock | ParseFailure {
   const text = source.startsWith('\uFEFF') ? source.slice(1) : source
   const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/u.exec(text)
   if (match === null) {
-    return reject('task file must start with a YAML frontmatter block delimited by "---" lines')
+    return reject(`${subject} file must start with a YAML frontmatter block delimited by "---" lines`)
   }
   const fields = new Map<string, string>()
   for (const line of (match[1] ?? '').split(/\r?\n/u)) {
@@ -222,7 +254,7 @@ export function parseTask(
   source: string,
   defaults: { readonly timeoutSec: number },
 ): TaskParseResult {
-  if (!isTaskId(id)) return reject(`task file name does not encode a usable task id: ${JSON.stringify(id)}`)
+  if (!isFileId(id)) return reject(`task file name does not encode a usable task id: ${JSON.stringify(id)}`)
   const block = splitFrontmatter(source)
   if ('ok' in block) return block
 
@@ -267,7 +299,7 @@ export function parseTask(
  * @param value - scalar to write.
  * @returns the quoted scalar.
  */
-function quote(value: string): string {
+export function quoteScalar(value: string): string {
   return JSON.stringify(value)
 }
 
@@ -284,18 +316,71 @@ function quote(value: string): string {
 export function formatResult(result: InboxResult): string {
   const lines = [
     '---',
-    `task_id: ${quote(result.taskId)}`,
-    `status: ${quote(result.status)}`,
-    `session_id: ${quote(result.sessionId)}`,
-    `cwd: ${quote(result.cwd)}`,
+    `task_id: ${quoteScalar(result.taskId)}`,
+    `status: ${quoteScalar(result.status)}`,
+    `session_id: ${quoteScalar(result.sessionId)}`,
+    `cwd: ${quoteScalar(result.cwd)}`,
     `duration_sec: ${String(result.durationSec)}`,
-    ...(result.error === undefined ? [] : [`error: ${quote(result.error)}`]),
+    ...(result.error === undefined ? [] : [`error: ${quoteScalar(result.error)}`]),
     '---',
     '',
     result.body.trim(),
     '',
   ]
   return lines.join('\n')
+}
+
+/**
+ * One result read back from disk.
+ *
+ * `body` is the text as written, not the budgeted text a result is limited to:
+ * whoever reads it decides how much survives into its own answer.
+ */
+export interface PublishedResult {
+  /** Terminal state the task reported. */
+  readonly status: ResultStatus
+  /** Session that ran the task. */
+  readonly sessionId: string
+  /** Directory the task named. */
+  readonly cwd: string
+  /** Wall clock the attempt took. */
+  readonly durationSec: number
+  /** Failure reason, present exactly for `error` and `timeout` results. */
+  readonly error?: string
+  /** Result body as written. */
+  readonly body: string
+}
+
+/**
+ * Read one published result back into the facts it reported.
+ *
+ * A field this plugin always writes is required, and an unrecognized `status`
+ * refuses the file: a query that guessed would report a state the result never
+ * claimed. A file that fails here is still reported as published; only its
+ * fields are withheld.
+ * @param source - complete result file contents.
+ * @returns the reported facts, or `undefined` when the file is not a usable result.
+ */
+export function parseResult(source: string): PublishedResult | undefined {
+  const block = splitFrontmatter(source, 'result')
+  if ('ok' in block) return undefined
+  const status = RESULT_STATUSES.find(candidate => candidate === block.fields.get('status'))
+  if (status === undefined) return undefined
+  const sessionId = block.fields.get('session_id')
+  const cwd = block.fields.get('cwd')
+  const durationRaw = block.fields.get('duration_sec')
+  if (sessionId === undefined || cwd === undefined || durationRaw === undefined) return undefined
+  const durationSec = nonNegativeInteger(durationRaw)
+  if (durationSec === undefined) return undefined
+  const error = block.fields.get('error')
+  return {
+    status,
+    sessionId,
+    cwd,
+    durationSec,
+    ...(error === undefined || error === '' ? {} : { error }),
+    body: block.body.trim(),
+  }
 }
 
 /**

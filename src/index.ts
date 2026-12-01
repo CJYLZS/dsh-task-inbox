@@ -7,6 +7,11 @@
  * files, running tests) happens here, and only the summary travels back, which
  * is the whole point: the orchestrator's context stays small.
  *
+ * It can also ask what became of a dispatch. `query-<id>.md` is answered from
+ * this plugin's own state — no model, no queue — into `answer-<id>.md`, so an
+ * orchestrator that lost a result can tell "still queued" from "never seen"
+ * without waiting out a task it cannot see.
+ *
  * Routing is by task content, not by plugin instance. A task names a `cwd` and
  * optionally a `session_id`; an empty id starts a new conversation in that
  * directory, a named one continues exactly that conversation. Because the
@@ -30,8 +35,35 @@ import { createSessionPort } from './session-port.ts'
 
 export { Config, defaultInboxDir, plainConfig } from './config.ts'
 export type { InboxConfig, InboxConfigInput } from './config.ts'
-export { formatResult, parseTask, resultFileName, taskFileName } from './protocol.ts'
-export type { InboxResult, InboxTask, ResultStatus, TaskMode } from './protocol.ts'
+export {
+  answerFileName,
+  formatResult,
+  isFileId,
+  parseResult,
+  parseTask,
+  queryFileName,
+  resultFileName,
+  taskFileName,
+} from './protocol.ts'
+export type {
+  InboxResult,
+  InboxTask,
+  PublishedResult,
+  ResultStatus,
+  TaskMode,
+} from './protocol.ts'
+export { formatAnswer, parseQuery } from './query.ts'
+export type {
+  InboxAnswer,
+  InboxQuery,
+  QueryKind,
+  StatusPayload,
+  TaskPayload,
+  TaskResult,
+  TaskState,
+} from './query.ts'
+export { answerBoundMs } from './inbox-service.ts'
+export type { InboxStatus } from './inbox-service.ts'
 export { composePrompt, dispatchTask } from './dispatch.ts'
 export type { DispatchOutcome, SessionPort } from './dispatch.ts'
 

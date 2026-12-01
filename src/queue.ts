@@ -22,6 +22,11 @@ export class TaskQueue {
     return this.items.length
   }
 
+  /** @returns the waiting task ids, in arrival order. */
+  waitingIds(): readonly string[] {
+    return this.items.map(task => task.id)
+  }
+
   /**
    * Append one task.
    * @param task - parsed task.

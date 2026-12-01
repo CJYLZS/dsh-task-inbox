@@ -20,9 +20,14 @@
 - **结果必须原子发布**：先写 `.tmp` 再 rename，rename 带 1~3 次短重试（Windows 上杀毒/索引器会短暂占用目标）。
 - **重启不重跑。** 残留的 `.running` 写成 `error` 结果并删除认领文件，不恢复成 `task-*.md`：在半改完的树上重跑 edit 任务，比要求上游重新派单更糟。
 - **`mode` 是提示词约定，不是沙箱。** 不要在文档或注释里说它会阻止写入；真正拦写的是会话自己的 sandbox mode。
+- **查询不进任务队列，答案是插件自己的状态。** 任何"等这个任务跑完再说"的实现都是错的：一条查询的期限是 `worst_case_ms`（毫秒级），一个回合可以是分钟级。答案在 `scan()` 里先于收任务生成。
+- **读不懂的查询也要写回答。** `ok: "false"` + `error` 是唯一可接受的失败形态；沉默等于上游永远阻塞。`answerFor()` 用 try/catch 把内部异常也变成一次 `ok:false` 回答。
+- **答案落盘之后才释放认领。** 写失败就留着 `query-*.md.running` 给下一次扫描重试——这一点与任务相反（任务重启不重跑），因为查询是只读的，重答永远安全。
+- **`worst_case_ms` 必须由 `answerBoundMs()` 算**，不要把 1150 写死：它由 `sweepIntervalMs` + watcher 去抖 + rename 重试预算组成，是上游的放弃期限。
 
 ## 调度纪律
 
+- **扫描先答查询、再接任务**，并且 `scan()` 有重入守卫：两次并发扫描会把同一条查询答两遍、抢同一个认领。
 - **串行是设计，不是限制。** 一个对话不能同时跑两个回合；队列严格 FIFO 且拒绝重复 id。
 - **忙就拒绝，不排队。** 指名会话 `status === 'running'` 时立刻回 `error`：两个上游往同一会话塞指令会互相插队，回答无法归属。这是用户明确要的语义，不要改成"等它空闲再塞"。
 - **回合归属靠"订阅在投递之前"。** `session/event` 的监听必须在 `prompt()` 之前装上，然后取之后的第一个 `turn/start` 作为本次回合；事后读日志需要一条本插件不拥有的 durable cut。
@@ -47,7 +52,7 @@
 
 - **不要动 `C:\Users\<user>\.dsh`**（用户的 desktop profile 与全部会话都在里面）。每次验证用独立 `DSH_HOME`，起服务前先断言它落在 `D:\dsh-verify\` 之下。
 - 隔离 Web profile 必须自带 provider patch（只复制凭据不够，模型目录会是空的），并且用高位端口；服务是常驻进程，`run_in_background` + 重定向日志，不要对启动它的 job 用 `wait: true`。
-- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对。
+- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对；投一个 `kind: "status"` 查询能在任务跑着的时候拿到 `answer-*.md`，并且 `worst_case_ms` 与实际耗时相符。
 
 ## 搜索
 

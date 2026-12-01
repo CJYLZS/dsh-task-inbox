@@ -56,8 +56,10 @@ export function renderStatus(status: InboxStatus): string {
     `Inbox: ${status.watching ? 'watching' : 'stopped'}`,
     `Directory: ${status.dir ?? '(none)'}`,
     `Running: ${status.running ?? '(idle)'}`,
-    `Queued: ${String(status.queued)}`,
+    `Queued: ${String(status.queuedIds.length)}`,
     `Last result: ${status.last === undefined ? '(none)' : `${status.last.id} → ${status.last.status}`}`,
+    `Queries answered: ${String(status.answered)}`,
+    `Query answer bound: ${String(status.answerBoundMs)} ms`,
     '',
     INBOX_USAGE,
   ]

@@ -7,10 +7,10 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { InboxService } from '../src/inbox-service.ts'
+import { InboxService, answerBoundMs } from '../src/inbox-service.ts'
 import type { InboxConfig } from '../src/config.ts'
 import type { RunOutcome, SessionPort, SessionStatus } from '../src/dispatch.ts'
-import { splitFrontmatter } from '../src/protocol.ts'
+import { formatResult, splitFrontmatter } from '../src/protocol.ts'
 
 /** Directories this test created, removed when it finishes. */
 const created: string[] = []
@@ -29,6 +29,8 @@ class FakePort implements SessionPort {
   readonly statuses = new Map<string, SessionStatus>()
   outcome: RunOutcome = { kind: 'settled', text: 'All done.', reason: { kind: 'completed' } }
   failWith: Error | undefined
+  /** When set, `run` waits on it so a test can hold one turn open. */
+  gate: Promise<RunOutcome> | undefined
 
   /**
    * @param sessionId - session identity.
@@ -55,6 +57,7 @@ class FakePort implements SessionPort {
   async run(sessionId: string, prompt: string): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt })
     if (this.failWith !== undefined) throw this.failWith
+    if (this.gate !== undefined) return this.gate
     return this.outcome
   }
 }
@@ -104,6 +107,31 @@ async function waitForFile(path: string, timeoutMs = 3000): Promise<string> {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
   }
+}
+
+/**
+ * Wait until one condition holds.
+ * @param condition - predicate to poll.
+ * @param timeoutMs - how long to wait.
+ */
+async function waitUntil(condition: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for a condition')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+/**
+ * Read the JSON body of one answer file.
+ * @param text - complete answer contents.
+ * @returns the parsed payload.
+ */
+function bodyOf(text: string): unknown {
+  const block = splitFrontmatter(text)
+  assert.equal('ok' in block, false, 'answer must carry frontmatter')
+  if ('ok' in block) throw new Error(block.error)
+  return JSON.parse(block.body)
 }
 
 /**
@@ -254,4 +282,141 @@ test('status reports what the worker is watching', async () => {
   await service.stop()
   assert.equal(service.status().watching, false)
   assert.equal(service.status().dir, undefined)
+})
+
+test('a query is answered while a task is still running', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-r1.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  // The answer must not wait for the turn: a task can hold a conversation for
+  // minutes, and the whole point of a query is that it does not have to.
+  await writeFile(join(dir, 'query-q1.md'), '---\nkind: "status"\n---\n')
+  const answer = await waitForFile(join(dir, 'answer-q1.md'))
+
+  assert.equal(service.status().running, 'r1')
+  assert.deepEqual(bodyOf(answer), { dir, running: 'r1', queued: [], last: null })
+
+  held.resolve({ kind: 'settled', text: 'All done.', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-r1.md'))
+  await service.stop()
+})
+
+test('a task query tells queued, unseen, and finished apart', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'query-q-queued.md'), '---\nkind: "task"\ntarget: "2"\n---\n')
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'answer-q-queued.md'))), {
+    state: 'queued',
+    result: null,
+    body: '',
+  })
+
+  await writeFile(join(dir, 'query-q-ghost.md'), '---\nkind: "task"\ntarget: "ghost"\n---\n')
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'answer-q-ghost.md'))), {
+    state: 'unknown',
+    result: null,
+    body: '',
+  })
+
+  held.resolve({ kind: 'settled', text: 'All done.', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-1.md'))
+  await waitUntil(() => service.status().running === undefined)
+
+  await writeFile(join(dir, 'query-q-done.md'), '---\nkind: "task"\ntarget: "1"\n---\n')
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'answer-q-done.md'))), {
+    state: 'finished',
+    result: {
+      status: 'done',
+      session_id: 'session-new',
+      cwd: 'd:/code/p',
+      duration_sec: 0,
+      error: null,
+    },
+    body: 'All done.',
+  })
+  await service.stop()
+})
+
+test('a task query reads a result this worker never published', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'result-old.md'), formatResult({
+    taskId: 'old',
+    status: 'timeout',
+    sessionId: 'session-abc',
+    cwd: 'd:/code/x',
+    durationSec: 30,
+    error: 'timeout',
+    body: 'Gave up.',
+  }))
+  const service = await worker(dir, new FakePort())
+  await writeFile(join(dir, 'query-q-old.md'), '---\nkind: "task"\ntarget: "old"\n---\n')
+
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'answer-q-old.md'))), {
+    state: 'finished',
+    result: {
+      status: 'timeout',
+      session_id: 'session-abc',
+      cwd: 'd:/code/x',
+      duration_sec: 30,
+      error: 'timeout',
+    },
+    body: 'Gave up.',
+  })
+  await service.stop()
+})
+
+test('a query this worker cannot read is answered with its reason', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'query-q-bad.md'), '---\nkind: "everything"\n---\n')
+  const service = await worker(dir, new FakePort())
+  const answer = await waitForFile(join(dir, 'answer-q-bad.md'))
+
+  const fields = fieldsOf(answer)
+  assert.equal(fields.get('ok'), 'false')
+  assert.equal(fields.get('query_id'), 'q-bad')
+  assert.match(fields.get('error') ?? '', /must be one of status \| task/u)
+  assert.deepEqual(bodyOf(answer), { error: fields.get('error') })
+  await service.stop()
+})
+
+test('a query claimed by a previous process is answered, not reported', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'query-q-stale.md.running'), '---\nkind: "status"\n---\n')
+  const service = await worker(dir, new FakePort())
+  const answer = await waitForFile(join(dir, 'answer-q-stale.md'))
+
+  assert.equal(fieldsOf(answer).get('ok'), 'true')
+  assert.deepEqual(await readdir(dir), ['answer-q-stale.md'])
+  assert.equal(service.status().answered, 1)
+  await service.stop()
+})
+
+test('a query that already has an answer is not answered again', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'query-q-dup.md'), '---\nkind: "status"\n---\n')
+  await writeFile(join(dir, 'answer-q-dup.md'), 'earlier answer')
+  const service = await worker(dir, new FakePort())
+  await new Promise(resolve => setTimeout(resolve, 150))
+
+  assert.deepEqual(await readdir(dir), ['answer-q-dup.md', 'query-q-dup.md'])
+  assert.equal(await readFile(join(dir, 'answer-q-dup.md'), 'utf8'), 'earlier answer')
+  assert.equal(service.status().answered, 0)
+  await service.stop()
+})
+
+test('the answer bound covers one scan, its debounce, and the publish retries', () => {
+  assert.equal(answerBoundMs(1000), 1150)
+  assert.ok(answerBoundMs(5000) > answerBoundMs(1000))
 })

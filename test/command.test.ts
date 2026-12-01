@@ -68,17 +68,35 @@ test('an unrecognized verb reports status instead of guessing', () => {
 })
 
 test('status output names every fact an operator needs', () => {
-  const text = renderStatus({ watching: true, dir: 'D:\\inbox', queued: 2, running: 'a1', last: { id: 'a0', status: 'done' } })
+  const text = renderStatus({
+    watching: true,
+    dir: 'D:\\inbox',
+    queuedIds: ['a2', 'a3'],
+    running: 'a1',
+    last: { id: 'a0', status: 'done' },
+    answered: 4,
+    answerBoundMs: 1175,
+  })
   assert.match(text, /Inbox: watching/u)
   assert.match(text, /Directory: D:\\inbox/u)
   assert.match(text, /Running: a1/u)
   assert.match(text, /Queued: 2/u)
   assert.match(text, /Last result: a0 → done/u)
+  assert.match(text, /Queries answered: 4/u)
+  assert.match(text, /Query answer bound: 1175 ms/u)
   assert.match(text, /Usage:/u)
 })
 
 test('status output says so when nothing is bound', () => {
-  const text = renderStatus({ watching: false, dir: undefined, queued: 0, running: undefined, last: undefined })
+  const text = renderStatus({
+    watching: false,
+    dir: undefined,
+    queuedIds: [],
+    running: undefined,
+    last: undefined,
+    answered: 0,
+    answerBoundMs: 1175,
+  })
   assert.match(text, /Inbox: stopped/u)
   assert.match(text, /Directory: \(none\)/u)
   assert.match(text, /Running: \(idle\)/u)
