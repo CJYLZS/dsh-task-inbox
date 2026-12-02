@@ -43,6 +43,8 @@ class FakePort implements SessionPort {
   failWith: Error | undefined
   /** When set, `run` waits on it so a test can hold one turn open. */
   gate: Promise<RunOutcome> | undefined
+  /** Per-session gate, taking precedence over `gate` when present. */
+  readonly gates = new Map<string, Promise<RunOutcome>>()
 
   /**
    * @param sessionId - session identity.
@@ -72,7 +74,8 @@ class FakePort implements SessionPort {
     this.prompts.push({ sessionId, prompt })
     for (const event of this.emits) options.onProgress(event)
     if (this.failWith !== undefined) throw this.failWith
-    if (this.gate === undefined) return this.outcome
+    const gate = this.gates.get(sessionId) ?? this.gate
+    if (gate === undefined) return this.outcome
     // A held turn ends when the worker stops waiting for it, reported the way
     // the real port reports it: the abort reason says which of the two it was.
     const abandoned = new Promise<RunOutcome>((resolve) => {
@@ -85,7 +88,7 @@ class FakePort implements SessionPort {
       if (options.signal.aborted) stop()
       else options.signal.addEventListener('abort', stop, { once: true })
     })
-    return Promise.race([this.gate, abandoned])
+    return Promise.race([gate, abandoned])
   }
 }
 
@@ -350,8 +353,8 @@ test('a query is answered while a task is still running', async () => {
 
 test('a task query tells queued, unseen, and finished apart', async () => {
   const dir = await inbox()
-  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
-  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-shared"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-shared"\n---\n\nSecond.\n')
   const port = new FakePort()
   const held = Promise.withResolvers<RunOutcome>()
   port.gate = held.promise
@@ -381,7 +384,7 @@ test('a task query tells queued, unseen, and finished apart', async () => {
     state: 'finished',
     result: {
       status: 'done',
-      session_id: 'session-new',
+      session_id: 's-shared',
       cwd: 'd:/code/p',
       duration_sec: 0,
       error: null,
@@ -536,8 +539,8 @@ test('progress from a finished task never reaches the next one', async () => {
 
 test('a cancel for a queued task reports it and never runs it', async () => {
   const dir = await inbox()
-  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
-  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-shared"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-shared"\n---\n\nSecond.\n')
   const port = new FakePort()
   const held = Promise.withResolvers<RunOutcome>()
   port.gate = held.promise
@@ -613,8 +616,8 @@ test('a cancel for the running task stops its turn and says so', async () => {
 
 test('a queued cancel repeats the upstream reason in the result', async () => {
   const dir = await inbox()
-  await writeFile(join(dir, 'task-q1.md'), '---\ncwd: "d:/code/p"\n---\n\nFirst.\n')
-  await writeFile(join(dir, 'task-q2.md'), '---\ncwd: "d:/code/p"\n---\n\nSecond.\n')
+  await writeFile(join(dir, 'task-q1.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-shared"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-q2.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-shared"\n---\n\nSecond.\n')
   const port = new FakePort()
   const held = Promise.withResolvers<RunOutcome>()
   port.gate = held.promise
@@ -719,5 +722,103 @@ test('archiving stays off unless a deployment asks for it', async () => {
   settings = { ...CONFIG, archiveAfterHours: 1 }
   assert.equal(await service.archiveExpired(), 1)
   assert.deepEqual(await readdir(dir), ['archive'])
+  await service.stop()
+})
+
+test('tasks in the same repo but different sessions run concurrently', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held1 = Promise.withResolvers<RunOutcome>()
+  const held2 = Promise.withResolvers<RunOutcome>()
+  port.gates.set('s-1', held1.promise)
+  port.gates.set('s-2', held2.promise)
+
+  await writeFile(join(dir, 'task-t1.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-1"\n---\n\nOne.\n')
+  await writeFile(join(dir, 'task-t2.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-2"\n---\n\nTwo.\n')
+  await writeFile(join(dir, 'task-t3.md'), '---\ncwd: "d:/code/p"\n---\n\nThree.\n')
+
+  const service = await worker(dir, port)
+  // t3 opens a new session with no gate, so it finishes even while t1 and t2 are still running.
+  const r3 = await waitForFile(join(dir, 'result-t3.md'))
+  assert.equal(fieldsOf(r3).get('status'), 'done')
+  await waitUntil(() => service.status().runningIds.length === 2)
+
+  assert.deepEqual(service.status().runningIds, ['t1', 't2'])
+  assert.equal(service.status().running, 't1')
+  assert.deepEqual(service.status().queuedIds, [])
+
+  await writeFile(join(dir, 'query-q-multi.md'), '---\nkind: "status"\n---\n')
+  assert.deepEqual(bodyOf(await waitForFile(join(dir, 'answer-q-multi.md'))), {
+    dir,
+    running: 't1',
+    running_ids: ['t1', 't2'],
+    queued: [],
+    last: { id: 't3', status: 'done' },
+  })
+
+  // Finish t2 before t1 to confirm independent completion.
+  held2.resolve({ kind: 'settled', text: 'Two done.', reason: { kind: 'completed' } })
+  const r2 = await waitForFile(join(dir, 'result-t2.md'))
+  assert.equal(fieldsOf(r2).get('status'), 'done')
+  await waitUntil(() => service.status().runningIds.length === 1)
+  assert.deepEqual(service.status().runningIds, ['t1'])
+
+  held1.resolve({ kind: 'settled', text: 'One done.', reason: { kind: 'completed' } })
+  const r1 = await waitForFile(join(dir, 'result-t1.md'))
+  assert.equal(fieldsOf(r1).get('status'), 'done')
+  await waitUntil(() => service.status().runningIds.length === 0)
+  await service.stop()
+})
+
+test('tasks targeting the same session_id queue serially behind each other', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gates.set('s-same', held.promise)
+
+  await writeFile(join(dir, 'task-a.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-same"\n---\n\nFirst.\n')
+  await writeFile(join(dir, 'task-b.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-same"\n---\n\nSecond.\n')
+  const service = await worker(dir, port)
+
+  await waitUntil(() => port.prompts.length === 1)
+  assert.deepEqual(service.status().runningIds, ['a'])
+  assert.deepEqual(service.status().queuedIds, ['b'])
+
+  port.gates.delete('s-same')
+  held.resolve({ kind: 'settled', text: 'First done.', reason: { kind: 'completed' } })
+  await waitForFile(join(dir, 'result-a.md'))
+  await waitForFile(join(dir, 'result-b.md'))
+  assert.equal(port.prompts.length, 2)
+  await waitUntil(() => service.status().runningIds.length === 0)
+  await service.stop()
+})
+
+test('cancelling one concurrent task leaves the other running task untouched', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held1 = Promise.withResolvers<RunOutcome>()
+  const held2 = Promise.withResolvers<RunOutcome>()
+  port.gates.set('s-1', held1.promise)
+  port.gates.set('s-2', held2.promise)
+
+  await writeFile(join(dir, 'task-1.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-1"\n---\n\nOne.\n')
+  await writeFile(join(dir, 'task-2.md'), '---\ncwd: "d:/code/p"\nsession_id: "s-2"\n---\n\nTwo.\n')
+  const service = await worker(dir, port)
+  await waitUntil(() => service.status().runningIds.length === 2)
+
+  await writeFile(join(dir, 'cancel-c1.md'), '---\ntarget: "1"\nreason: "drop one"\n---\n')
+  const ack = await waitForFile(join(dir, 'cancel-ack-c1.md'))
+  assert.deepEqual(bodyOf(ack), { outcome: 'cancelling_running' })
+
+  const r1 = await waitForFile(join(dir, 'result-1.md'))
+  assert.equal(fieldsOf(r1).get('status'), 'error')
+  assert.equal(fieldsOf(r1).get('error'), 'cancelled')
+  assert.match(r1, /Reason: drop one/u)
+  assert.deepEqual(service.status().runningIds, ['2'])
+
+  held2.resolve({ kind: 'settled', text: 'Two done.', reason: { kind: 'completed' } })
+  const r2 = await waitForFile(join(dir, 'result-2.md'))
+  assert.equal(fieldsOf(r2).get('status'), 'done')
+  await waitUntil(() => service.status().runningIds.length === 0)
   await service.stop()
 })

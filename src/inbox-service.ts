@@ -1,12 +1,17 @@
 /**
- * The worker: one directory, one queue, one task at a time.
+ * The worker: one directory, one lane per conversation, concurrent across sessions.
  *
  * Everything that decides *whether* a task runs lives here, and everything that
  * decides *where* it runs lives in `dispatch.ts`. Keeping them apart is what
  * makes the routing rule testable: this module can be driven with a fake
  * directory and a fake port.
  *
- * The same scan also answers queries and acts on cancels. Neither joins the task
+ * Tasks targeting the same `session_id` share a serial FIFO lane so instructions
+ * never interleave inside one conversation. Tasks targeting different sessions —
+ * or starting fresh conversations with an empty `session_id` — run in separate
+ * lanes concurrently, even when they work in the same repository directory.
+ *
+ * The same scan also answers queries and acts on cancels. Neither joins a task
  * queue: a query is a read of this worker's own state, so it must not wait
  * behind a task that may run for minutes, and a cancel exists precisely because
  * waiting for that task is no longer wanted. Both are answered from memory and
@@ -71,10 +76,12 @@ export interface InboxStatus {
   readonly watching: boolean
   /** Watched directory, when one is bound. */
   readonly dir: string | undefined
-  /** Task ids waiting behind the running one, in arrival order. */
+  /** Task ids waiting behind running ones, in arrival order within their lanes. */
   readonly queuedIds: readonly string[]
-  /** Task currently being executed. */
+  /** Earliest task currently being executed, or `undefined` when idle. */
   readonly running: string | undefined
+  /** All tasks currently being executed, in start order. */
+  readonly runningIds: readonly string[]
   /** Most recently published result. */
   readonly last: LastResult | undefined
   /** Queries answered since this watcher started. */
@@ -137,23 +144,46 @@ const INTERRUPTED_MESSAGE = 'interrupted by a harness restart before this task w
   + ' re-dispatch it to retry. The task file was not restored, because re-running an edit'
   + ' on a half-applied tree is worse than asking for a fresh attempt.'
 
+/** One serial execution lane, keyed by session or ephemeral task id. */
+interface Lane {
+  readonly queue: TaskQueue
+  draining: boolean
+}
+
+/** Per-attempt state for a task currently inside a turn. */
+interface RunningAttempt {
+  readonly task: InboxTask
+  readonly abort: AbortController
+  readonly progress: ProgressBuffer
+  cancelReason: string | undefined
+}
+
+/**
+ * Derive the serial lane key for one task.
+ *
+ * Tasks naming the same `session_id` share a lane so they run one after another;
+ * tasks with an empty `session_id` open a brand new conversation, so each gets
+ * its own ephemeral lane and starts immediately without waiting on other tasks.
+ * @param task - parsed task.
+ * @returns lane key.
+ */
+function laneKey(task: InboxTask): string {
+  return task.sessionId === '' ? `ephemeral:${task.id}` : `session:${task.sessionId}`
+}
+
 /** One inbox worker. */
 export class InboxService {
   private readonly options: InboxServiceOptions
   private directory: InboxDirectory | undefined
   private stopWatching: (() => void) | undefined
-  private readonly queue = new TaskQueue()
+  private readonly lanes = new Map<string, Lane>()
   private readonly handled = new Set<string>()
-  private running: string | undefined
-  private draining = false
+  private readonly runningTasks = new Map<string, RunningAttempt>()
   private scanning = false
   private last: LastResult | undefined
   private answeredQueries = 0
   private answeredCancels = 0
   private lastArchiveAt = 0
-  private runningAbort: AbortController | undefined
-  private runningProgress: ProgressBuffer | undefined
-  private runningCancelReason: string | undefined
   private lifetime = new AbortController()
 
   /**
@@ -174,11 +204,13 @@ export class InboxService {
    * @returns the status a command reports.
    */
   status(): InboxStatus {
+    const runningIds = [...this.runningTasks.keys()]
     return {
       watching: this.stopWatching !== undefined,
       dir: this.dir,
-      queuedIds: this.queue.waitingIds(),
-      running: this.running,
+      queuedIds: this.queuedIds(),
+      running: runningIds[0],
+      runningIds,
       last: this.last,
       answered: this.answeredQueries,
       cancels: this.answeredCancels,
@@ -209,18 +241,16 @@ export class InboxService {
     this.maybeArchive()
   }
 
-  /** Stop watching, drop what is queued, and cancel a running turn. */
+  /** Stop watching, drop what is queued, and cancel all running turns. */
   async stop(): Promise<void> {
     this.stopWatching?.()
     this.stopWatching = undefined
     this.lifetime.abort()
-    this.queue.clear()
+    for (const lane of this.lanes.values()) lane.queue.clear()
+    this.lanes.clear()
     this.handled.clear()
     this.directory = undefined
-    this.running = undefined
-    this.runningAbort = undefined
-    this.runningProgress = undefined
-    this.runningCancelReason = undefined
+    this.runningTasks.clear()
     this.answeredQueries = 0
     this.answeredCancels = 0
   }
@@ -413,7 +443,7 @@ export class InboxService {
     worstCaseMs: number,
   ): Promise<CancelAck> {
     const base = { cancelId: cancel.id, target: cancel.target, worstCaseMs }
-    const removed = this.queue.remove(cancel.target)
+    const removed = this.removeQueued(cancel.target)
     if (removed !== undefined) {
       const written = await this.publishCancelled(directory, removed, cancel.reason)
       return {
@@ -428,14 +458,15 @@ export class InboxService {
           },
       }
     }
-    if (this.running === cancel.target) {
+    const attempt = this.runningTasks.get(cancel.target)
+    if (attempt !== undefined) {
       // The turn reports its own result through `execute`: this only starts the
       // stop, so the acknowledgement can be published within one scan instead of
-      // waiting for a conversation to unwind. The reason is stashed here because
-      // the abort channel carries only which of the two causes it was; `execute`
-      // reads it while settling and clears it with the rest of the attempt.
-      this.runningCancelReason = cancel.reason
-      this.runningAbort?.abort(CANCELLED_ABORT)
+      // waiting for a conversation to unwind. The reason is stashed on the
+      // attempt because the abort channel carries only which of the two causes
+      // it was; `execute` reads it while settling and discards the attempt.
+      attempt.cancelReason = cancel.reason
+      attempt.abort.abort(CANCELLED_ABORT)
       return { ...base, ok: true, outcome: 'cancelling_running' }
     }
     if (await directory.hasResult(cancel.target)) {
@@ -649,6 +680,7 @@ export class InboxService {
     return {
       dir: status.dir ?? null,
       running: status.running ?? null,
+      ...status.runningIds.length > 1 ? { running_ids: status.runningIds } : {},
       queued: status.queuedIds,
       last: status.last === undefined ? null : { id: status.last.id, status: status.last.status },
     }
@@ -672,13 +704,12 @@ export class InboxService {
    */
   private async taskPayload(directory: InboxDirectory, query: InboxQuery): Promise<TaskPayload> {
     const target = query.target
-    if (this.running === target) {
-      const progress = this.progressSnapshot(query)
-      return progress === undefined
-        ? { state: 'running', result: null, body: '' }
-        : { state: 'running', result: null, body: '', progress }
+    const attempt = this.runningTasks.get(target)
+    if (attempt !== undefined) {
+      const progress = this.progressSnapshot(attempt.progress, query)
+      return { state: 'running', result: null, body: '', progress }
     }
-    if (this.queue.has(target)) return { state: 'queued', result: null, body: '' }
+    if (this.hasQueued(target)) return { state: 'queued', result: null, body: '' }
     const text = await directory.readResult(target)
     if (text === undefined) return { state: 'unknown', result: null, body: '' }
     const published = parseResult(text)
@@ -712,12 +743,11 @@ export class InboxService {
    * are the query's; neither can grow the answer past what the configuration
    * allows, because the total budget is applied last and drops the oldest
    * samples first.
+   * @param progress - the attempt's in-memory progress buffer.
    * @param query - the `task` query that asked.
-   * @returns the block to report, or `undefined` when no attempt is running.
+   * @returns the block to report.
    */
-  private progressSnapshot(query: InboxQuery): ProgressSnapshot | undefined {
-    const progress = this.runningProgress
-    if (progress === undefined) return undefined
+  private progressSnapshot(progress: ProgressBuffer, query: InboxQuery): ProgressSnapshot {
     return progress.snapshot({
       limit: query.progressLimit,
       windowSec: query.progressWindowSec,
@@ -753,25 +783,75 @@ export class InboxService {
         await directory.dropClaim(id)
         return
       }
-      this.queue.enqueue(parsed.task)
-      void this.drain()
+      this.enqueueAndDrain(parsed.task)
     } catch (error: unknown) {
       this.options.logger.warn(`dsh-task-inbox: cannot accept task ${id}: ${describe(error)}`)
     }
   }
 
-  /** Execute queued tasks one at a time until the queue drains. */
-  private async drain(): Promise<void> {
-    if (this.draining) return
-    this.draining = true
+  /**
+   * Place one task onto its session lane and start draining that lane.
+   * @param task - parsed task.
+   */
+  private enqueueAndDrain(task: InboxTask): void {
+    const key = laneKey(task)
+    let lane = this.lanes.get(key)
+    if (lane === undefined) {
+      lane = { queue: new TaskQueue(), draining: false }
+      this.lanes.set(key, lane)
+    }
+    lane.queue.enqueue(task)
+    void this.drainLane(key, lane)
+  }
+
+  /** @returns waiting task ids across all lanes. */
+  private queuedIds(): string[] {
+    const ids: string[] = []
+    for (const lane of this.lanes.values()) ids.push(...lane.queue.waitingIds())
+    return ids
+  }
+
+  /** @returns whether one task id is waiting in any lane. */
+  private hasQueued(id: string): boolean {
+    for (const lane of this.lanes.values()) {
+      if (lane.queue.has(id)) return true
+    }
+    return false
+  }
+
+  /**
+   * Remove one waiting task from whichever lane holds it.
+   * @param id - task id.
+   * @returns the removed task, or `undefined` when it was not queued.
+   */
+  private removeQueued(id: string): InboxTask | undefined {
+    for (const [key, lane] of this.lanes) {
+      const removed = lane.queue.remove(id)
+      if (removed !== undefined) {
+        if (!lane.draining && lane.queue.size === 0) this.lanes.delete(key)
+        return removed
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Execute queued tasks in one lane serially until that lane drains.
+   * @param key - lane key.
+   * @param lane - lane state.
+   */
+  private async drainLane(key: string, lane: Lane): Promise<void> {
+    if (lane.draining) return
+    lane.draining = true
     try {
       for (;;) {
-        const task = this.queue.dequeue()
+        const task = lane.queue.dequeue()
         if (task === undefined) return
         await this.execute(task)
       }
     } finally {
-      this.draining = false
+      lane.draining = false
+      if (lane.queue.size === 0 && this.lanes.get(key) === lane) this.lanes.delete(key)
     }
   }
 
@@ -788,23 +868,25 @@ export class InboxService {
     const directory = this.directory
     if (directory === undefined) return
     const started = Date.now()
-    this.running = task.id
     // One controller per task, fed by the plugin's lifetime and by the cancel
     // channel. Which of the two aborted it is what the result file reports, so
     // the port has to see the reason rather than a shared "stopped" flag.
     const taskAbort = new AbortController()
-    this.runningAbort = taskAbort
     const releaseAbort = forwardAbort(this.lifetime.signal, taskAbort)
     // Progress is bound to this attempt, not to the worker: a query answered
     // after the result is published must not see this task's samples again.
-    const progress = new ProgressBuffer(started)
-    this.runningProgress = progress
-    this.runningCancelReason = undefined
+    const attempt: RunningAttempt = {
+      task,
+      abort: taskAbort,
+      progress: new ProgressBuffer(started),
+      cancelReason: undefined,
+    }
+    this.runningTasks.set(task.id, attempt)
     let outcome: DispatchOutcome
     try {
       outcome = await dispatchTask(this.options.port, task, {
         signal: taskAbort.signal,
-        onProgress: event => { progress.record(event) },
+        onProgress: event => { attempt.progress.record(event) },
       })
     } catch (error: unknown) {
       const message = describe(error)
@@ -819,7 +901,7 @@ export class InboxService {
       ...outcome.error === undefined ? {} : { error: outcome.error },
       body: truncateResult(
         // The upstream's own words, repeated where a human reads the outcome.
-        outcome.error === 'cancelled' ? withCancelReason(outcome.body, this.runningCancelReason) : outcome.body,
+        outcome.error === 'cancelled' ? withCancelReason(outcome.body, attempt.cancelReason) : outcome.body,
         this.options.config().maxResultChars,
       ),
     }
@@ -829,12 +911,9 @@ export class InboxService {
       this.last = { id: task.id, status: outcome.status }
     } finally {
       releaseAbort()
-      this.runningAbort = undefined
-      this.runningProgress = undefined
-      this.runningCancelReason = undefined
       // Released only once the result is on disk: a `task` query that arrives in
       // this window must see `running`, never `unknown`.
-      this.running = undefined
+      if (this.runningTasks.get(task.id) === attempt) this.runningTasks.delete(task.id)
     }
   }
 

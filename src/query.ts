@@ -80,9 +80,16 @@ export interface TaskResult {
 export interface StatusPayload {
   /** Watched directory; `null` while the worker is stopping. */
   readonly dir: string | null
-  /** Task inside a turn right now, or `null`. */
+  /** Task inside a turn right now (the earliest still running when concurrent), or `null`. */
   readonly running: string | null
-  /** Task ids waiting behind it, in arrival order. */
+  /**
+   * All tasks currently inside a turn when more than one is running concurrently.
+   *
+   * Omitted when zero or one task is running so single-task answers stay byte
+   * for byte identical to the single-lane format.
+   */
+  readonly running_ids?: readonly string[]
+  /** Task ids waiting behind running ones, in arrival order within their lanes. */
   readonly queued: readonly string[]
   /** Most recently published result, as the worker remembers it. */
   readonly last: { readonly id: string; readonly status: ResultStatus } | null

@@ -52,10 +52,11 @@ export function parseInboxCommand(rawInput: string): InboxCommand {
  * @returns the text a user reads.
  */
 export function renderStatus(status: InboxStatus): string {
+  const running = status.runningIds.length > 0 ? status.runningIds.join(', ') : '(idle)'
   const lines = [
     `Inbox: ${status.watching ? 'watching' : 'stopped'}`,
     `Directory: ${status.dir ?? '(none)'}`,
-    `Running: ${status.running ?? '(idle)'}`,
+    `Running: ${running}`,
     `Queued: ${String(status.queuedIds.length)}`,
     `Last result: ${status.last === undefined ? '(none)' : `${status.last.id} → ${status.last.status}`}`,
     `Queries answered: ${String(status.answered)}`,

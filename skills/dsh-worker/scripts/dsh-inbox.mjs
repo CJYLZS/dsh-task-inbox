@@ -336,10 +336,13 @@ function parseNonNegativeInt(raw, flagName) {
 
 function formatStatusText(res) {
   const p = res.payload ?? {}
+  const running = Array.isArray(p.running_ids) && p.running_ids.length > 0
+    ? p.running_ids.join(', ')
+    : (p.running ?? '(idle)')
   const lines = [
     `watching: true`,
     `dir: ${p.dir ?? ''}`,
-    `running: ${p.running ?? '(idle)'}`,
+    `running: ${running}`,
     `queued: ${Array.isArray(p.queued) && p.queued.length > 0 ? p.queued.join(', ') : '(none)'}`,
     `last: ${p.last ? `${p.last.id} (${p.last.status})` : '(none)'}`,
     `worst_case_ms: ${res.worstCaseMs}`,
