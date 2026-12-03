@@ -24,7 +24,7 @@ const CONFIG: InboxConfig = {
   inboxDir: '',
   autoWatch: false,
   archiveAfterHours: 0,
-  defaultTimeoutSec: 60,
+  forwardApprovals: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
   sweepIntervalMs: 60_000,

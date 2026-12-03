@@ -74,14 +74,20 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs status
 node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
   --cwd "/abs/path/to/repo" \
   --mode read-only \
+  --checkpoint 300 \
   --body "Summarize how auth token refresh works."
+node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id>
 node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id>
 ```
 
 `dsh-inbox.mjs` resolves the inbox directory from `--dir`, `$DSH_INBOX_DIR`, `$DSH_HOME/inbox`, or
 `~/.dsh/inbox`. Before writing a task, `dispatch` probes `status` by default so an unwatched inbox
-fails fast (exit code `2`); exit code `0` means `done`, and `1` means the worker returned `error`
-or `timeout`.
+fails fast (exit code `2`); exit code `0` means `done`, and `1` means the worker returned `error`.
+
+There is no task deadline. `--checkpoint <sec>` (default 300, `--wait-sec` as its alias) is how long
+`dispatch` or `wait` blocks before asking the worker for the progress of that window. When it
+expires the command prints the progress and exits `3` without touching the task, so the orchestrator
+decides whether to wait again or to cancel and correct course.
 
 ## The file contract
 
@@ -93,7 +99,6 @@ task_id: "20261201-152001"
 cwd: "d:/code/my-project"
 session_id: ""
 mode: "edit"
-timeout_sec: 300
 ---
 
 Fix the concurrent-refresh race in `src/auth/`, then run the auth unit tests.
@@ -106,7 +111,11 @@ Report only: root cause, files changed, test result.
 | `cwd` | **yes** | Absolute directory the work happens in. |
 | `session_id` | no | Empty: start a new conversation here. Set: continue exactly that conversation. |
 | `mode` | no | `read-only` (default), `edit`, or `full-access`. It both instructs the model and sets the session's sandbox mode (`read-only` / `workspace-write` / `danger-full-access`). |
-| `timeout_sec` | no | Wall clock for this task; `0` or absent uses `defaultTimeoutSec`. |
+
+A task has no timeout key. `timeout_sec` from an older producer is ignored like any other unknown
+key: the turn runs until it ends or until a `cancel` request names it. Deciding that a long turn is
+no longer worth waiting for belongs to the upstream agent, which makes it from the progress a
+`task` query reports.
 
 Writers publish atomically: write `task-<id>.tmp.md`, then rename to `task-<id>.md`. The
 plugin ignores any name containing `.tmp.`.
@@ -126,9 +135,9 @@ Root cause: two callers refreshed the same token because the in-flight promise w
 cleared before the request settled. Changed `src/auth/refresh.ts`. `npm test auth` passes 12/12.
 ```
 
-`status` is `done`, `error`, or `timeout`. `error` and `timeout` also carry an `error` field
-with the reason. `session_id` is the conversation that ran the task: pass it back on the next
-task to continue that conversation, which keeps the worker's context warm.
+`status` is `done` or `error`. An `error` result also carries an `error` field with the reason.
+`session_id` is the conversation that ran the task: pass it back on the next task to continue that
+conversation, which keeps the worker's context warm.
 
 ### Query — written by the upstream
 
@@ -320,11 +329,15 @@ never appear.
   worse than asking for a fresh attempt.
 - **A cancel never waits behind a task.** It is acted on before the same scan accepts new work,
   so a cancel cannot arrive and then have the task it names start anyway.
-- **A cancelled turn is a normal result.** Stopping a running task aborts its turn through the
-  same path a timeout uses, so a cancelled task reports `status: "error"`, `error: "cancelled"`
-  and whatever summary the turn had produced. Files it had already changed are left as they are.
-  The request's `reason`, when it had one, is repeated in the body below a `Reason:` line — the
-  same for a task stopped before it started.
+- **No task has a deadline.** A turn ends when it ends or when a cancel stops it; a plugin-side
+  timer could only guess, and a wrong guess kills a healthy long task. Whether a turn is still
+  worth waiting for is the upstream agent's call, made from the progress a `task` query reports.
+  The bundled client makes that call cheap: its checkpoint (`--checkpoint`, 300 s by default)
+  expires into a progress report and exit code `3`, leaving the task untouched.
+- **A cancelled turn is a normal result.** Stopping a running task aborts its turn, so a cancelled
+  task reports `status: "error"`, `error: "cancelled"` and whatever summary the turn had produced.
+  Files it had already changed are left as they are. The request's `reason`, when it had one, is
+  repeated in the body below a `Reason:` line — the same for a task stopped before it started.
 
 ## Configuration
 
@@ -336,7 +349,6 @@ never appear.
         inboxDir: ''            # absolute; empty means "no directory named"
         autoWatch: false        # true: watch the default inbox at load
         archiveAfterHours: 0    # > 0: move spent files to archive/YYYY-MM/ when old
-        defaultTimeoutSec: 300
         maxResultChars: 20000   # model output kept in a result file
         maxProgressChars: 2000  # characters a task query spends on live progress
         sweepIntervalMs: 1000   # fallback scan; fs.watch is the fast path

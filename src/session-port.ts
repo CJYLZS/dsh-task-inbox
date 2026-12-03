@@ -33,13 +33,73 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import {
   CANCELLED_ABORT,
   type AbortCause,
+  type ApprovalAnswer,
+  type ApprovalRequestInfo,
   type RunOptions,
   type RunOutcome,
   type SessionPort,
   type SessionStatus,
 } from './dispatch.ts'
 import type { TaskMode } from './protocol.ts'
-import { joinParagraphs } from './text.ts'
+import { joinParagraphs, truncateText } from './text.ts'
+
+/** Tool calls whose arguments are remembered so an approval can show them. */
+export const TOOL_ARGUMENT_CACHE_LIMIT = 50
+
+/** Characters of one tool call's arguments kept for an approval request. */
+export const APPROVAL_TOOL_ARGUMENTS_CHARS = 2000
+
+/** Marker appended to arguments cut to the display budget. */
+const ARGUMENTS_CUT_MARKER = '\n…[+{removed} chars, truncated]'
+
+/**
+ * The outcomes the host's approval seam accepts.
+ *
+ * Declared locally rather than imported from `@deepseek-ai/dsh-user-approval`:
+ * that package owns a service with process-level state, and importing it for a
+ * type would still be an import. The values are the host's own closed union.
+ */
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+/** The agent identity an approval request carries. */
+interface ApprovalRequestAgent {
+  readonly session: { readonly id: string }
+}
+
+/** One permission request as the host dispatches it over `approval/request`. */
+export interface ApprovalRequestEvent {
+  /** Agent (and thus conversation) the tool call belongs to. */
+  readonly agent: ApprovalRequestAgent
+  /** Tool whose operation needs a decision. */
+  readonly toolName: string
+  /** Exact tool call being decided, when available. */
+  readonly callId?: string
+  /** Human-readable reason supplied by the asker. */
+  readonly reason?: string
+  /** Localized presentation only; the inbox keeps the English text. */
+  readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+  /** Cancellation lifetime of the pending request. */
+  readonly signal?: AbortSignal
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Ask composed answerers for one permission decision.
+     *
+     * Declared here because the package that owns this event
+     * (`@deepseek-ai/dsh-user-approval`) is deliberately not a dependency. The
+     * host scope-filters dispatch: a listener on the plugin's root context sees
+     * every conversation's requests, which is what lets this plugin pass
+     * everything except the task it is running through to `next()`.
+     */
+    'approval/request'(
+      this: unknown,
+      req: ApprovalRequestEvent,
+      next: () => Promise<ApprovalOutcome>,
+    ): Promise<ApprovalOutcome>
+  }
+}
 
 /** Failure text for a composition that mounts no session controller. */
 export const NO_CONTROLLER_MESSAGE = 'dsh-task-inbox requires the session controller'
@@ -140,14 +200,18 @@ function requireController(ctx: Context): SessionController {
  * Admit one prompt and follow its turn to the end.
  *
  * The listener is installed before admission, so no event of the turn it is
- * waiting for can be missed. Settlement is idempotent: a timeout that fires
- * while the turn is still closing cannot resolve twice, and the turn's own
- * `turn/end` cannot overwrite an outcome already reported.
+ * waiting for can be missed. Settlement is idempotent: a turn ending as the
+ * attempt is aborted cannot resolve twice, and the turn's own `turn/end`
+ * cannot overwrite an outcome already reported.
+ *
+ * There is no deadline here. The turn ends when its `turn/end` arrives or when
+ * the attempt's signal aborts, and that signal only fires for the upstream's
+ * own cancel or the plugin stopping — a slow but healthy turn is left alone.
  *
  * @param ctx - plugin context.
  * @param sessionId - session to prompt.
  * @param prompt - model-visible task text.
- * @param options - wall clock and plugin-lifetime cancellation.
+ * @param options - sandbox mode and cancellation.
  * @returns how the turn ended.
  * @throws when admission itself fails; nothing was started in that case.
  */
@@ -164,6 +228,14 @@ async function runTurn(
   let settled = false
   let resolveOutcome: (outcome: RunOutcome) => void = () => {}
   const outcome = new Promise<RunOutcome>((resolve) => { resolveOutcome = resolve })
+  // Arguments are cached only for the duration of this turn, and only so an
+  // approval can show what the model is trying to run. The progress sink still
+  // never sees them: a `task` query must stay small and untrusted arguments out
+  // of its answer.
+  const argumentsByCall = new Map<string, string>()
+  // Every approval currently waiting on the orchestrator, so the turn ending
+  // can withdraw them instead of leaving a published request file behind.
+  const pendingApprovalSignals = new Set<AbortController>()
 
   const stopListening = ctx.on('session/event', (session, event: SessionEvent) => {
     if (session.id !== target) return
@@ -182,9 +254,14 @@ async function runTurn(
         return
       case 'tool/call':
         if (turn !== undefined && event.data.turn === turn) {
-          // The name only: a `task` query reports what the turn is reaching for,
-          // never the arguments or the result, which is where the bulk and the
-          // untrusted text live.
+          // The arguments stay in a bounded local cache for a possible approval;
+          // the progress sink gets the name only, because a `task` query reports
+          // direction, and arguments are the bulk and the untrusted text.
+          argumentsByCall.set(String(event.data.callId), event.data.arguments)
+          if (argumentsByCall.size > TOOL_ARGUMENT_CACHE_LIMIT) {
+            const oldest = argumentsByCall.keys().next().value
+            if (oldest !== undefined) argumentsByCall.delete(oldest)
+          }
           options.onProgress({ kind: 'tool', at: Date.now(), name: event.data.name })
         }
         return
@@ -198,11 +275,16 @@ async function runTurn(
     }
   })
 
-  const timer = setTimeout(() => {
-    cancelRunningTurn(ctx, target, `task exceeded ${String(options.timeoutMs)} ms`)
-    finish({ kind: 'timeout' })
-  }, options.timeoutMs)
-  timer.unref()
+  // `prepend: true` puts this ahead of the host's own answerers, which is the
+  // whole point: for the one conversation this turn owns, the orchestrator
+  // answers; every other conversation falls through to the GUI untouched.
+  const stopApprovals = ctx.on('approval/request', async (request, next) => {
+    if (request.agent.session.id !== target) return await next()
+    const forward = options.onApproval
+    if (forward === undefined) return await next()
+    const answer = await forwardApproval(forward, request, argumentsByCall, pendingApprovalSignals, options.signal)
+    return answer === 'delegate' ? await next() : answer
+  }, { prepend: true })
 
   const onAbort = (): void => {
     // The abort reason is the only thing the caller can tell us about why this
@@ -218,7 +300,12 @@ async function runTurn(
     if (settled) return
     settled = true
     stopListening()
-    clearTimeout(timer)
+    stopApprovals()
+    // A turn that ends while a permission is pending leaves nobody to answer:
+    // abort the forwarded signal so the forwarder withdraws its file instead of
+    // leaving a request the orchestrator would answer too late.
+    for (const pending of pendingApprovalSignals) pending.abort()
+    pendingApprovalSignals.clear()
     options.signal.removeEventListener('abort', onAbort)
     resolveOutcome(result)
   }
@@ -245,11 +332,83 @@ async function runTurn(
     // let the caller report the host's own message.
     settled = true
     stopListening()
-    clearTimeout(timer)
+    stopApprovals()
+    for (const pending of pendingApprovalSignals) pending.abort()
+    pendingApprovalSignals.clear()
     options.signal.removeEventListener('abort', onAbort)
     throw error
   }
   return outcome
+}
+
+/**
+ * Ask the orchestrator to answer one permission request.
+ *
+ * The forwarder gets its own signal, aborted when either the host's request or
+ * the whole attempt gives up. That is what lets the file side clean up: a
+ * pending `approval-<id>.md` must disappear both when the upstream cancels the
+ * task and when the host withdraws the question, and the forwarder needs one
+ * event that covers both.
+ *
+ * The answer is raced against that signal, so a request the host abandons
+ * settles as `cancelled` even if the orchestrator never writes a decision. Tool
+ * arguments are looked up by `callId` and cut to a display budget; the cache
+ * belongs to the turn and is dropped with it.
+ * @param forward - the plugin's approval sink.
+ * @param request - the host's request.
+ * @param argumentsByCall - arguments cached from this turn's tool calls.
+ * @param pending - controllers of approvals still waiting, so a turn ending can
+ *   withdraw them.
+ * @param attemptSignal - cancellation of the whole attempt.
+ * @returns the answer to give the host, `delegate` included.
+ */
+async function forwardApproval(
+  forward: (request: ApprovalRequestInfo) => Promise<ApprovalAnswer>,
+  request: ApprovalRequestEvent,
+  argumentsByCall: ReadonlyMap<string, string>,
+  pending: Set<AbortController>,
+  attemptSignal: AbortSignal,
+): Promise<ApprovalAnswer> {
+  if (attemptSignal.aborted || request.signal?.aborted === true) return 'cancelled'
+
+  const controller = new AbortController()
+  pending.add(controller)
+  const sources = [attemptSignal, ...(request.signal === undefined ? [] : [request.signal])]
+  let resolveStopped: () => void = () => {}
+  const stopped = new Promise<'cancelled'>((resolve) => {
+    resolveStopped = () => { resolve('cancelled') }
+  })
+  const onAbort = (): void => {
+    controller.abort()
+    resolveStopped()
+  }
+  for (const source of sources) source.addEventListener('abort', onAbort, { once: true })
+  if (sources.some(source => source.aborted)) onAbort()
+
+  const rawArguments = request.callId === undefined ? undefined : argumentsByCall.get(String(request.callId))
+  const requestInfo: ApprovalRequestInfo = {
+    toolName: request.toolName,
+    ...(request.callId === undefined ? {} : { callId: String(request.callId) }),
+    ...(request.reason === undefined || request.reason === '' ? {} : { reason: request.reason }),
+    ...(request.displayReason === undefined ? {} : { displayReason: request.displayReason.en }),
+    ...(rawArguments === undefined
+      ? {}
+      : { toolArguments: truncateText(rawArguments, APPROVAL_TOOL_ARGUMENTS_CHARS, ARGUMENTS_CUT_MARKER) }),
+    signal: controller.signal,
+  }
+
+  try {
+    const answer = Promise.resolve()
+      .then(() => forward(requestInfo))
+      // A forwarder that throws must not turn a permission question into an
+      // exception the host has to contain: fail closed with `cancelled`, which
+      // leaves the operation undone rather than guessing in its favour.
+      .catch((): ApprovalAnswer => 'cancelled')
+    return await Promise.race([answer, stopped])
+  } finally {
+    for (const source of sources) source.removeEventListener('abort', onAbort)
+    pending.delete(controller)
+  }
 }
 
 /**

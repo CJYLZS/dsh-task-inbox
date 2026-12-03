@@ -12,7 +12,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { watch } from 'node:fs'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -20,9 +20,23 @@ import { parseArgs } from 'node:util'
 const FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
 const TASK_MODES = new Set(['read-only', 'edit', 'full-access'])
 const DEFAULT_PROBE_MS = 2000
-const DEFAULT_WAIT_GRACE_SEC = 60
-const DEFAULT_FALLBACK_TIMEOUT_SEC = 300
+/**
+ * Seconds one blocking wait covers before it reports a checkpoint.
+ *
+ * This is a client-side checkpoint, not a task deadline: when it expires the
+ * CLI asks the worker for the progress of the last window and returns it, so
+ * the orchestrator decides whether to keep waiting or to cancel. The task
+ * itself is never interrupted by this number.
+ */
+const DEFAULT_CHECKPOINT_SEC = 300
+/** Grace added to the worker's own answer bound when waiting for a cancel ack. */
+const DEFAULT_CANCEL_ACK_GRACE_SEC = 60
+/** Grace added to the worker's own answer bound when waiting for an approval ack. */
+const DEFAULT_APPROVAL_ACK_GRACE_SEC = 60
 const POLL_INTERVAL_MS = 250
+/** Approval ids may not begin with these: the names belong to other files. */
+const RESERVED_APPROVAL_ID_PREFIXES = ['decision-', 'ack-']
+const APPROVAL_OUTCOMES = new Set(['allowed', 'rejected', 'expired', 'unknown'])
 const RENAME_RETRY_DELAYS_MS = [20, 60, 120]
 const CANCEL_OUTCOMES = new Set([
   'cancelled_queued',
@@ -44,6 +58,33 @@ function isFileId(id) {
     && FILE_ID_PATTERN.test(id)
     && !id.endsWith('.tmp')
     && !id.endsWith('.running')
+}
+
+/**
+ * Test whether one string can name an approval and its two companion files.
+ * @param {string} id - candidate approval id.
+ * @returns {boolean} true when the id is usable.
+ */
+function isApprovalId(id) {
+  return isFileId(id) && !RESERVED_APPROVAL_ID_PREFIXES.some(prefix => id.startsWith(prefix))
+}
+
+/**
+ * Read the approval id out of a pending-approval file name.
+ *
+ * `approval-decision-*` and `approval-ack-*` share the pending prefix, so they
+ * are excluded before the id is taken. That is what keeps a decision from being
+ * mistaken for a request for an approval named `decision-…`.
+ * @param {string} name - directory entry name.
+ * @returns {string | undefined} the approval id, or undefined when the name is
+ *   not a pending approval.
+ */
+function approvalIdFromName(name) {
+  if (!name.startsWith('approval-') || !name.endsWith('.md')) return undefined
+  if (name.startsWith('approval-decision-') || name.startsWith('approval-ack-')) return undefined
+  if (name.includes('.tmp') || name.endsWith('.running')) return undefined
+  const id = name.slice('approval-'.length, -'.md'.length)
+  return isApprovalId(id) ? id : undefined
 }
 
 function makeId(prefix = '') {
@@ -252,6 +293,156 @@ async function waitForFile(dir, fileName, timeoutMs) {
   })
 }
 
+/**
+ * Read one pending-approval file into the shape the commands print.
+ *
+ * The body is this plugin's JSON payload; the frontmatter repeats the identity
+ * for a shell reader. A hand-edited file may omit either, so both are treated
+ * as optional and the file name supplies the id.
+ * @param {string} raw - complete approval file contents.
+ * @param {string} fallbackId - id taken from the file name.
+ * @returns {object} the approval, with the embedded progress when present.
+ */
+function parseApprovalFile(raw, fallbackId) {
+  const { fields, body } = parseFrontmatter(raw)
+  let payload = {}
+  try {
+    const parsed = body ? JSON.parse(body) : {}
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed
+  } catch {
+    // A prose body is not fatal: the frontmatter still names the approval.
+  }
+  const text = value => (typeof value === 'string' && value !== '' ? value : undefined)
+  const approvalId = text(fields.get('approval_id')) ?? text(payload.approval_id) ?? fallbackId
+  const callId = text(fields.get('call_id')) ?? text(payload.call_id)
+  const reason = text(fields.get('reason')) ?? text(payload.reason)
+  const displayReason = text(payload.display_reason)
+  const toolArguments = typeof payload.tool_arguments === 'string' ? payload.tool_arguments : undefined
+  const progress = payload.progress && typeof payload.progress === 'object' && !Array.isArray(payload.progress)
+    ? payload.progress
+    : undefined
+  return {
+    approvalId,
+    taskId: text(fields.get('task_id')) ?? text(payload.task_id) ?? '',
+    sessionId: text(fields.get('session_id')) ?? text(payload.session_id) ?? '',
+    toolName: text(fields.get('tool_name')) ?? text(payload.tool_name) ?? '',
+    ...(callId === undefined ? {} : { callId }),
+    ...(reason === undefined ? {} : { reason }),
+    ...(displayReason === undefined ? {} : { displayReason }),
+    ...(toolArguments === undefined ? {} : { toolArguments }),
+    ...(progress === undefined ? {} : { progress }),
+  }
+}
+
+/**
+ * Find the pending approval one task is blocked on, if there is one.
+ *
+ * The generated id is `${taskId}-${shortRandomHex}`, so matching the task-id
+ * prefix is exact and can never pick up another task's request. A bare
+ * `approval-<taskId>.md` is accepted too, for a hand-written request.
+ * @param {string} dir - inbox directory.
+ * @param {string} taskId - task to look for.
+ * @returns {Promise<{approvalId: string, raw: string, approval: object} | undefined>}
+ *   the pending approval, or undefined.
+ */
+async function readPendingApproval(dir, taskId) {
+  let names
+  try {
+    names = await readdir(dir)
+  } catch {
+    return undefined
+  }
+  // A decision or receipt means this approval is already answered. The plugin
+  // withdraws the request when it applies a decision, but a client that wakes in
+  // that window must not report the same question twice and loop.
+  const decided = new Set()
+  for (const name of names) {
+    if (name.includes('.tmp') || name.endsWith('.running') || !name.endsWith('.md')) continue
+    if (name.startsWith('approval-decision-')) decided.add(name.slice('approval-decision-'.length, -3))
+    else if (name.startsWith('approval-ack-')) decided.add(name.slice('approval-ack-'.length, -3))
+  }
+  const candidates = names
+    .filter((name) => {
+      const id = approvalIdFromName(name)
+      if (id === undefined || decided.has(id)) return false
+      return id === taskId || id.startsWith(`${taskId}-`)
+    })
+    .sort()
+  const name = candidates[0]
+  if (name === undefined) return undefined
+  const approvalId = approvalIdFromName(name)
+  if (approvalId === undefined) return undefined
+  const raw = await tryReadFile(join(dir, name))
+  if (raw === undefined) return undefined
+  return { approvalId, raw, approval: parseApprovalFile(raw, approvalId) }
+}
+
+/**
+ * Wait for either the result or a pending approval of one task.
+ *
+ * Both files end the wait, but they mean different things: a result is the
+ * end of the task, while an approval is a question that blocks it. Watching the
+ * directory rather than polling alone is what makes the wake-up immediate; the
+ * interval remains the fallback for a platform that drops events.
+ * @param {string} dir - inbox directory.
+ * @param {string} taskId - task being waited on.
+ * @param {number} timeoutMs - how long to block before reporting a checkpoint.
+ * @returns {Promise<object | undefined>} `{kind: 'result'|'approval', ...}`, or
+ *   undefined when the deadline expires first.
+ */
+async function waitForResultOrApproval(dir, taskId, timeoutMs) {
+  const resultName = `result-${taskId}.md`
+  const immediate = await tryReadFile(join(dir, resultName))
+  if (immediate !== undefined) return { kind: 'result', raw: immediate }
+  const pending = await readPendingApproval(dir, taskId)
+  if (pending !== undefined) return { kind: 'approval', ...pending }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false
+    let watcher
+    let pollTimer
+    let deadlineTimer
+
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      if (watcher) watcher.close()
+      if (pollTimer) clearInterval(pollTimer)
+      if (deadlineTimer) clearTimeout(deadlineTimer)
+      fn(value)
+    }
+
+    const check = async () => {
+      try {
+        const raw = await tryReadFile(join(dir, resultName))
+        if (raw !== undefined) {
+          finish(resolve, { kind: 'result', raw })
+          return
+        }
+        const approval = await readPendingApproval(dir, taskId)
+        if (approval !== undefined) finish(resolve, { kind: 'approval', ...approval })
+      } catch (error) {
+        finish(reject, error)
+      }
+    }
+
+    try {
+      watcher = watch(dir, (_event, changed) => {
+        if (!changed || changed === resultName || changed.startsWith('approval-')) void check()
+      })
+      watcher.on('error', () => {
+        // Fallback polling continues even if fs.watch errors.
+      })
+    } catch {
+      // Directory may not support fs.watch; fallback polling handles it.
+    }
+
+    pollTimer = setInterval(() => { void check() }, POLL_INTERVAL_MS)
+    deadlineTimer = setTimeout(() => { finish(resolve, undefined) }, timeoutMs)
+    void check()
+  })
+}
+
 async function runQuery(dir, kind, target, waitMs, options = {}) {
   const queryId = makeId('q')
   const lines = [
@@ -367,24 +558,39 @@ function formatTaskQueryText(res) {
     lines.push('', p.body)
   }
   if (p.progress) {
-    const progress = p.progress
-    lines.push(
-      '',
-      `progress: ${progress.elapsed_sec}s elapsed, last sign of life ${progress.last_activity_sec_ago}s ago`,
-      `session_id: ${progress.session_id ?? '(not created yet)'}`,
-      `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
-      `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
-      `omitted_entries: ${progress.omitted_entries}`,
-    )
-    const recent = Array.isArray(progress.recent) ? progress.recent : []
-    if (recent.length === 0) {
-      lines.push('recent: (nothing said yet)')
-    } else {
-      lines.push('recent:')
-      for (const sample of recent) lines.push(`  [+${sample.at_sec}s] ${sample.text}`)
-    }
+    lines.push('', ...formatProgressLines(p.progress))
   }
   return lines.join('\n')
+}
+
+/**
+ * Render one progress block as the lines every command prints.
+ *
+ * Shared by `task`, checkpoint reports, and approval requests so the same facts
+ * read the same way wherever an orchestrator meets them.
+ * @param {object} progress - progress snapshot from the plugin.
+ * @returns {string[]} printable lines, starting with the `progress:` summary.
+ */
+function formatProgressLines(progress) {
+  const lines = [
+    `progress: ${progress.elapsed_sec}s elapsed, last sign of life ${progress.last_activity_sec_ago}s ago`,
+    `session_id: ${progress.session_id ?? '(not created yet)'}`,
+    `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
+    `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
+    `omitted_entries: ${progress.omitted_entries}`,
+  ]
+  if (progress.pending_approval) {
+    const pending = progress.pending_approval
+    lines.push(`pending_approval: ${pending.approval_id} (${pending.tool_name}${pending.reason ? `: ${pending.reason}` : ''})`)
+  }
+  const recent = Array.isArray(progress.recent) ? progress.recent : []
+  if (recent.length === 0) {
+    lines.push('recent: (nothing said yet)')
+  } else {
+    lines.push('recent:')
+    for (const sample of recent) lines.push(`  [+${sample.at_sec}s] ${sample.text}`)
+  }
+  return lines
 }
 
 function formatResultText(parsed) {
@@ -399,6 +605,297 @@ function formatResultText(parsed) {
     parsed.body,
   ]
   return lines.join('\n')
+}
+
+/**
+ * Read the checkpoint length out of the parsed options.
+ *
+ * `--wait-sec` is the pre-checkpoint spelling of the same option, kept so an
+ * existing command line keeps working; accepting both at once would make the
+ * effective value depend on argument order, so it is refused instead.
+ * @param {Record<string, string | undefined>} values - parsed command options.
+ * @returns {number} checkpoint length in seconds.
+ */
+function parseCheckpointSec(values) {
+  const primary = values.checkpoint
+  const alias = values['wait-sec']
+  if (primary !== undefined && alias !== undefined) {
+    throw new Error('--checkpoint and --wait-sec are the same option; pass only one of them')
+  }
+  if (primary !== undefined) return parsePositiveNumber(primary, '--checkpoint')
+  if (alias !== undefined) return parsePositiveNumber(alias, '--wait-sec')
+  return DEFAULT_CHECKPOINT_SEC
+}
+
+/**
+ * Read a result file into the shape the commands print.
+ * @param {string} raw - complete result file contents.
+ * @param {{taskId: string, cwd: string}} fallback - values for a field the file omits.
+ * @returns {object} the printed result.
+ */
+function parseResultFile(raw, fallback) {
+  const { fields, body } = parseFrontmatter(raw)
+  return {
+    taskId: fields.get('task_id') ?? fallback.taskId,
+    status: fields.get('status') ?? 'error',
+    sessionId: fields.get('session_id') ?? '',
+    cwd: fields.get('cwd') ?? fallback.cwd,
+    durationSec: Number(fields.get('duration_sec') ?? '0'),
+    ...(fields.get('error') ? { error: fields.get('error') } : {}),
+    body,
+  }
+}
+
+/**
+ * Read a finished task out of a `task` query answer.
+ *
+ * Used when the result file cannot be read back — it was archived, or the
+ * worker published it between this CLI's deadline and its query — because the
+ * answer already carries the same fields and body.
+ * @param {object} check - answer returned by {@link runQuery}.
+ * @param {string} taskId - task the answer reports on.
+ * @param {string} fallbackCwd - directory when the answer carries none.
+ * @returns {object} the printed result.
+ */
+function resultFromQuery(check, taskId, fallbackCwd) {
+  const payload = check.payload ?? {}
+  const result = payload.result ?? {}
+  return {
+    taskId,
+    status: result.status ?? 'error',
+    sessionId: result.session_id ?? '',
+    cwd: result.cwd ?? fallbackCwd,
+    durationSec: Number(result.duration_sec ?? 0),
+    ...(result.error ? { error: result.error } : {}),
+    body: payload.body ?? '',
+  }
+}
+
+/**
+ * Print one task result and archive it when asked.
+ * @param {string} dir - inbox directory.
+ * @param {string} taskId - task the result answers.
+ * @param {object} parsed - result to print.
+ * @param {boolean} archive - move the result file into `<dir>/archive/` once read.
+ * @param {boolean} json - emit JSON instead of text.
+ * @returns {Promise<number>} exit code: 0 for `done`, 1 for `error`.
+ */
+async function emitResult(dir, taskId, parsed, archive, json) {
+  if (json) {
+    console.log(JSON.stringify(parsed, null, 2))
+  } else {
+    console.log(formatResultText(parsed))
+  }
+  // The result has been printed in full, so this consumer is the side that
+  // knows it may be cleaned up. A result that only came from the query answer
+  // has no file any more; archiving an absent file is a no-op.
+  if (archive) await archiveFile(dir, `result-${taskId}.md`)
+  return parsed.status === 'done' ? 0 : 1
+}
+
+/**
+ * Wait one checkpoint for a result, then ask the worker how the task is doing.
+ *
+ * The wait is deliberately not a deadline for the task: when it expires the
+ * task keeps running and this function returns the newest progress instead of
+ * cancelling anything. The caller decides what to do with it.
+ * @param {string} dir - inbox directory.
+ * @param {string} taskId - task to wait for.
+ * @param {number} checkpointSec - how long to block before asking for progress.
+ * @param {number} probeMs - answer wait budget for the query.
+ * @param {boolean} archive - move the answer into `<dir>/archive/` once read.
+ * @returns {Promise<object>} one of `result`, `finished`, `checkpoint`, `error`.
+ */
+async function awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive) {
+  const wait = await waitForResultOrApproval(dir, taskId, Math.round(checkpointSec * 1000))
+  if (wait !== undefined && wait.kind === 'result') return { kind: 'result', raw: wait.raw }
+  // A pending permission ends the wait immediately: the task cannot finish
+  // until it is answered, and making the orchestrator sit out a checkpoint to
+  // learn that would waste the whole point of the channel.
+  if (wait !== undefined && wait.kind === 'approval') {
+    return { kind: 'approval', approval: wait.approval, approvalId: wait.approvalId, raw: wait.raw }
+  }
+
+  // The checkpoint expired: the task is still going. One `task` query answers
+  // what happened in the window we just waited through, and costs no model turn.
+  const check = await runQuery(dir, 'task', taskId, probeMs, {
+    archive,
+    progressLimit: 10,
+    progressWindowSec: Math.ceil(checkpointSec),
+  })
+  const state = check.ok && check.payload ? check.payload.state : 'unreachable'
+
+  if (check.ok && state === 'finished') {
+    // Finished inside the race between the wait deadline and this query: the
+    // result file may not be written yet (or was already archived), so fall back
+    // to the fields and body the answer itself carries.
+    const late = await tryReadFile(join(dir, `result-${taskId}.md`))
+    return { kind: 'finished', check, raw: late }
+  }
+  if (check.ok && (state === 'running' || state === 'queued')) {
+    return { kind: 'checkpoint', check }
+  }
+  return {
+    kind: 'error',
+    check,
+    state,
+    error: check.ok
+      ? `dsh-task-inbox reports state ${JSON.stringify(state)} for task ${taskId} in ${dir};`
+        + ' its result was never published, so the dispatch may have been lost.'
+      : check.error ?? `No answer from dsh-task-inbox for task ${taskId} in ${dir}.`,
+  }
+}
+
+/**
+ * Print a checkpoint report and return its exit code.
+ *
+ * The task was not touched. Everything here exists so the orchestrator can
+ * judge the progress itself: elapsed time, time since the last sign of life,
+ * how many tools ran, and the recent assistant text.
+ * @param {object} check - answer returned by {@link runQuery}.
+ * @param {{dir: string, taskId: string, checkpointSec: number, json: boolean}} context - command context.
+ * @returns {number} always 3, the checkpoint exit code.
+ */
+function reportCheckpoint(check, context) {
+  const { dir, taskId, checkpointSec, json } = context
+  const payload = check.payload ?? {}
+  const state = payload.state ?? 'unknown'
+  if (json) {
+    console.log(JSON.stringify({
+      ok: false,
+      checkpoint: true,
+      stage: 'checkpoint',
+      taskId,
+      dir,
+      checkpointSec,
+      state,
+      progress: payload.progress ?? null,
+      queryId: check.queryId,
+      target: check.target,
+      worstCaseMs: check.worstCaseMs,
+    }, null, 2))
+    return 3
+  }
+  console.log([
+    `checkpoint: waited ${checkpointSec}s for result-${taskId}.md; the task is still ${state}.`,
+    'It was NOT interrupted. This report is the progress of the window just watched.',
+    '',
+    formatTaskQueryText(check),
+    '',
+    'next:',
+    `  dsh-inbox.mjs wait ${taskId} --checkpoint ${checkpointSec}    # keep waiting, task untouched`,
+    `  dsh-inbox.mjs cancel ${taskId} --reason "..."                 # stop it if this progress is wrong`,
+  ].join('\n'))
+  return 3
+}
+
+/**
+ * Print one pending approval and return its exit code.
+ *
+ * The request already carries the running task's progress, so this report needs
+ * no extra query: the orchestrator sees what the turn was doing, which tool is
+ * asking, and the arguments that triggered the question. The next commands are
+ * printed verbatim so a human or a model can act without looking up the CLI.
+ * @param {object} outcome - the approval wait outcome.
+ * @param {object} context - command context.
+ * @returns {number} always 4, the approval exit code.
+ */
+function reportApproval(outcome, context) {
+  const { taskId, checkpointSec, json } = context
+  const approval = outcome.approval
+  const approvalId = approval.approvalId || outcome.approvalId
+  const progress = approval.progress ?? null
+  if (json) {
+    console.log(JSON.stringify({
+      ok: false,
+      approvalRequired: true,
+      stage: 'approval',
+      taskId: approval.taskId || taskId,
+      approvalId,
+      approval,
+      progress,
+    }, null, 2))
+    return 4
+  }
+  const lines = [
+    `approval required: ${approvalId}`,
+    `task_id: ${approval.taskId || taskId}`,
+    `session_id: ${approval.sessionId || '(unknown)'}`,
+    `tool_name: ${approval.toolName || '(unknown)'}`,
+  ]
+  if (approval.callId) lines.push(`call_id: ${approval.callId}`)
+  if (approval.reason) lines.push(`reason: ${approval.reason}`)
+  if (approval.displayReason && approval.displayReason !== approval.reason) {
+    lines.push(`display_reason: ${approval.displayReason}`)
+  }
+  if (approval.toolArguments !== undefined) {
+    lines.push('tool_arguments:', approval.toolArguments)
+  }
+  if (progress) {
+    lines.push('', ...formatProgressLines(progress))
+  } else {
+    lines.push('', 'progress: (not reported)')
+  }
+  lines.push(
+    '',
+    'next:',
+    `  dsh-inbox.mjs approve ${approvalId} --wait --checkpoint ${checkpointSec}`,
+    `  dsh-inbox.mjs reject ${approvalId} --wait --checkpoint ${checkpointSec} --reason "..."`,
+    `  dsh-inbox.mjs cancel ${approval.taskId || taskId} --reason "..."`,
+  )
+  console.log(lines.join('\n'))
+  return 4
+}
+
+/**
+ * Print the outcome of one checkpoint wait.
+ * @param {object} outcome - value returned by {@link awaitTaskOutcome}.
+ * @param {object} context - command context.
+ * @param {string} context.dir - inbox directory.
+ * @param {string} context.taskId - task the wait named.
+ * @param {number} context.checkpointSec - checkpoint length in seconds.
+ * @param {string} context.fallbackCwd - directory to print when a result omits it.
+ * @param {boolean} context.archive - move read files into `<dir>/archive/`.
+ * @param {boolean} context.json - emit JSON instead of text.
+ * @returns {Promise<number>} exit code: 0 done, 1 error, 2 query failed, 3 checkpoint.
+ */
+async function reportAwaitOutcome(outcome, context) {
+  const { dir, taskId, fallbackCwd, archive, json } = context
+  if (outcome.kind === 'result') {
+    return emitResult(dir, taskId, parseResultFile(outcome.raw, { taskId, cwd: fallbackCwd }), archive, json)
+  }
+  if (outcome.kind === 'finished') {
+    const parsed = outcome.raw === undefined
+      ? resultFromQuery(outcome.check, taskId, fallbackCwd)
+      : parseResultFile(outcome.raw, { taskId, cwd: fallbackCwd })
+    return emitResult(dir, taskId, parsed, archive, json)
+  }
+  if (outcome.kind === 'approval') {
+    return reportApproval(outcome, { taskId, checkpointSec: context.checkpointSec, json })
+  }
+  if (outcome.kind === 'checkpoint') {
+    return reportCheckpoint(outcome.check, {
+      dir,
+      taskId,
+      checkpointSec: context.checkpointSec,
+      json,
+    })
+  }
+  if (json) {
+    console.log(JSON.stringify({
+      ok: false,
+      checkpoint: true,
+      stage: 'checkpoint',
+      taskId,
+      dir,
+      checkpointSec: context.checkpointSec,
+      state: outcome.state,
+      error: outcome.error,
+    }, null, 2))
+  } else {
+    console.error(outcome.error)
+  }
+  return 2
 }
 
 /**
@@ -451,7 +948,10 @@ function printUsage() {
     'Commands:',
     '  status                 Probe the worker and show watched dir / running / queue',
     '  task <task-id>         Query the state (and result) of a dispatched task',
+    '  wait <task-id>         Wait for the result; at the checkpoint, report progress instead',
     '  cancel <task-id>       Ask the worker to abandon a queued or running task',
+    '  approve <approval-id>  Allow the permission a blocked task is waiting on',
+    '  reject <approval-id>   Deny it; the task continues without that operation',
     '  dispatch               Write a task file atomically and wait for its result',
     '',
     'Common options:',
@@ -465,21 +965,33 @@ function printUsage() {
     '  --limit <n>            Progress samples to report while the task runs (default: 5, max: 20)',
     '  --window-sec <sec>     Only sample the last <sec> seconds of the turn (0 = no window)',
     '',
+    'Wait options:',
+    '  --checkpoint <sec>     Seconds to block before reporting progress (default: 300)',
+    '                         Expiry never interrupts the task; it reports progress and exits 3.',
+    '  --wait-sec <sec>       Alias of --checkpoint',
+    '',
     'Dispatch options:',
     '  --cwd <abs-path>       Absolute working directory for the worker (required)',
     '  --mode <mode>          read-only (default), edit, or full-access',
     '  --session <id>         Continue an existing DSH conversation; omit for a new one',
-    '  --timeout <sec>        Task timeout in seconds (0/omitted uses plugin default)',
     '  --task-id <id>         Explicit task id (default: auto-generated)',
     '  --body <text>          Task instructions (or pass --body-file / pipe via stdin)',
     '  --body-file <path>     Read task instructions from a UTF-8 file',
     '  --no-probe             Skip the initial status liveness check',
     '  --no-wait              Publish the task and exit immediately without waiting',
-    '  --wait-sec <sec>       Client wait cap in seconds (default: timeout + 60)',
+    '  --checkpoint <sec>     Seconds to block before reporting progress (default: 300)',
+    '  --wait-sec <sec>       Alias of --checkpoint',
     '',
     'Cancel options:',
     '  --reason <text>        Why the task is abandoned, recorded in the request',
     '  --timeout <sec>        Ack wait cap in seconds (default: worst_case_ms + 60)',
+    '',
+    'Approve / reject options:',
+    '  --reason <text>        Why this decision was made (recorded on the decision)',
+    '  --timeout <sec>        Ack wait cap in seconds (default: worst_case_ms + 60)',
+    '  --wait                 After the decision is accepted, keep waiting for the task result',
+    '  --checkpoint <sec>     Checkpoint for that follow-up wait (default: 300)',
+    '  --wait-sec <sec>       Alias of --checkpoint',
   ].join('\n'))
 }
 
@@ -569,7 +1081,7 @@ async function cmdDispatch(argv) {
       cwd: { type: 'string' },
       mode: { type: 'string', default: 'read-only' },
       session: { type: 'string', default: '' },
-      timeout: { type: 'string' },
+      checkpoint: { type: 'string' },
       'task-id': { type: 'string' },
       body: { type: 'string' },
       'body-file': { type: 'string' },
@@ -599,7 +1111,8 @@ async function cmdDispatch(argv) {
     throw new Error('--session must not contain whitespace')
   }
 
-  const timeoutSec = values.timeout !== undefined ? parsePositiveInt(values.timeout, '--timeout') : 0
+  // Validated before anything is written, so a bad flag leaves no task file.
+  const checkpointSec = parseCheckpointSec(values)
   const taskId = values['task-id']?.trim() || makeId()
   if (!isFileId(taskId)) {
     throw new Error(`--task-id is not a valid file id: ${JSON.stringify(taskId)}`)
@@ -638,7 +1151,6 @@ async function cmdDispatch(argv) {
     `cwd: ${JSON.stringify(cwd)}`,
     `session_id: ${JSON.stringify(sessionId)}`,
     `mode: ${JSON.stringify(mode)}`,
-    ...(timeoutSec > 0 ? [`timeout_sec: ${timeoutSec}`] : []),
     '---',
     '',
     body,
@@ -657,46 +1169,61 @@ async function cmdDispatch(argv) {
     return 0
   }
 
-  const waitSec = values['wait-sec']
-    ? parsePositiveNumber(values['wait-sec'], '--wait-sec')
-    : (timeoutSec > 0 ? timeoutSec : DEFAULT_FALLBACK_TIMEOUT_SEC) + DEFAULT_WAIT_GRACE_SEC
+  const outcome = await awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive)
+  return reportAwaitOutcome(outcome, {
+    dir,
+    taskId,
+    checkpointSec,
+    fallbackCwd: cwd,
+    archive,
+    json: values.json,
+  })
+}
 
-  const rawResult = await waitForFile(dir, `result-${taskId}.md`, Math.round(waitSec * 1000))
-  if (rawResult === undefined) {
-    const check = await runQuery(dir, 'task', taskId, probeMs, { archive })
-    const state = check.ok && check.payload ? check.payload.state : 'unreachable'
-    const message = `Timed out waiting ${waitSec}s for result-${taskId}.md (worker task state: ${state}).`
-    if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'wait', taskId, state, error: message }, null, 2))
-    } else {
-      console.error(message)
-    }
-    return 2
+/**
+ * Wait for an already-dispatched task without dispatching anything again.
+ *
+ * The counterpart to `dispatch --no-wait`: the task file is already in the
+ * inbox, and this only blocks for its result. A checkpoint expiry reports the
+ * last window's progress and leaves the task running.
+ * @param {string[]} argv - arguments after the `wait` subcommand.
+ * @returns {Promise<number>} exit code: 0 done, 1 error, 2 query failed, 3 checkpoint.
+ */
+async function cmdWait(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      dir: { type: 'string' },
+      checkpoint: { type: 'string' },
+      'wait-sec': { type: 'string' },
+      'probe-ms': { type: 'string' },
+      archive: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+    },
+    allowPositionals: true,
+  })
+
+  // The target becomes part of a file name, so it is validated before anything
+  // is read or written for it.
+  const target = positionals[0]?.trim() ?? ''
+  if (!isFileId(target)) {
+    throw new Error(`wait command requires a valid <task-id>, got ${JSON.stringify(target)}`)
   }
 
-  const { fields, body: resultBody } = parseFrontmatter(rawResult)
-  const parsed = {
-    taskId: fields.get('task_id') ?? taskId,
-    status: fields.get('status') ?? 'error',
-    sessionId: fields.get('session_id') ?? '',
-    cwd: fields.get('cwd') ?? cwd,
-    durationSec: Number(fields.get('duration_sec') ?? '0'),
-    ...(fields.get('error') ? { error: fields.get('error') } : {}),
-    body: resultBody,
-  }
+  const dir = values.dir?.trim() || defaultInboxDir()
+  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
+  const checkpointSec = parseCheckpointSec(values)
+  const archive = shouldArchive(values)
 
-  if (values.json) {
-    console.log(JSON.stringify(parsed, null, 2))
-  } else {
-    console.log(formatResultText(parsed))
-  }
-
-  // The result was read in full, so this consumer is the side that knows it may
-  // be cleaned up. Archiving a failed result is deliberate: the status and the
-  // error are in the printed output, and the file has served its purpose.
-  if (archive) await archiveFile(dir, `result-${taskId}.md`)
-
-  return parsed.status === 'done' ? 0 : 1
+  const outcome = await awaitTaskOutcome(dir, target, checkpointSec, probeMs, archive)
+  return reportAwaitOutcome(outcome, {
+    dir,
+    taskId: target,
+    checkpointSec,
+    fallbackCwd: '',
+    archive,
+    json: values.json,
+  })
 }
 
 /**
@@ -705,8 +1232,8 @@ async function cmdDispatch(argv) {
  * The request is one file and the answer one ack file: the worker decides
  * whether the target was still queued, already running, finished, or never
  * seen. The ack wait is bounded by the `worst_case_ms` the liveness probe
- * reported plus the same grace the dispatch path allows, because a running turn
- * still has to notice the stop before its own result file appears.
+ * reported plus a grace for the round trip, because a running turn still has to
+ * notice the stop before its own result file appears.
  * @param {string[]} argv - arguments after the `cancel` subcommand.
  * @returns {Promise<number>} exit code: 0 acknowledged, 1 refused, 2 not
  *   watching, 3 no ack before the deadline.
@@ -762,7 +1289,7 @@ async function cmdCancel(argv) {
 
   const waitSec = values.timeout !== undefined
     ? parsePositiveNumber(values.timeout, '--timeout')
-    : (probe.worstCaseMs / 1000) + DEFAULT_WAIT_GRACE_SEC
+    : (probe.worstCaseMs / 1000) + DEFAULT_CANCEL_ACK_GRACE_SEC
   const ackName = `cancel-ack-${cancelId}.md`
   const rawAck = await waitForFile(dir, ackName, Math.round(waitSec * 1000))
   if (rawAck === undefined) {
@@ -814,6 +1341,161 @@ async function cmdCancel(argv) {
   return ok ? 0 : 1
 }
 
+/**
+ * Print one approval acknowledgement.
+ * @param {object} ack - acknowledgement read from disk.
+ * @returns {string} printable text.
+ */
+function formatApprovalText(ack) {
+  return [
+    `approval_id: ${ack.approvalId}`,
+    `task_id: ${ack.taskId || '(unknown)'}`,
+    `decision: ${ack.decision}`,
+    `outcome: ${ack.outcome}`,
+  ].join('\n')
+}
+
+/**
+ * Answer one pending approval and optionally keep waiting for the task.
+ *
+ * The decision is one file and the receipt one file. `--wait` is what makes the
+ * whole channel useful: `approve <id> --wait` grants the permission and goes
+ * straight back to waiting for the task's result, so the orchestrator never has
+ * to issue a second `wait` and never misses a second approval that arrives in
+ * between (it exits 4 again).
+ * @param {string[]} argv - arguments after the `approve` or `reject` subcommand.
+ * @param {'allow' | 'reject'} decision - what the command decided.
+ * @returns {Promise<number>} exit code: 0 receipt accepted, 1 refused/failed,
+ *   2 worker unreachable, 3 no receipt before the deadline, 4 another approval
+ *   or a checkpoint from the follow-up wait.
+ */
+async function cmdApproval(argv, decision) {
+  const command = decision === 'allow' ? 'approve' : 'reject'
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      dir: { type: 'string' },
+      reason: { type: 'string' },
+      timeout: { type: 'string' },
+      'probe-ms': { type: 'string' },
+      wait: { type: 'boolean', default: false },
+      checkpoint: { type: 'string' },
+      'wait-sec': { type: 'string' },
+      archive: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+    },
+    allowPositionals: true,
+  })
+
+  // The id names three files, so it is validated before the probe writes
+  // anything into the inbox.
+  const approvalId = positionals[0]?.trim() ?? ''
+  if (!isApprovalId(approvalId)) {
+    throw new Error(`${command} command requires a valid <approval-id>`
+      + ` (not starting with decision- or ack-), got ${JSON.stringify(approvalId)}`)
+  }
+
+  const dir = values.dir?.trim() || defaultInboxDir()
+  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
+  const checkpointSec = parseCheckpointSec(values)
+  const archive = shouldArchive(values)
+  const probe = await probeWorker(dir, probeMs, archive)
+  if (!probe.ok) {
+    if (values.json) {
+      console.log(JSON.stringify({ ok: false, stage: 'probe', error: probe.error, dir }, null, 2))
+    } else {
+      console.error(probe.error)
+    }
+    return 2
+  }
+
+  // The pending request names the task; echoing it in the decision lets the
+  // worker acknowledge a decision whose approval has already expired.
+  const pendingRaw = await tryReadFile(join(dir, `approval-${approvalId}.md`))
+  const pending = pendingRaw === undefined ? undefined : parseApprovalFile(pendingRaw, approvalId)
+
+  const request = [
+    '---',
+    `approval_id: ${JSON.stringify(approvalId)}`,
+    `decision: ${JSON.stringify(decision)}`,
+    ...(pending && pending.taskId ? [`task_id: ${JSON.stringify(pending.taskId)}`] : []),
+    ...(values.reason === undefined ? [] : [`reason: ${JSON.stringify(values.reason)}`]),
+    '---',
+    '',
+  ].join('\n')
+  await atomicWrite(dir, `approval-decision-${approvalId}.md`, request)
+
+  const waitSec = values.timeout !== undefined
+    ? parsePositiveNumber(values.timeout, '--timeout')
+    : (probe.worstCaseMs / 1000) + DEFAULT_APPROVAL_ACK_GRACE_SEC
+  const ackName = `approval-ack-${approvalId}.md`
+  const rawAck = await waitForFile(dir, ackName, Math.round(waitSec * 1000))
+  if (rawAck === undefined) {
+    const message = `Timed out waiting ${waitSec}s for ${ackName} (the worker may still apply the decision).`
+    if (values.json) {
+      console.log(JSON.stringify({ ok: false, stage: 'wait', approvalId, decision, error: message }, null, 2))
+    } else {
+      console.error(message)
+    }
+    return 3
+  }
+
+  const { fields, body } = parseFrontmatter(rawAck)
+  let payload = null
+  try {
+    payload = body ? JSON.parse(body) : null
+  } catch {
+    // A hand-written ack may carry prose below the fence; the decision was still
+    // acknowledged, so report its outcome instead of failing on the body.
+    payload = null
+  }
+  const ok = fields.get('ok') === 'true'
+  const outcomeRaw = fields.get('outcome')
+    || (payload && typeof payload === 'object' && typeof payload.outcome === 'string' ? payload.outcome : '')
+  const outcome = APPROVAL_OUTCOMES.has(outcomeRaw) ? outcomeRaw : 'unknown'
+  const worstCaseMs = Number(fields.get('worst_case_ms') ?? '0')
+  const ackError = fields.get('error')
+    || (payload && typeof payload === 'object' && typeof payload.error === 'string' ? payload.error : undefined)
+  const taskId = fields.get('task_id') || (pending && pending.taskId) || ''
+  const ack = {
+    ok,
+    approvalId: fields.get('approval_id') || approvalId,
+    taskId,
+    decision,
+    outcome,
+    worstCaseMs: Number.isFinite(worstCaseMs) ? worstCaseMs : 0,
+    ...(ackError ? { error: ackError } : {}),
+    fields: Object.fromEntries(fields),
+    body,
+  }
+
+  if (archive) await archiveFile(dir, ackName)
+
+  const continues = ok && (outcome === 'allowed' || outcome === 'rejected') && taskId !== ''
+  if (!values.wait || !continues) {
+    if (values.json) {
+      console.log(JSON.stringify(ack, null, 2))
+    } else {
+      console.log(formatApprovalText(ack))
+      if (!ok) console.error(`error: ${ack.error ?? `${command} request failed`}`)
+    }
+    return ok ? 0 : 1
+  }
+
+  // Text mode gets one line of context before the task output; JSON mode prints
+  // only the final payload, so a parser sees exactly one document.
+  if (!values.json) console.log(`approval ${outcome} for task ${taskId}; continuing to wait for its result...`)
+  const outcomeWait = await awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive)
+  return reportAwaitOutcome(outcomeWait, {
+    dir,
+    taskId,
+    checkpointSec,
+    fallbackCwd: '',
+    archive,
+    json: values.json,
+  })
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2)
   if (!command || command === '-h' || command === '--help') {
@@ -829,6 +1511,12 @@ async function main() {
       process.exitCode = await cmdTask(rest)
     } else if (command === 'cancel') {
       process.exitCode = await cmdCancel(rest)
+    } else if (command === 'approve') {
+      process.exitCode = await cmdApproval(rest, 'allow')
+    } else if (command === 'reject') {
+      process.exitCode = await cmdApproval(rest, 'reject')
+    } else if (command === 'wait') {
+      process.exitCode = await cmdWait(rest)
     } else if (command === 'dispatch') {
       process.exitCode = await cmdDispatch(rest)
     } else {

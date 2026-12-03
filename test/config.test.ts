@@ -8,14 +8,14 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { defaultInboxDir, startupInboxDir, type InboxConfig } from '../src/config.ts'
+import { defaultInboxDir, plainConfig, startupInboxDir, type InboxConfig, type InboxConfigInput } from '../src/config.ts'
 
 /** Configuration with every switch off. */
 const BASE: InboxConfig = {
   inboxDir: '',
   autoWatch: false,
   archiveAfterHours: 0,
-  defaultTimeoutSec: 60,
+  forwardApprovals: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
@@ -68,4 +68,18 @@ test('exporting DSH_INBOX_DIR is enough on its own', () => {
 
 test('a blank DSH_INBOX_DIR does not start the watcher', () => {
   assert.equal(startupInboxDir(BASE, { DSH_INBOX_DIR: ' ' }), undefined)
+})
+
+test('the plain configuration carries the approval forwarder switch', () => {
+  const input = {
+    ...BASE,
+    forwardApprovals: { get: () => false },
+    inboxDir: { get: () => '/srv/tasks' },
+    autoWatch: { get: () => false },
+    archiveAfterHours: { get: () => 0 },
+    maxResultChars: { get: () => 2000 },
+    maxProgressChars: { get: () => 2000 },
+    sweepIntervalMs: { get: () => 1000 },
+  } as unknown as InboxConfigInput
+  assert.equal(plainConfig(input).forwardApprovals, false)
 })

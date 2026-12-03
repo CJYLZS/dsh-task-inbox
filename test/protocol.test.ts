@@ -26,7 +26,6 @@ const VALID = [
   'cwd: "d:/code/my-project"',
   'session_id: ""',
   'mode: "edit"',
-  'timeout_sec: 42',
   '---',
   '',
   'Fix the refresh race in src/auth and run the tests.',
@@ -34,7 +33,7 @@ const VALID = [
 ].join('\n')
 
 test('a complete task file yields the work order it describes', () => {
-  const parsed = parseTask('20261201-152001', VALID, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', VALID)
   assert.deepEqual(parsed, {
     ok: true,
     task: {
@@ -42,7 +41,6 @@ test('a complete task file yields the work order it describes', () => {
       cwd: 'd:/code/my-project',
       sessionId: '',
       mode: 'edit',
-      timeoutSec: 42,
       body: 'Fix the refresh race in src/auth and run the tests.',
     },
   })
@@ -50,71 +48,75 @@ test('a complete task file yields the work order it describes', () => {
 
 test('mode defaults to read-only, because forgetting it must not permit edits', () => {
   const source = VALID.replace('mode: "edit"\n', '')
-  const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', source)
   assert.equal(parsed.ok, true)
   if (parsed.ok) assert.equal(parsed.task.mode, 'read-only')
 })
 
-test('a zero or absent timeout falls back to the configured default', () => {
-  for (const source of [VALID.replace('timeout_sec: 42', 'timeout_sec: 0'), VALID.replace('timeout_sec: 42\n', '')]) {
-    const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
-    assert.equal(parsed.ok, true)
-    if (parsed.ok) assert.equal(parsed.task.timeoutSec, 300)
+test('a legacy timeout_sec is an unknown key: ignored, never parsed, never refused', () => {
+  // Older upstreams still send this field. The plugin stopped honouring it —
+  // a task runs until its turn ends or a cancel arrives — but it must not turn
+  // a perfectly dispatchable task into a parse failure.
+  for (const line of ['timeout_sec: 42', 'timeout_sec: 0', 'timeout_sec: not-a-number']) {
+    const source = VALID.replace('mode: "edit"', `mode: "edit"\n${line}`)
+    const parsed = parseTask('20261201-152001', source)
+    assert.equal(parsed.ok, true, line)
+    if (parsed.ok) assert.equal('timeoutSec' in parsed.task, false, line)
   }
 })
 
 test('a named session is carried through verbatim', () => {
   const source = VALID.replace('session_id: ""', 'session_id: "session-abc123"')
-  const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', source)
   assert.equal(parsed.ok, true)
   if (parsed.ok) assert.equal(parsed.task.sessionId, 'session-abc123')
 })
 
 test('single-quoted scalars are read like double-quoted ones', () => {
   const source = VALID.replace('cwd: "d:/code/my-project"', "cwd: 'd:/code/my-project'")
-  const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', source)
   assert.equal(parsed.ok, true)
   if (parsed.ok) assert.equal(parsed.task.cwd, 'd:/code/my-project')
 })
 
 test('unknown keys are ignored so a newer upstream can add metadata', () => {
   const source = VALID.replace('---\n\nFix', 'priority: "high"\n---\n\nFix')
-  const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', source)
   assert.equal(parsed.ok, true)
 })
 
 test('a CRLF file parses the same way', () => {
-  const parsed = parseTask('20261201-152001', VALID.replace(/\n/gu, '\r\n'), { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', VALID.replace(/\n/gu, '\r\n'))
   assert.equal(parsed.ok, true)
 })
 
 test('a relative cwd is refused with the reason', () => {
   const source = VALID.replace('cwd: "d:/code/my-project"', 'cwd: "code/my-project"')
-  const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', source)
   assert.equal(parsed.ok, false)
   if (!parsed.ok) assert.match(parsed.error, /must be absolute/u)
 })
 
 test('a task_id that disagrees with the file name is refused', () => {
-  const parsed = parseTask('other-id', VALID, { timeoutSec: 300 })
+  const parsed = parseTask('other-id', VALID)
   assert.equal(parsed.ok, false)
   if (!parsed.ok) assert.match(parsed.error, /does not match file name/u)
 })
 
 test('a missing frontmatter block is refused rather than guessed at', () => {
-  const parsed = parseTask('20261201-152001', 'Just do the thing.\n', { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', 'Just do the thing.\n')
   assert.equal(parsed.ok, false)
   if (!parsed.ok) assert.match(parsed.error, /frontmatter/u)
 })
 
 test('a frontmatter line without a colon is refused', () => {
   const source = VALID.replace('mode: "edit"', 'edit the files')
-  const parsed = parseTask('20261201-152001', source, { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', source)
   assert.equal(parsed.ok, false)
 })
 
 test('an empty body is refused', () => {
-  const parsed = parseTask('20261201-152001', '---\ncwd: "d:/code/x"\n---\n\n   \n', { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', '---\ncwd: "d:/code/x"\n---\n\n   \n')
   assert.equal(parsed.ok, false)
   if (!parsed.ok) assert.match(parsed.error, /body is empty/u)
 })
@@ -125,14 +127,14 @@ test('mode accepts every behaviour the protocol names', () => {
     ['edit', 'edit'],
     ['full-access', 'full-access'],
   ] as const) {
-    const parsed = parseTask('20261201-152001', VALID.replace('mode: "edit"', `mode: "${mode}"`), { timeoutSec: 300 })
+    const parsed = parseTask('20261201-152001', VALID.replace('mode: "edit"', `mode: "${mode}"`))
     assert.equal(parsed.ok, true, mode)
     if (parsed.ok) assert.equal(parsed.task.mode, expected)
   }
 })
 
 test('an unknown mode names all accepted values', () => {
-  const parsed = parseTask('20261201-152001', VALID.replace('mode: "edit"', 'mode: "careful"'), { timeoutSec: 300 })
+  const parsed = parseTask('20261201-152001', VALID.replace('mode: "edit"', 'mode: "careful"'))
   assert.equal(parsed.ok, false)
   if (!parsed.ok) {
     assert.match(parsed.error, /read-only/u)
@@ -144,7 +146,7 @@ test('an unknown mode names all accepted values', () => {
 test('an unusable file id is refused before any file operation', () => {
   for (const id of ['', '../escape', '.hidden', 'has space', 'ends.tmp']) {
     assert.equal(isFileId(id), false, id)
-    assert.equal(parseTask(id, VALID, { timeoutSec: 300 }).ok, false, id)
+    assert.equal(parseTask(id, VALID).ok, false, id)
   }
 })
 

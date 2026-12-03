@@ -10,7 +10,14 @@ import { after, test } from 'node:test'
 import { InboxService, answerBoundMs } from '../src/inbox-service.ts'
 import type { InboxConfig } from '../src/config.ts'
 import { CANCELLED_ABORT } from '../src/dispatch.ts'
-import type { RunOutcome, RunOptions, SessionPort, SessionStatus } from '../src/dispatch.ts'
+import type {
+  ApprovalAnswer,
+  ApprovalRequestInfo,
+  RunOutcome,
+  RunOptions,
+  SessionPort,
+  SessionStatus,
+} from '../src/dispatch.ts'
 import type { ProgressEvent } from '../src/progress.ts'
 import { formatResult, splitFrontmatter } from '../src/protocol.ts'
 
@@ -26,7 +33,7 @@ const CONFIG: InboxConfig = {
   inboxDir: '',
   autoWatch: false,
   archiveAfterHours: 0,
-  defaultTimeoutSec: 60,
+  forwardApprovals: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
@@ -45,6 +52,20 @@ class FakePort implements SessionPort {
   gate: Promise<RunOutcome> | undefined
   /** Per-session gate, taking precedence over `gate` when present. */
   readonly gates = new Map<string, Promise<RunOutcome>>()
+  /** When set, the run asks its approval forwarder before it settles. */
+  approval:
+    | {
+      readonly toolName: string
+      readonly callId?: string
+      readonly reason?: string
+      readonly displayReason?: string
+      readonly toolArguments?: string
+    }
+    | undefined
+  /** Every approval request this fake handed to the worker. */
+  readonly approvalRequests: ApprovalRequestInfo[] = []
+  /** The answers the worker gave back, in request order. */
+  readonly approvalAnswers: ApprovalAnswer[] = []
 
   /**
    * @param sessionId - session identity.
@@ -73,6 +94,24 @@ class FakePort implements SessionPort {
   async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt })
     for (const event of this.emits) options.onProgress(event)
+    // Stand in for the host asking a permission question mid-turn: the run does
+    // not continue until the worker's forwarder answers it.
+    if (this.approval !== undefined && options.onApproval !== undefined) {
+      const approvalAbort = new AbortController()
+      const stop = (): void => { approvalAbort.abort() }
+      if (options.signal.aborted) stop()
+      else options.signal.addEventListener('abort', stop, { once: true })
+      const info: ApprovalRequestInfo = {
+        ...this.approval,
+        signal: approvalAbort.signal,
+      }
+      this.approvalRequests.push(info)
+      try {
+        this.approvalAnswers.push(await options.onApproval(info))
+      } finally {
+        options.signal.removeEventListener('abort', stop)
+      }
+    }
     if (this.failWith !== undefined) throw this.failWith
     const gate = this.gates.get(sessionId) ?? this.gate
     if (gate === undefined) return this.outcome
@@ -398,11 +437,11 @@ test('a task query reads a result this worker never published', async () => {
   const dir = await inbox()
   await writeFile(join(dir, 'result-old.md'), formatResult({
     taskId: 'old',
-    status: 'timeout',
+    status: 'error',
     sessionId: 'session-abc',
     cwd: 'd:/code/x',
     durationSec: 30,
-    error: 'timeout',
+    error: 'interrupted',
     body: 'Gave up.',
   }))
   const service = await worker(dir, new FakePort())
@@ -411,11 +450,11 @@ test('a task query reads a result this worker never published', async () => {
   assert.deepEqual(bodyOf(await waitForFile(join(dir, 'answer-q-old.md'))), {
     state: 'finished',
     result: {
-      status: 'timeout',
+      status: 'error',
       session_id: 'session-abc',
       cwd: 'd:/code/x',
       duration_sec: 30,
-      error: 'timeout',
+      error: 'interrupted',
     },
     body: 'Gave up.',
   })
@@ -791,6 +830,239 @@ test('tasks targeting the same session_id queue serially behind each other', asy
   assert.equal(port.prompts.length, 2)
   await waitUntil(() => service.status().runningIds.length === 0)
   await service.stop()
+})
+
+/** List the pending-approval files in one inbox. */
+async function pendingApprovals(dir: string): Promise<string[]> {
+  return (await readdir(dir)).filter(name => name.startsWith('approval-')
+    && !name.startsWith('approval-decision-')
+    && !name.startsWith('approval-ack-')
+    && !name.includes('.tmp')
+    && !name.endsWith('.running'))
+}
+
+/** Wait for one pending-approval file and return its name. */
+async function waitForPendingApproval(dir: string): Promise<string> {
+  const deadline = Date.now() + 3000
+  for (;;) {
+    const names = await pendingApprovals(dir)
+    const name = names[0]
+    if (name !== undefined) return name
+    if (Date.now() > deadline) throw new Error('timed out waiting for a pending approval')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+/** Read the JSON body of one approval request. */
+function approvalBody(text: string): {
+  readonly approval_id: string
+  readonly task_id: string
+  readonly session_id: string
+  readonly tool_name: string
+  readonly call_id: string | null
+  readonly reason: string | null
+  readonly display_reason: string | null
+  readonly tool_arguments: string | null
+  readonly progress: {
+    readonly tool_calls: number
+    readonly last_tool: string | null
+    readonly recent: readonly { readonly text: string }[]
+  }
+} {
+  const block = splitFrontmatter(text)
+  assert.equal('ok' in block, false, 'approval must carry frontmatter')
+  if ('ok' in block) throw new Error(block.error)
+  return JSON.parse(block.body)
+}
+
+test('a blocked task publishes an approval with its progress and tool arguments', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.emits.push(
+    { kind: 'text', at: Date.now(), text: 'The migration needs a write outside the workspace.' },
+    { kind: 'tool', at: Date.now(), name: 'run_command' },
+  )
+  port.approval = {
+    toolName: 'run_command',
+    callId: 'call-7',
+    reason: 'writes outside the workspace',
+    displayReason: 'Write outside the workspace',
+    toolArguments: '{"command":"npm run migrate"}',
+  }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-blocked.md'), '---\ncwd: "d:/code/p"\nmode: "edit"\n---\n\nRun the migration.\n')
+    await waitUntil(() => port.approvalRequests.length === 1)
+
+    const name = await waitForPendingApproval(dir)
+    assert.match(name, /^approval-blocked-[0-9a-f]{6}\.md$/u)
+    const source = await readFile(join(dir, name), 'utf8')
+    const fields = fieldsOf(source)
+    assert.equal(fields.get('task_id'), 'blocked')
+    assert.equal(fields.get('session_id'), 'session-new')
+    assert.equal(fields.get('tool_name'), 'run_command')
+    assert.equal(fields.get('call_id'), 'call-7')
+    assert.equal(fields.get('reason'), 'writes outside the workspace')
+    const body = approvalBody(source)
+    assert.equal(body.tool_arguments, '{"command":"npm run migrate"}')
+    assert.equal(body.display_reason, 'Write outside the workspace')
+    assert.equal(body.progress.tool_calls, 1)
+    assert.equal(body.progress.last_tool, 'run_command')
+    assert.deepEqual(body.progress.recent.map(sample => sample.text), [
+      'The migration needs a write outside the workspace.',
+    ])
+
+    // The blocked turn is visible as such: a task query says which approval it
+    // is waiting on, so the orchestrator does not mistake it for a stall.
+    await writeFile(join(dir, 'query-q-pending.md'), '---\nkind: "task"\ntarget: "blocked"\n---\n')
+    const answer = bodyOf(await waitForFile(join(dir, 'answer-q-pending.md'))) as {
+      readonly progress?: {
+        readonly pending_approval?: { readonly approval_id: string; readonly tool_name: string; readonly reason: string | null }
+      }
+    }
+    const approvalId = fields.get('approval_id') ?? ''
+    assert.deepEqual(answer.progress?.pending_approval, {
+      approval_id: approvalId,
+      tool_name: 'run_command',
+      reason: 'writes outside the workspace',
+    })
+
+    await writeFile(
+      join(dir, `approval-decision-${approvalId}.md`),
+      `---\napproval_id: ${JSON.stringify(approvalId)}\ndecision: "allow"\ntask_id: "blocked"\n---\n`,
+    )
+    const ack = await waitForFile(join(dir, `approval-ack-${approvalId}.md`))
+    const ackFields = fieldsOf(ack)
+    assert.equal(ackFields.get('ok'), 'true')
+    assert.equal(ackFields.get('outcome'), 'allowed')
+    assert.equal(ackFields.get('task_id'), 'blocked')
+    assert.equal(await pendingApprovals(dir).then(names => names.length), 0)
+    await waitUntil(() => port.approvalAnswers.length === 1)
+    assert.equal(port.approvalAnswers[0], 'allowed-once')
+
+    held.resolve({ kind: 'settled', text: 'Migration applied.', reason: { kind: 'completed' } })
+    const result = await waitForFile(join(dir, 'result-blocked.md'))
+    assert.equal(fieldsOf(result).get('status'), 'done')
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a rejection denies the operation and the turn keeps running', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  port.approval = { toolName: 'run_command', reason: 'needs network' }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-reject-me.md'), '---\ncwd: "d:/code/p"\n---\n\nTry it.\n')
+    await waitUntil(() => port.approvalRequests.length === 1)
+    const name = await waitForPendingApproval(dir)
+    const approvalId = fieldsOf(await readFile(join(dir, name), 'utf8')).get('approval_id') ?? ''
+    await writeFile(
+      join(dir, `approval-decision-${approvalId}.md`),
+      `---\napproval_id: ${JSON.stringify(approvalId)}\ndecision: "reject"\nreason: "out of scope"\n---\n`,
+    )
+    const ack = await waitForFile(join(dir, `approval-ack-${approvalId}.md`))
+    assert.equal(fieldsOf(ack).get('ok'), 'true')
+    assert.equal(fieldsOf(ack).get('outcome'), 'rejected')
+    await waitUntil(() => port.approvalAnswers.length === 1)
+    assert.equal(port.approvalAnswers[0], 'rejected')
+    const result = await waitForFile(join(dir, 'result-reject-me.md'))
+    assert.equal(fieldsOf(result).get('status'), 'done')
+  } finally {
+    await service.stop()
+  }
+})
+
+test('cancelling a task withdraws its pending approval', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  port.gate = new Promise(() => {})
+  port.approval = { toolName: 'run_command' }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-abandon.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+    await waitUntil(() => port.approvalRequests.length === 1)
+    const name = await waitForPendingApproval(dir)
+    const approvalId = fieldsOf(await readFile(join(dir, name), 'utf8')).get('approval_id') ?? ''
+
+    await writeFile(join(dir, 'cancel-c-abandon.md'), '---\ntarget: "abandon"\nreason: "job changed"\n---\n')
+    await waitForFile(join(dir, 'cancel-ack-c-abandon.md'))
+    await waitUntil(() => port.approvalAnswers.length === 1)
+    assert.equal(port.approvalAnswers[0], 'cancelled')
+    const clearedBy = Date.now() + 3000
+    while ((await pendingApprovals(dir)).length > 0 && Date.now() < clearedBy) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.deepEqual(await pendingApprovals(dir), [])
+
+    // A decision that arrives after the withdrawal has nothing left to grant,
+    // and still gets a receipt rather than silence.
+    await writeFile(
+      join(dir, `approval-decision-${approvalId}.md`),
+      `---\napproval_id: ${JSON.stringify(approvalId)}\ndecision: "allow"\ntask_id: "abandon"\n---\n`,
+    )
+    const ack = await waitForFile(join(dir, `approval-ack-${approvalId}.md`))
+    assert.equal(fieldsOf(ack).get('ok'), 'false')
+    assert.equal(fieldsOf(ack).get('outcome'), 'expired')
+
+    const result = await waitForFile(join(dir, 'result-abandon.md'))
+    assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  } finally {
+    await service.stop()
+  }
+})
+
+test('forwardApprovals false delegates to the host and publishes nothing', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  port.approval = { toolName: 'run_command' }
+  const settings: InboxConfig = { ...CONFIG, forwardApprovals: false }
+  const service = new InboxService({ port, config: () => settings, logger: { warn: () => {} } })
+  await service.start(dir)
+  try {
+    await writeFile(join(dir, 'task-delegate.md'), '---\ncwd: "d:/code/p"\n---\n\nAsk the GUI.\n')
+    const result = await waitForFile(join(dir, 'result-delegate.md'))
+    assert.equal(fieldsOf(result).get('status'), 'done')
+    assert.deepEqual(port.approvalAnswers, ['delegate'])
+    assert.deepEqual(await pendingApprovals(dir), [])
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a decision this worker cannot apply is acknowledged with its reason', async () => {
+  const dir = await inbox()
+  const service = await worker(dir, new FakePort())
+  try {
+    await writeFile(join(dir, 'approval-decision-ghost-x.md'), '---\ndecision: "maybe"\n---\n')
+    const ack = await waitForFile(join(dir, 'approval-ack-ghost-x.md'))
+    const fields = fieldsOf(ack)
+    assert.equal(fields.get('ok'), 'false')
+    assert.equal(fields.get('outcome'), 'unknown')
+    assert.match(fields.get('error') ?? '', /must be one of allow \| reject/u)
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a restart clears a pending approval it can no longer honour', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'approval-stale-aaaaaa.md'), '---\ntask_id: "stale"\ntool_name: "read"\n---\n')
+  await writeFile(join(dir, 'approval-decision-other-bbbbbb.md'), '---\ndecision: "allow"\n---\n')
+  await writeFile(join(dir, 'approval-ack-other-bbbbbb.md'), 'earlier receipt')
+  const service = await worker(dir, new FakePort())
+  try {
+    const names = await readdir(dir)
+    assert.equal(names.some(name => name === 'approval-stale-aaaaaa.md'), false)
+    // A decision and a receipt are not pending requests: recovery leaves them
+    // for the ordinary scan, which acknowledges the unapplied decision.
+    assert.ok(names.includes('approval-ack-other-bbbbbb.md'))
+  } finally {
+    await service.stop()
+  }
 })
 
 test('cancelling one concurrent task leaves the other running task untouched', async () => {

@@ -14,15 +14,22 @@ import { join } from 'node:path'
 import { watch } from 'node:fs'
 import {
   ANSWER_PREFIX,
+  APPROVAL_ACK_PREFIX,
+  APPROVAL_DECISION_PREFIX,
+  APPROVAL_PREFIX,
   ARCHIVE_DIR_NAME,
   CANCEL_ACK_PREFIX,
   CANCEL_PREFIX,
   CLAIM_SUFFIX,
   QUERY_PREFIX,
+  RESERVED_APPROVAL_ID_PREFIXES,
   RESERVED_CANCEL_ID_PREFIX,
   RESULT_PREFIX,
   TASK_PREFIX,
   answerFileName,
+  approvalAckFileName,
+  approvalDecisionFileName,
+  approvalFileName,
   cancelAckFileName,
   cancelFileName,
   isFileId,
@@ -120,6 +127,35 @@ export class InboxDirectory {
   }
 
   /**
+   * List the approvals this plugin published that nobody has decided yet.
+   *
+   * The decision and acknowledgement names share the `approval-` prefix, so
+   * their ids are filtered out: without that, a decision file would be read as
+   * a pending request for an approval named `decision-…`.
+   * @returns approval ids in directory order.
+   */
+  async listApprovals(): Promise<string[]> {
+    return (await this.publishedIds(APPROVAL_PREFIX))
+      .filter(id => !RESERVED_APPROVAL_ID_PREFIXES.some(prefix => id.startsWith(prefix)))
+  }
+
+  /**
+   * List the approval decisions waiting to be applied.
+   * @returns decision ids in directory order.
+   */
+  async listApprovalDecisions(): Promise<string[]> {
+    return this.publishedIds(APPROVAL_DECISION_PREFIX)
+  }
+
+  /**
+   * List the approval ids a previous process claimed but never acknowledged.
+   * @returns decision ids whose claim file survives.
+   */
+  async listClaimedApprovalDecisions(): Promise<string[]> {
+    return this.claimedIds(APPROVAL_DECISION_PREFIX)
+  }
+
+  /**
    * Read one task file.
    * @param id - task id.
    * @returns the file contents.
@@ -151,6 +187,15 @@ export class InboxDirectory {
   }
 
   /**
+   * Read one claimed approval decision.
+   * @param id - approval id.
+   * @returns the file contents.
+   */
+  async readClaimedApprovalDecision(id: string): Promise<string> {
+    return this.readNamed(claimedName(approvalDecisionFileName(id)))
+  }
+
+  /**
    * Test whether a result was already published for one task.
    * @param id - task id.
    * @returns whether `result-<id>.md` exists.
@@ -175,6 +220,15 @@ export class InboxDirectory {
    */
   async hasCancelAck(id: string): Promise<boolean> {
     return this.hasNamed(cancelAckFileName(id))
+  }
+
+  /**
+   * Test whether an acknowledgement was already published for one approval.
+   * @param id - approval id.
+   * @returns whether `approval-ack-<id>.md` exists.
+   */
+  async hasApprovalAck(id: string): Promise<boolean> {
+    return this.hasNamed(approvalAckFileName(id))
   }
 
   /**
@@ -208,6 +262,15 @@ export class InboxDirectory {
   }
 
   /**
+   * Claim one approval decision by renaming it out of its namespace.
+   * @param id - approval id.
+   * @returns whether this worker now owns the decision.
+   */
+  async claimApprovalDecision(id: string): Promise<boolean> {
+    return this.claimNamed(approvalDecisionFileName(id))
+  }
+
+  /**
    * Publish one result file atomically.
    *
    * Written under a `.tmp` name first and renamed into place, so a reader never
@@ -236,6 +299,35 @@ export class InboxDirectory {
    */
   async publishCancelAck(id: string, contents: string): Promise<void> {
     await this.publishNamed(cancelAckFileName(id), contents)
+  }
+
+  /**
+   * Publish one pending approval atomically.
+   * @param id - approval id.
+   * @param contents - complete request file text.
+   */
+  async publishApproval(id: string, contents: string): Promise<void> {
+    await this.publishNamed(approvalFileName(id), contents)
+  }
+
+  /**
+   * Withdraw one pending approval.
+   *
+   * Missing is success: a decision may have raced the cancellation, and there
+   * is nothing left to remove either way.
+   * @param id - approval id.
+   */
+  async dropApproval(id: string): Promise<void> {
+    await rm(join(this.dir, approvalFileName(id)), { force: true })
+  }
+
+  /**
+   * Publish one approval acknowledgement atomically.
+   * @param id - approval id.
+   * @param contents - complete acknowledgement file text.
+   */
+  async publishApprovalAck(id: string, contents: string): Promise<void> {
+    await this.publishNamed(approvalAckFileName(id), contents)
   }
 
   /**
@@ -278,6 +370,14 @@ export class InboxDirectory {
    */
   async dropCancelClaim(id: string): Promise<void> {
     await this.dropClaimNamed(cancelFileName(id))
+  }
+
+  /**
+   * Remove the claim file left by an interrupted approval acknowledgement.
+   * @param id - approval id.
+   */
+  async dropApprovalDecisionClaim(id: string): Promise<void> {
+    await this.dropClaimNamed(approvalDecisionFileName(id))
   }
 
   /**
@@ -477,7 +577,11 @@ function claimedName(name: string): string {
  */
 function isArchivable(name: string): boolean {
   if (!name.endsWith('.md') || name.includes('.tmp.')) return false
-  const prefix = [RESULT_PREFIX, ANSWER_PREFIX, CANCEL_ACK_PREFIX].find(candidate => name.startsWith(candidate))
+  // Only finished products move. A pending approval and an unapplied decision
+  // are still live requests, however old they are, so neither prefix appears
+  // here even though both start with `approval-`.
+  const prefix = [RESULT_PREFIX, ANSWER_PREFIX, CANCEL_ACK_PREFIX, APPROVAL_ACK_PREFIX]
+    .find(candidate => name.startsWith(candidate))
   if (prefix === undefined) return false
   return isFileId(name.slice(prefix.length, -3))
 }

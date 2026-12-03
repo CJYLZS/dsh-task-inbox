@@ -171,3 +171,62 @@ test('an absent directory archives nothing instead of throwing', async () => {
   const dir = join(tmpdir(), `dsh-task-inbox-absent-${String(Date.now())}`)
   assert.deepEqual(await new InboxDirectory(dir).archiveExpired(0), [])
 })
+
+test('the pending approval scan ignores decisions, acknowledgements, and claims', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'approval-task-1-aaaaaa.md'), 'x')
+  await writeFile(join(directory.dir, 'approval-task-2-bbbbbb.md'), 'x')
+  await writeFile(join(directory.dir, 'approval-decision-task-1-aaaaaa.md'), 'x')
+  await writeFile(join(directory.dir, 'approval-ack-task-2-bbbbbb.md'), 'x')
+  await writeFile(join(directory.dir, 'approval-task-3-cccccc.tmp.md'), 'x')
+  await writeFile(join(directory.dir, 'approval-task-4-dddddd.md.running'), 'x')
+  assert.deepEqual(await directory.listApprovals(), ['task-1-aaaaaa', 'task-2-bbbbbb'])
+})
+
+test('an approval decision is claimed with the same exclusive rename as a task', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'approval-decision-task-1-aaaaaa.md'), 'x')
+  assert.equal(await directory.claimApprovalDecision('task-1-aaaaaa'), true)
+  assert.equal(await directory.claimApprovalDecision('task-1-aaaaaa'), false)
+  assert.deepEqual(await readdir(directory.dir), ['approval-decision-task-1-aaaaaa.md.running'])
+  assert.deepEqual(await directory.listClaimedApprovalDecisions(), ['task-1-aaaaaa'])
+  assert.equal(await directory.readClaimedApprovalDecision('task-1-aaaaaa'), 'x')
+  await directory.dropApprovalDecisionClaim('task-1-aaaaaa')
+  assert.deepEqual(await readdir(directory.dir), [])
+})
+
+test('publishing an approval and its acknowledgement is atomic under distinct names', async () => {
+  const directory = await inbox()
+  await directory.publishApproval('task-1-aaaaaa', 'request')
+  assert.equal(await directory.hasApprovalAck('task-1-aaaaaa'), false)
+  await directory.publishApprovalAck('task-1-aaaaaa', 'ack')
+  assert.equal(await directory.hasApprovalAck('task-1-aaaaaa'), true)
+  assert.deepEqual((await readdir(directory.dir)).sort(), [
+    'approval-ack-task-1-aaaaaa.md',
+    'approval-task-1-aaaaaa.md',
+  ])
+  await directory.dropApproval('task-1-aaaaaa')
+  await directory.dropApproval('task-1-aaaaaa')
+  assert.deepEqual(await readdir(directory.dir), ['approval-ack-task-1-aaaaaa.md'])
+})
+
+test('archiving moves approval receipts but never a pending request or decision', async () => {
+  const directory = await inbox()
+  const names = [
+    'approval-task-1-aaaaaa.md',
+    'approval-decision-task-2-bbbbbb.md',
+    'approval-ack-task-3-cccccc.md',
+  ]
+  for (const name of names) await writeFile(join(directory.dir, name), 'x')
+  const old = new Date(Date.now() - 3 * 3_600_000)
+  for (const name of names) await utimes(join(directory.dir, name), old, old)
+
+  const moved = await directory.archiveExpired(3_600_000)
+
+  assert.deepEqual(moved, ['approval-ack-task-3-cccccc.md'])
+  assert.deepEqual((await readdir(directory.dir)).sort(), [
+    'approval-decision-task-2-bbbbbb.md',
+    'approval-task-1-aaaaaa.md',
+    'archive',
+  ])
+})

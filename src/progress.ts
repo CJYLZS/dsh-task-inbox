@@ -61,6 +61,22 @@ export type ProgressEvent =
   | { readonly kind: 'text'; readonly at: number; readonly text: string }
   | { readonly kind: 'tool'; readonly at: number; readonly name: string }
 
+/**
+ * The approval a running task is currently blocked on.
+ *
+ * Present only while a decision is pending: it tells a `task` query — and the
+ * request file built from the same snapshot — that the turn is not stalled but
+ * waiting for the orchestrator to answer a permission question.
+ */
+export interface PendingApprovalSummary {
+  /** Approval id the decision file must name. */
+  readonly approval_id: string
+  /** Tool whose operation needs the decision. */
+  readonly tool_name: string
+  /** Why the host is asking, or `null` when it supplied none. */
+  readonly reason: string | null
+}
+
 /** One sample as an answer reports it. */
 export interface ProgressSample {
   /** Seconds from the start of the task to this sample. */
@@ -93,6 +109,8 @@ export interface ProgressSnapshot {
   readonly omitted_entries: number
   /** Samples in chronological order, newest last. */
   readonly recent: readonly ProgressSample[]
+  /** Approval the turn is blocked on; omitted when none is pending. */
+  readonly pending_approval?: PendingApprovalSummary
 }
 
 /** What one snapshot is limited by. */
@@ -127,6 +145,7 @@ export class ProgressBuffer {
   private toolCalls = 0
   private lastTool: string | undefined
   private lastActivityAt: number
+  private pendingApproval: PendingApprovalSummary | undefined
 
   /**
    * @param startedAt - when the task started, in epoch milliseconds.
@@ -166,6 +185,28 @@ export class ProgressBuffer {
       default:
         throw new Error(`progress event kind ${JSON.stringify(kind)} has no handler`)
     }
+  }
+
+  /**
+   * Record the approval this turn is blocked on.
+   *
+   * Called when the request file is published, so a `task` query answered while
+   * the decision is pending says "waiting for approval" instead of looking like
+   * a quiet turn. The summary deliberately carries no tool arguments: the
+   * request file already has them, and a millisecond-scale query must stay
+   * small.
+   * @param summary - the pending approval.
+   */
+  setPendingApproval(summary: PendingApprovalSummary): void {
+    this.pendingApproval = summary
+  }
+
+  /**
+   * Forget the pending approval, once a decision, a cancel, or a shutdown
+   * settles it.
+   */
+  clearPendingApproval(): void {
+    this.pendingApproval = undefined
   }
 
   /**
@@ -212,6 +253,7 @@ export class ProgressBuffer {
       window_sec: Math.max(0, options.windowSec),
       omitted_entries: eligible.length - recent.length,
       recent,
+      ...(this.pendingApproval === undefined ? {} : { pending_approval: this.pendingApproval }),
     }
   }
 

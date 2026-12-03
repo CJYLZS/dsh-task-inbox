@@ -2,10 +2,15 @@
  * Plugin configuration, changeable from cordis.yml.
  *
  * Every field is a deployment choice: which directory the upstream agent writes
- * into, how long one task may run, and how much model output survives into the
- * result file. Protocol constants — the file names, the frontmatter keys, the
- * atomic-write rule — live in `protocol.ts` and are not configurable, because
- * the upstream agent reads them.
+ * into, when spent files are archived, and how much model output survives into
+ * the result file. Protocol constants — the file names, the frontmatter keys,
+ * the atomic-write rule — live in `protocol.ts` and are not configurable,
+ * because the upstream agent reads them.
+ *
+ * A task has no wall clock here. Whether a long turn is still worth waiting for
+ * is the upstream agent's decision, made from the progress a `task` query
+ * reports; cancelling is the cancel channel's job. A plugin-side deadline could
+ * only guess, and guessing wrong kills a healthy long-running turn.
  *
  * Fields are `volatile()` so a settings edit reaches a running plugin instead of
  * remounting it around a live watcher. The schema stays free of `transform()`
@@ -55,8 +60,15 @@ export interface InboxConfig {
   autoWatch: boolean
   /** Move finished files into `archive/` once they are this many hours old; `0` disables. */
   archiveAfterHours: number
-  /** Wall clock one task may run when its file omits `timeout_sec`. */
-  defaultTimeoutSec: number
+  /**
+   * Intercept permission requests raised by a task this inbox is running.
+   *
+   * When `true`, a task's `approval/request` becomes an `approval-<id>.md` file
+   * for the upstream agent to answer, instead of waiting for someone at the DSH
+   * window. Requests from any other conversation always go to the host's own
+   * answerers, so turning this on never changes how the GUI behaves.
+   */
+  forwardApprovals: boolean
   /** Model output kept in a result file; the remainder is cut with a marker. */
   maxResultChars: number
   /** Characters a `task` query may spend on the running task's progress samples. */
@@ -75,7 +87,7 @@ export interface InboxConfigVolatile {
   inboxDir: Volatile<string>
   autoWatch: Volatile<boolean>
   archiveAfterHours: Volatile<number>
-  defaultTimeoutSec: Volatile<number>
+  forwardApprovals: Volatile<boolean>
   maxResultChars: Volatile<number>
   maxProgressChars: Volatile<number>
   sweepIntervalMs: Volatile<number>
@@ -97,7 +109,7 @@ export function plainConfig(config: InboxConfigInput): InboxConfig {
     inboxDir: config.inboxDir.get(),
     autoWatch: config.autoWatch.get(),
     archiveAfterHours: config.archiveAfterHours.get(),
-    defaultTimeoutSec: config.defaultTimeoutSec.get(),
+    forwardApprovals: config.forwardApprovals.get(),
     maxResultChars: config.maxResultChars.get(),
     maxProgressChars: config.maxProgressChars.get(),
     sweepIntervalMs: config.sweepIntervalMs.get(),
@@ -141,7 +153,7 @@ export const Config = z.object({
   inboxDir: z.string().default('').volatile(),
   autoWatch: z.boolean().default(false).volatile(),
   archiveAfterHours: z.natural().default(0).volatile(),
-  defaultTimeoutSec: z.natural().min(1).default(300).volatile(),
+  forwardApprovals: z.boolean().default(true).volatile(),
   maxResultChars: z.natural().min(1).default(20000).volatile(),
   maxProgressChars: z.natural().min(1).default(2000).volatile(),
   sweepIntervalMs: z.natural().min(50).default(1000).volatile(),

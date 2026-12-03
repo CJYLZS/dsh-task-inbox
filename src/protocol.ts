@@ -40,6 +40,25 @@ export const CANCEL_PREFIX = 'cancel-'
 /** Prefix of a cancel acknowledgement file name. */
 export const CANCEL_ACK_PREFIX = 'cancel-ack-'
 
+/** Prefix of a pending approval request written by this plugin. */
+export const APPROVAL_PREFIX = 'approval-'
+
+/** Prefix of an approval decision written by the upstream agent. */
+export const APPROVAL_DECISION_PREFIX = 'approval-decision-'
+
+/** Prefix of an approval acknowledgement written by this plugin. */
+export const APPROVAL_ACK_PREFIX = 'approval-ack-'
+
+/**
+ * Prefixes an approval id may not use.
+ *
+ * An approval id becomes `approval-<id>.md`, so an id starting with `decision-`
+ * or `ack-` would produce exactly the name of a decision or an acknowledgement.
+ * Refusing the id is cheaper than teaching every reader to disambiguate the
+ * three names, and listing the pending channel filters the same fragments out.
+ */
+export const RESERVED_APPROVAL_ID_PREFIXES = ['decision-', 'ack-'] as const
+
 /**
  * Prefix a cancel id may not use.
  *
@@ -76,8 +95,8 @@ export const TASK_MODES = ['read-only', 'edit', 'full-access'] as const
 /** One requested task behaviour. */
 export type TaskMode = typeof TASK_MODES[number]
 
-/** The three states a completed task reports. */
-export const RESULT_STATUSES = ['done', 'error', 'timeout'] as const
+/** The two states a completed task reports. */
+export const RESULT_STATUSES = ['done', 'error'] as const
 
 /** One reported task state. */
 export type ResultStatus = typeof RESULT_STATUSES[number]
@@ -102,6 +121,21 @@ const FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
  */
 export function isFileId(id: string): boolean {
   return FILE_ID_PATTERN.test(id) && !id.endsWith('.tmp') && !id.endsWith(CLAIM_SUFFIX)
+}
+
+/**
+ * Test whether one string is usable as an approval id.
+ *
+ * An approval id names three files — the request, the decision, and the
+ * acknowledgement — so it must be a file id and must not begin with the part of
+ * a name that belongs to the decision or the acknowledgement. The generated form
+ * is `${taskId}-${shortRandomHex}`, which always passes.
+ * @param id - candidate approval id, without a prefix or `.md` suffix.
+ * @returns whether the id is usable.
+ */
+export function isApprovalId(id: string): boolean {
+  if (!isFileId(id)) return false
+  return !RESERVED_APPROVAL_ID_PREFIXES.some(prefix => id.startsWith(prefix))
 }
 
 /**
@@ -159,6 +193,33 @@ export function cancelAckFileName(id: string): string {
 }
 
 /**
+ * Build the file name a pending approval is published under.
+ * @param id - approval id.
+ * @returns the file name inside the inbox directory.
+ */
+export function approvalFileName(id: string): string {
+  return `${APPROVAL_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a decision on one approval arrives under.
+ * @param id - approval id.
+ * @returns the file name inside the inbox directory.
+ */
+export function approvalDecisionFileName(id: string): string {
+  return `${APPROVAL_DECISION_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name an approval acknowledgement is published under.
+ * @param id - approval id.
+ * @returns the file name inside the inbox directory.
+ */
+export function approvalAckFileName(id: string): string {
+  return `${APPROVAL_ACK_PREFIX}${id}.md`
+}
+
+/**
  * Build the intermediate name an atomic publish writes first.
  * @param name - final file name.
  * @returns the `.tmp` name readers ignore.
@@ -177,8 +238,6 @@ export interface InboxTask {
   readonly sessionId: string
   /** Requested behaviour: carried into the prompt and applied as the session's sandbox mode. */
   readonly mode: TaskMode
-  /** Wall clock the task may run for, in seconds. */
-  readonly timeoutSec: number
   /** Markdown body, already trimmed. */
   readonly body: string
 }
@@ -205,7 +264,7 @@ export interface InboxResult {
   readonly cwd: string
   /** Wall clock the attempt took. */
   readonly durationSec: number
-  /** Why the attempt failed; present exactly for `error` and `timeout`. */
+  /** Why the attempt failed; present exactly for `error`. */
   readonly error?: string
   /** Model summary, already truncated to the configured budget. */
   readonly body: string
@@ -283,9 +342,9 @@ function unquote(value: string): string {
 /**
  * Read a non-negative integer from a frontmatter scalar.
  *
- * Shared by every document that counts something — a timeout, a duration, a
- * number of progress samples — so one rule decides what counts as a number in
- * this protocol.
+ * Shared by every document that counts something — a duration, a number of
+ * progress samples — so one rule decides what counts as a number in this
+ * protocol.
  * @param raw - scalar as written.
  * @returns the number, or `undefined` when it is not a non-negative integer.
  */
@@ -300,18 +359,14 @@ export function nonNegativeInteger(raw: string): number | undefined {
  *
  * `cwd` and a non-empty body are required; `mode` defaults to `read-only` so a
  * producer that forgets the field gets the behaviour that cannot damage a tree.
- * Unknown keys are ignored, so a newer upstream may add its own metadata.
+ * Unknown keys are ignored, so a newer upstream may add its own metadata — and
+ * an older one may still send `timeout_sec`, which this plugin no longer
+ * interprets: a task runs until its turn ends or the upstream cancels it.
  * @param id - task id derived from the file name.
  * @param source - complete task file contents.
- * @param defaults - fallbacks a task file may omit.
- * @param defaults.timeoutSec - wall clock used when `timeout_sec` is absent or zero.
  * @returns the task, or the reason the file was refused.
  */
-export function parseTask(
-  id: string,
-  source: string,
-  defaults: { readonly timeoutSec: number },
-): TaskParseResult {
+export function parseTask(id: string, source: string): TaskParseResult {
   if (!isFileId(id)) return reject(`task file name does not encode a usable task id: ${JSON.stringify(id)}`)
   const block = splitFrontmatter(source)
   if ('ok' in block) return block
@@ -335,18 +390,10 @@ export function parseTask(
     return reject(`frontmatter mode must be one of ${TASK_MODES.join(' | ')}, got ${JSON.stringify(modeRaw)}`)
   }
 
-  const timeoutRaw = block.fields.get('timeout_sec')
-  let timeoutSec = defaults.timeoutSec
-  if (timeoutRaw !== undefined && timeoutRaw !== '') {
-    const parsed = nonNegativeInteger(timeoutRaw)
-    if (parsed === undefined) return reject(`frontmatter timeout_sec must be a whole number of seconds, got ${JSON.stringify(timeoutRaw)}`)
-    if (parsed > 0) timeoutSec = parsed
-  }
-
   const body = block.body.trim()
   if (body === '') return reject('task body is empty; put the work order below the frontmatter block')
 
-  return { ok: true, task: { id, cwd, sessionId, mode, timeoutSec, body } }
+  return { ok: true, task: { id, cwd, sessionId, mode, body } }
 }
 
 /**
@@ -403,7 +450,7 @@ export interface PublishedResult {
   readonly cwd: string
   /** Wall clock the attempt took. */
   readonly durationSec: number
-  /** Failure reason, present exactly for `error` and `timeout` results. */
+  /** Failure reason, present exactly for `error` results. */
   readonly error?: string
   /** Result body as written. */
   readonly body: string

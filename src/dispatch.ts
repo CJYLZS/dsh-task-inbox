@@ -51,10 +51,44 @@ export const ABORT_PLUGIN_STOPPED: AbortCause = 'plugin-stopped'
  */
 export const CANCELLED_ABORT: AbortCause = 'cancelled'
 
+/**
+ * One permission request a running task is blocked on.
+ *
+ * The host raises the question; this plugin decides whether the orchestrator
+ * answers it or the host's own answerers do. The fields are the host's own
+ * request shape, flattened for the file protocol: `toolArguments` is the raw
+ * JSON string the model produced for the call, cut to a display budget.
+ */
+export interface ApprovalRequestInfo {
+  /** Tool whose operation needs a decision. */
+  readonly toolName: string
+  /** Exact tool call, when the host supplied one. */
+  readonly callId?: string
+  /** Why the host is asking, in the asker's own words. */
+  readonly reason?: string
+  /** Localized presentation of the reason, flattened to its `en` text. */
+  readonly displayReason?: string
+  /** Raw arguments of the call, already truncated for display. */
+  readonly toolArguments?: string
+  /**
+   * Cancellation of this pending decision, carrying both the host request's
+   * own signal and the attempt's. It aborts when either side gives up, which is
+   * how the forwarder knows to withdraw the published request file.
+   */
+  readonly signal: AbortSignal
+}
+
+/**
+ * What an approval forwarder decided about one request.
+ *
+ * `delegate` means "not mine": the host's next answerer gets the request, which
+ * is how a deployment with `forwardApprovals: false` keeps the DSH window in
+ * charge. The other three are the host's own closed outcomes.
+ */
+export type ApprovalAnswer = 'allowed-once' | 'rejected' | 'cancelled' | 'delegate'
+
 /** What one attempt at running a task produced. */
 export interface RunOptions {
-  /** Wall clock the attempt may take. */
-  readonly timeoutMs: number
   /**
    * Behaviour the task asked for.
    *
@@ -75,12 +109,19 @@ export interface RunOptions {
    * worker appends to a bounded in-memory buffer and writes nothing.
    */
   readonly onProgress: (event: ProgressEvent) => void
+  /**
+   * Answer permission requests raised by this turn, or delegate them.
+   *
+   * Absent means the host answers every request itself, exactly as before this
+   * feature existed. The port only calls it for the conversation being run, so
+   * a request from any other conversation never reaches it.
+   */
+  readonly onApproval?: (request: ApprovalRequestInfo) => Promise<ApprovalAnswer>
 }
 
 /** How one prompted turn ended. */
 export type RunOutcome =
   | { readonly kind: 'settled'; readonly text: string; readonly reason: TurnEndReason }
-  | { readonly kind: 'timeout' }
   | { readonly kind: 'aborted'; readonly cause: AbortCause }
 
 /** The host capabilities a dispatch needs. */
@@ -103,7 +144,7 @@ export interface SessionPort {
    * Admit one prompt and resolve when the turn it opened ends.
    * @param sessionId - session to prompt; a cold session is resumed first.
    * @param prompt - model-visible task text.
-   * @param options - wall clock and cancellation.
+   * @param options - sandbox mode, cancellation, and the progress sink.
    * @returns how the turn ended.
    */
   run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome>
@@ -117,7 +158,7 @@ export interface DispatchOutcome {
   readonly status: ResultStatus
   /** Summary written below the result frontmatter. */
   readonly body: string
-  /** Failure reason, present exactly for `error` and `timeout`. */
+  /** Failure reason, present exactly for `error`. */
   readonly error?: string
 }
 
@@ -180,6 +221,7 @@ export function composePrompt(task: InboxTask): string {
  * @param options - plugin lifetime cancellation and the progress sink.
  * @param options.signal - cancellation for this attempt.
  * @param options.onProgress - sink for live progress facts.
+ * @param options.onApproval - sink for permission requests raised by the turn.
  * @returns the terminal state to publish.
  * @throws when the host refuses to create the session or admit the prompt; the
  *   caller turns that into an `error` result.
@@ -187,7 +229,11 @@ export function composePrompt(task: InboxTask): string {
 export async function dispatchTask(
   port: SessionPort,
   task: InboxTask,
-  options: { readonly signal: AbortSignal; readonly onProgress: (event: ProgressEvent) => void },
+  options: {
+    readonly signal: AbortSignal
+    readonly onProgress: (event: ProgressEvent) => void
+    readonly onApproval?: (request: ApprovalRequestInfo) => Promise<ApprovalAnswer>
+  },
 ): Promise<DispatchOutcome> {
   let sessionId = task.sessionId
   if (sessionId === '') {
@@ -202,10 +248,10 @@ export async function dispatchTask(
   options.onProgress({ kind: 'session', sessionId })
 
   const outcome = await port.run(sessionId, composePrompt(task), {
-    timeoutMs: task.timeoutSec * 1000,
     mode: task.mode,
     signal: options.signal,
     onProgress: options.onProgress,
+    ...(options.onApproval === undefined ? {} : { onApproval: options.onApproval }),
   })
   return interpret(sessionId, outcome)
 }
@@ -218,15 +264,6 @@ export async function dispatchTask(
  */
 export function interpret(sessionId: string, outcome: RunOutcome): DispatchOutcome {
   switch (outcome.kind) {
-    case 'timeout':
-      return {
-        sessionId,
-        status: 'timeout',
-        body: 'The task exceeded its time limit and its turn was cancelled.'
-          + ' Work done before the cancellation is still in the conversation, so inspect it'
-          + ' before re-dispatching an edit task onto the same tree.',
-        error: 'timeout',
-      }
     case 'aborted':
       return outcome.cause === 'cancelled'
         ? {

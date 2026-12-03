@@ -32,9 +32,19 @@ import {
   ABORT_PLUGIN_STOPPED,
   CANCELLED_ABORT,
   dispatchTask,
+  type ApprovalAnswer,
+  type ApprovalRequestInfo,
   type DispatchOutcome,
   type SessionPort,
 } from './dispatch.ts'
+import {
+  formatApprovalAck,
+  formatApprovalRequest,
+  makeApprovalId,
+  parseApprovalDecision,
+  type ApprovalAck,
+  type InboxApprovalRequest,
+} from './approval.ts'
 import {
   formatResult,
   parseResult,
@@ -156,7 +166,30 @@ interface RunningAttempt {
   readonly abort: AbortController
   readonly progress: ProgressBuffer
   cancelReason: string | undefined
+  /** Approval this attempt is blocked on, while one is pending. */
+  pendingApprovalId: string | undefined
 }
+
+/**
+ * One permission request waiting for the orchestrator.
+ *
+ * The entry owns the promise the host's turn is blocked on and the cleanup of
+ * the published request file. Every settle path — a decision, a cancel, the
+ * turn ending, the plugin stopping — goes through {@link InboxService.resolveApproval}
+ * so the file, the progress summary, and the promise cannot disagree.
+ */
+interface PendingApproval {
+  readonly approvalId: string
+  readonly task: InboxTask
+  readonly attempt: RunningAttempt
+  readonly directory: InboxDirectory
+  readonly settle: (answer: ApprovalAnswer) => void
+  /** Remove the abort listener the request installed. */
+  readonly detach: () => void
+}
+
+/** How many approval ids this process remembers, so a late decision reads `expired`. */
+const SEEN_APPROVAL_LIMIT = 200
 
 /**
  * Derive the serial lane key for one task.
@@ -179,6 +212,8 @@ export class InboxService {
   private readonly lanes = new Map<string, Lane>()
   private readonly handled = new Set<string>()
   private readonly runningTasks = new Map<string, RunningAttempt>()
+  private readonly pendingApprovals = new Map<string, PendingApproval>()
+  private readonly seenApprovals = new Set<string>()
   private scanning = false
   private last: LastResult | undefined
   private answeredQueries = 0
@@ -249,6 +284,13 @@ export class InboxService {
     for (const lane of this.lanes.values()) lane.queue.clear()
     this.lanes.clear()
     this.handled.clear()
+    // A stopped worker has nobody left to answer a pending permission, so every
+    // published request is withdrawn and its blocked promise settled.
+    for (const approvalId of [...this.pendingApprovals.keys()]) {
+      await this.resolveApproval(approvalId, 'cancelled')
+    }
+    this.pendingApprovals.clear()
+    this.seenApprovals.clear()
     this.directory = undefined
     this.runningTasks.clear()
     this.answeredQueries = 0
@@ -274,6 +316,11 @@ export class InboxService {
       const directory = this.directory
       if (directory === undefined) return
       await this.answerCancels(directory)
+      // A decision is the most urgent thing in the directory: a task is blocked
+      // on it, and the orchestrator measured its wait in the request file. It
+      // runs after cancels (never grant a permission to a task already
+      // abandoned) and before queries and new work.
+      await this.answerApprovalDecisions(directory)
       await this.answerQueries(directory)
       await this.acceptTasks(directory)
       this.maybeArchive()
@@ -325,6 +372,259 @@ export class InboxService {
       return
     }
     for (const id of ids) await this.accept(directory, id)
+  }
+
+  /**
+   * Publish one permission request and wait for the orchestrator's decision.
+   *
+   * The request file embeds the task's progress snapshot and the arguments of
+   * the call that asked, so the orchestrator can judge scope without spending a
+   * `task` query. While it waits the attempt's progress reports the pending
+   * approval, which is what keeps a blocked turn from looking stalled.
+   *
+   * `forwardApprovals: false` delegates every request to the host's own
+   * answerers; that switch is read here, per request, so a settings edit reaches
+   * a running worker.
+   * @param attempt - the attempt whose turn is blocked.
+   * @param request - the host's request.
+   * @returns the answer to give the host.
+   */
+  private async requestApproval(attempt: RunningAttempt, request: ApprovalRequestInfo): Promise<ApprovalAnswer> {
+    if (!this.options.config().forwardApprovals) return 'delegate'
+    const directory = this.directory
+    if (directory === undefined) return 'delegate'
+    if (request.signal.aborted) return 'cancelled'
+    const settings = this.options.config()
+    const progress = attempt.progress.snapshot({
+      limit: 10,
+      windowSec: 0,
+      maxChars: settings.maxProgressChars,
+    })
+    const approvalId = makeApprovalId(attempt.task.id)
+    const document: InboxApprovalRequest = {
+      approvalId,
+      taskId: attempt.task.id,
+      // The progress buffer knows the session the dispatch created; the task
+      // may have started with an empty `session_id`.
+      sessionId: progress.session_id ?? attempt.task.sessionId,
+      toolName: request.toolName,
+      ...(request.callId === undefined ? {} : { callId: request.callId }),
+      ...(request.reason === undefined ? {} : { reason: request.reason }),
+      ...(request.displayReason === undefined ? {} : { displayReason: request.displayReason }),
+      ...(request.toolArguments === undefined ? {} : { toolArguments: request.toolArguments }),
+      progress,
+    }
+    try {
+      await directory.publishApproval(approvalId, formatApprovalRequest(document))
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot publish approval ${approvalId}: ${describe(error)}`)
+      // Fail closed: the operation the permission would unlock stays undone.
+      return 'cancelled'
+    }
+    this.rememberApproval(approvalId)
+    attempt.pendingApprovalId = approvalId
+    attempt.progress.setPendingApproval({
+      approval_id: approvalId,
+      tool_name: request.toolName,
+      reason: request.reason ?? null,
+    })
+    return await new Promise<ApprovalAnswer>((resolve) => {
+      let detach: () => void = () => {}
+      const entry: PendingApproval = {
+        approvalId,
+        task: attempt.task,
+        attempt,
+        directory,
+        settle: resolve,
+        detach: () => { detach() },
+      }
+      this.pendingApprovals.set(approvalId, entry)
+      const onAbort = (): void => { void this.resolveApproval(approvalId, 'cancelled') }
+      request.signal.addEventListener('abort', onAbort, { once: true })
+      detach = () => { request.signal.removeEventListener('abort', onAbort) }
+      if (request.signal.aborted) onAbort()
+    })
+  }
+
+  /**
+   * Settle one pending approval exactly once.
+   *
+   * The file is withdrawn, the progress summary cleared, and the blocked promise
+   * resolved in that order, so a `task` query or a client watching the directory
+   * never sees the three disagree. Every path that ends a pending approval goes
+   * through here, which is what makes a decision racing a cancel harmless.
+   * @param approvalId - approval to settle.
+   * @param answer - what to tell the host.
+   */
+  private async resolveApproval(approvalId: string, answer: ApprovalAnswer): Promise<void> {
+    const entry = this.pendingApprovals.get(approvalId)
+    if (entry === undefined) return
+    this.pendingApprovals.delete(approvalId)
+    entry.detach()
+    if (entry.attempt.pendingApprovalId === approvalId) {
+      entry.attempt.pendingApprovalId = undefined
+      entry.attempt.progress.clearPendingApproval()
+    }
+    try {
+      await entry.directory.dropApproval(approvalId)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot withdraw approval ${approvalId}: ${describe(error)}`)
+    }
+    entry.settle(answer)
+  }
+
+  /**
+   * Withdraw every approval one attempt still has pending.
+   *
+   * Called when its turn is over: the operation can no longer proceed, so the
+   * request file must not stay around to be answered.
+   * @param attempt - the attempt that ended.
+   */
+  private async settleAttemptApprovals(attempt: RunningAttempt): Promise<void> {
+    for (const [approvalId, entry] of [...this.pendingApprovals]) {
+      if (entry.attempt === attempt) await this.resolveApproval(approvalId, 'cancelled')
+    }
+  }
+
+  /**
+   * Remember one published approval id, so a late decision reads `expired`
+   * rather than `unknown`.
+   * @param approvalId - id this worker generated.
+   */
+  private rememberApproval(approvalId: string): void {
+    this.seenApprovals.add(approvalId)
+    if (this.seenApprovals.size <= SEEN_APPROVAL_LIMIT) return
+    const oldest = this.seenApprovals.values().next().value
+    if (oldest !== undefined) this.seenApprovals.delete(oldest)
+  }
+
+  /**
+   * Apply every approval decision the directory holds.
+   *
+   * Claimed decisions come first: a claim file is this worker's own leftover
+   * from an acknowledgement that did not finish. A decision whose approval is no
+   * longer pending is still acknowledged — silence would leave the client
+   * waiting for a receipt that is not coming.
+   * @param directory - bound directory.
+   */
+  private async answerApprovalDecisions(directory: InboxDirectory): Promise<void> {
+    let claimed: string[] = []
+    try {
+      claimed = await directory.listClaimedApprovalDecisions()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list claimed approval decisions: ${describe(error)}`)
+    }
+    for (const id of claimed) await this.answerApprovalDecision(directory, id)
+    let published: string[] = []
+    try {
+      published = await directory.listApprovalDecisions()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list approval decisions: ${describe(error)}`)
+      return
+    }
+    for (const id of published) {
+      try {
+        if (await directory.hasApprovalAck(id)) continue
+        if (!await directory.claimApprovalDecision(id)) continue
+      } catch (error: unknown) {
+        this.options.logger.warn(`dsh-task-inbox: cannot take approval decision ${id}: ${describe(error)}`)
+        continue
+      }
+      await this.answerApprovalDecision(directory, id)
+    }
+  }
+
+  /**
+   * Apply one claimed decision, acknowledge it, then release the claim.
+   *
+   * Acknowledgement comes before release for the same reason as every other
+   * channel: a failed write keeps the claim so the next scan retries, while a
+   * silent failure would leave the client blocked.
+   * @param directory - bound directory.
+   * @param id - approval id.
+   */
+  private async answerApprovalDecision(directory: InboxDirectory, id: string): Promise<void> {
+    let source: string
+    try {
+      source = await directory.readClaimedApprovalDecision(id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot read approval decision ${id}: ${describe(error)}`)
+      return
+    }
+    try {
+      if (await directory.hasApprovalAck(id)) {
+        await directory.dropApprovalDecisionClaim(id)
+        return
+      }
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot inspect the acknowledgement for ${id}: ${describe(error)}`)
+      return
+    }
+    const { ack, answer } = this.approvalAckFor(id, source)
+    try {
+      await directory.publishApprovalAck(id, formatApprovalAck(ack))
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot publish the acknowledgement for ${id}: ${describe(error)}`)
+      return
+    }
+    // The decision is on disk before the turn resumes: a client that sees its
+    // receipt can trust that the permission took effect.
+    if (answer !== undefined) await this.resolveApproval(id, answer)
+    try {
+      await directory.dropApprovalDecisionClaim(id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot release the claim for ${id}: ${describe(error)}`)
+    }
+  }
+
+  /**
+   * Build the acknowledgement one decision deserves.
+   *
+   * A malformed decision, a duplicate, and a decision for an approval this
+   * process never generated all get a receipt; only the pending case produces
+   * an answer for the blocked turn.
+   * @param id - approval id.
+   * @param source - complete decision file contents.
+   * @returns the acknowledgement, plus what to tell the host when it applies.
+   */
+  private approvalAckFor(
+    id: string,
+    source: string,
+  ): { readonly ack: ApprovalAck; readonly answer?: ApprovalAnswer } {
+    const worstCaseMs = answerBoundMs(this.options.config().sweepIntervalMs)
+    const parsed = parseApprovalDecision(id, source)
+    if (!parsed.ok) {
+      return {
+        ack: { approvalId: id, taskId: '', ok: false, outcome: 'unknown', worstCaseMs, error: parsed.error },
+      }
+    }
+    const decision = parsed.decision
+    const pending = this.pendingApprovals.get(id)
+    if (pending === undefined) {
+      const known = this.seenApprovals.has(id)
+      return {
+        ack: {
+          approvalId: id,
+          taskId: decision.taskId ?? '',
+          ok: false,
+          outcome: known ? 'expired' : 'unknown',
+          worstCaseMs,
+          error: known
+            ? 'this approval is no longer pending: the task finished, was cancelled, or the decision already applied'
+            : 'this worker never published an approval with that id',
+        },
+      }
+    }
+    return {
+      ack: {
+        approvalId: id,
+        taskId: pending.task.id,
+        ok: true,
+        outcome: decision.decision === 'allow' ? 'allowed' : 'rejected',
+        worstCaseMs,
+      },
+      answer: decision.decision === 'allow' ? 'allowed-once' : 'rejected',
+    }
   }
 
   /**
@@ -474,14 +774,12 @@ export class InboxService {
     }
     const unstarted = await this.claimUnstarted(directory, cancel.target)
     if (unstarted !== undefined) {
-      const parsed = parseTask(cancel.target, unstarted, {
-        timeoutSec: this.options.config().defaultTimeoutSec,
-      })
+      const parsed = parseTask(cancel.target, unstarted)
       // A task that cannot be parsed is still one the upstream does not want;
       // reporting the parse failure would answer a question it stopped asking.
       const task: InboxTask = parsed.ok
         ? parsed.task
-        : { id: cancel.target, cwd: '', sessionId: '', mode: 'read-only', timeoutSec: 0, body: '' }
+        : { id: cancel.target, cwd: '', sessionId: '', mode: 'read-only', body: '' }
       const written = await this.publishCancelled(directory, task, cancel.reason)
       return {
         ...base,
@@ -769,7 +1067,7 @@ export class InboxService {
       // The claim is the ownership decision: whoever wins the rename runs it,
       // and a lost race looks exactly like a file that was never there.
       if (!await directory.claim(id)) return
-      const parsed = parseTask(id, source, { timeoutSec: this.options.config().defaultTimeoutSec })
+      const parsed = parseTask(id, source)
       if (!parsed.ok) {
         await this.publish(directory, {
           taskId: id,
@@ -880,6 +1178,7 @@ export class InboxService {
       abort: taskAbort,
       progress: new ProgressBuffer(started),
       cancelReason: undefined,
+      pendingApprovalId: undefined,
     }
     this.runningTasks.set(task.id, attempt)
     let outcome: DispatchOutcome
@@ -887,6 +1186,7 @@ export class InboxService {
       outcome = await dispatchTask(this.options.port, task, {
         signal: taskAbort.signal,
         onProgress: event => { attempt.progress.record(event) },
+        onApproval: request => this.requestApproval(attempt, request),
       })
     } catch (error: unknown) {
       const message = describe(error)
@@ -910,6 +1210,10 @@ export class InboxService {
       await directory.dropClaim(task.id)
       this.last = { id: task.id, status: outcome.status }
     } finally {
+      // A turn that ended while a permission was pending leaves no one to
+      // answer it; withdraw the request rather than leaving a control file the
+      // orchestrator would act on too late.
+      await this.settleAttemptApprovals(attempt)
       releaseAbort()
       // Released only once the result is on disk: a `task` query that arrives in
       // this window must see `running`, never `unknown`.
@@ -962,6 +1266,23 @@ export class InboxService {
         await directory.dropClaim(id)
       } catch (error: unknown) {
         this.options.logger.warn(`dsh-task-inbox: cannot recover interrupted task ${id}: ${describe(error)}`)
+      }
+    }
+    // A pending approval belongs to the turn that asked. The old process is
+    // gone, so nobody can honour a decision on it; leaving the file would make
+    // the orchestrator answer a request whose task no longer exists.
+    let approvals: string[]
+    try {
+      approvals = await directory.listApprovals()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list pending approvals: ${describe(error)}`)
+      return
+    }
+    for (const id of approvals) {
+      try {
+        await directory.dropApproval(id)
+      } catch (error: unknown) {
+        this.options.logger.warn(`dsh-task-inbox: cannot clear stale approval ${id}: ${describe(error)}`)
       }
     }
   }

@@ -14,7 +14,7 @@
 
 ## 协议纪律（上游也读这些）
 
-- **文件协议不是可配置项。** 文件名、frontmatter 键、原子写规则写在 `src/protocol.ts`，上游 agent 按它读；`Config` 只放部署选择（目录、超时、结果上限、扫描间隔）。
+- **文件协议不是可配置项。** 文件名、frontmatter 键、原子写规则写在 `src/protocol.ts`，上游 agent 按它读；`Config` 只放部署选择（目录、归档、结果上限、进展预算、扫描间隔）。
 - **`cwd` 必填且必须是绝对路径。** 它同时是路由键和沙箱边界：会话的 `workspace-write` 范围是创建时的 `header.cwd`，改 `working-directory` 不会移动这条边界，所以把任务派给 cwd 不匹配的会话必然写到一半失败。
 - **认领靠一次 rename**（`task-<id>.md` → `task-<id>.md.running`），这是跨进程唯一的互斥点。不要改成"读文件 + 内存标记"，那会让两个 DSH 进程同时跑一个任务。
 - **结果必须原子发布**：先写 `.tmp` 再 rename，rename 带 1~3 次短重试（Windows 上杀毒/索引器会短暂占用目标）。
@@ -43,9 +43,9 @@
 - **串行是设计，不是限制。** 一个对话不能同时跑两个回合；队列严格 FIFO 且拒绝重复 id。
 - **忙就拒绝，不排队。** 指名会话 `status === 'running'` 时立刻回 `error`：两个上游往同一会话塞指令会互相插队，回答无法归属。这是用户明确要的语义，不要改成"等它空闲再塞"。
 - **回合归属靠"订阅在投递之前"。** `session/event` 的监听必须在 `prompt()` 之前装上，然后取之后的第一个 `turn/start` 作为本次回合；事后读日志需要一条本插件不拥有的 durable cut。
-- **结算幂等。** 超时、取消、`turn/end` 三条路径都可能先到，`finish()` 只允许结算一次，并且要同时摘掉监听、定时器与 abort 回调。
+- **结算幂等。** 取消和 `turn/end` 两条路径都可能先到，`finish()` 只允许结算一次，并且要同时摘掉监听与 abort 回调。
 - **未知的 `TurnEndReason` 按 `error` 报**，不按 `done`：`TurnEndReasonMap` 是 merge-extensible 的，认不出的终止原因正是上游应该自己看一眼摘要的时候。
-- **每个任务都要有上限并观察取消。** `timeout_sec` 到点先 `agent.cancel({kind:'hook'})` 再回 `timeout`；插件卸载时用同一个 lifetime `AbortSignal` 取消在跑的回合。
+- **任务没有硬超时，是否中断由上游决定。** 回合只由 `turn/end` 或 `options.signal`（上游 `cancel`、插件停止 `plugin-stopped`）结束，插件不设任何按时间触发的取消；`timeout_sec` 已不是协议字段，旧上游发来按未知键忽略。客户端（`dsh-inbox.mjs`）的检查点到期只自动发一次 `task` 查询、把 `progress` 交回主 Agent 并以退出码 `3` 返回，绝不取消任务——继续 `wait` 还是 `cancel` 由主 Agent 判断。
 
 ## 宿主能力
 

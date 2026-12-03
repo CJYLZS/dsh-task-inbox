@@ -13,7 +13,7 @@ import type { InboxTask } from '../src/protocol.ts'
  * @returns a minimal parsed task.
  */
 function task(id: string): InboxTask {
-  return { id, cwd: '/work', sessionId: '', mode: 'read-only', timeoutSec: 60, body: 'do it' }
+  return { id, cwd: '/work', sessionId: '', mode: 'read-only', body: 'do it' }
 }
 
 test('tasks leave in the order they arrived', () => {

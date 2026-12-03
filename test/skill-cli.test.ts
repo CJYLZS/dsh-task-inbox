@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { closeSync, openSync } from 'node:fs'
 import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -28,7 +29,7 @@ const FAST_CONFIG: InboxConfig = {
   // 0 disables the plugin's own age-based archiving, so a test that reads a
   // result is the only thing that moves it.
   archiveAfterHours: 0,
-  defaultTimeoutSec: 30,
+  forwardApprovals: true,
   maxResultChars: 4000,
   maxProgressChars: 2000,
   sweepIntervalMs: 80,
@@ -77,32 +78,54 @@ interface CliOutput {
   readonly stderr: string
 }
 
-function runCli(
+/**
+ * Run the CLI as a child process, capturing its output through files.
+ *
+ * Files rather than pipes: a confined host can refuse to hand a child a named
+ * pipe, and a file descriptor works everywhere. The files are created in a
+ * scratch directory this suite removes at the end.
+ * @param args - arguments after the script path.
+ * @param stdinText - text to feed on stdin, or `undefined` for an empty stdin.
+ * @param extraEnv - environment values to add for this run.
+ * @returns the exit code and both output streams.
+ */
+async function runCli(
   args: readonly string[],
   stdinText?: string,
   extraEnv?: Record<string, string>,
 ): Promise<CliOutput> {
-  return new Promise((resolvePromise, reject) => {
+  const ioDir = await mkdtemp(join(tmpdir(), 'dsh-skill-cli-io-'))
+  created.push(ioDir)
+  const stdoutPath = join(ioDir, 'stdout.txt')
+  const stderrPath = join(ioDir, 'stderr.txt')
+  const stdinPath = join(ioDir, 'stdin.txt')
+  if (stdinText !== undefined) await writeFile(stdinPath, stdinText, 'utf8')
+  const outFd = openSync(stdoutPath, 'w')
+  const errFd = openSync(stderrPath, 'w')
+  const inFd = stdinText === undefined ? undefined : openSync(stdinPath, 'r')
+  try {
     // Tests must not inherit an archive setting from the machine running them.
     const env: Record<string, string | undefined> = { ...process.env }
     delete env.DSH_INBOX_ARCHIVE
-    const child = spawn(process.execPath, [CLI_PATH, ...args], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...env, ...extraEnv },
+    const code = await new Promise<number>((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [CLI_PATH, ...args], {
+        stdio: [inFd ?? 'ignore', outFd, errFd],
+        env: { ...env, ...extraEnv },
+        windowsHide: true,
+      })
+      child.on('error', reject)
+      child.on('close', value => { resolvePromise(value ?? -1) })
     })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.setEncoding('utf8')
-    child.stderr.setEncoding('utf8')
-    child.stdout.on('data', chunk => { stdout += chunk })
-    child.stderr.on('data', chunk => { stderr += chunk })
-    child.on('error', reject)
-    child.on('close', code => {
-      resolvePromise({ code: code ?? -1, stdout, stderr })
-    })
-    if (stdinText !== undefined) child.stdin.write(stdinText)
-    child.stdin.end()
-  })
+    const [stdout, stderr] = await Promise.all([
+      readFile(stdoutPath, 'utf8'),
+      readFile(stderrPath, 'utf8'),
+    ])
+    return { code, stdout, stderr }
+  } finally {
+    closeSync(outFd)
+    closeSync(errFd)
+    if (inFd !== undefined) closeSync(inFd)
+  }
 }
 
 async function makeInbox(): Promise<string> {
@@ -119,6 +142,25 @@ interface CancelRequest {
   readonly target: string
 }
 
+/** One `query-<id>.md` the fake worker picked up. */
+interface QueryRequest {
+  readonly name: string
+  readonly content: string
+  readonly queryId: string
+  readonly kind: string
+  readonly target: string
+}
+
+/** One `approval-decision-<id>.md` the fake worker picked up. */
+interface ApprovalDecisionRequest {
+  readonly name: string
+  readonly content: string
+  readonly approvalId: string
+  readonly decision: string
+  readonly taskId: string
+  readonly reason: string
+}
+
 /**
  * A worker-side stand-in that answers the CLI from the inbox directory only.
  *
@@ -128,8 +170,23 @@ interface CancelRequest {
 interface FakeWorker {
   /** Cancel requests seen so far, in arrival order. */
   readonly requests: CancelRequest[]
+  /** Query requests seen so far, in arrival order. */
+  readonly queries: QueryRequest[]
+  /** Approval decisions seen so far, in arrival order. */
+  readonly decisions: ApprovalDecisionRequest[]
+  /** Whether a task file is answered with a finished result (default `true`). */
+  answerTasks: boolean
+  /** Called when a task file appears, before `answerTasks` decides its reply. */
+  onTask?: (taskId: string) => void | Promise<void>
   /** Build the ack for one request; returning undefined leaves it unacked. */
   onCancel?: (request: CancelRequest) => string | undefined
+  /** Build the answer for one query; returning undefined uses the built-in reply. */
+  onQuery?: (request: QueryRequest) => string | undefined
+  /**
+   * Build the receipt for one decision. `undefined` uses the built-in receipt,
+   * and `null` leaves it unacknowledged on purpose.
+   */
+  onDecision?: (request: ApprovalDecisionRequest) => string | null | undefined
   stop(): Promise<void>
 }
 
@@ -183,20 +240,118 @@ function cancelAck(options: {
   return lines.join('\n')
 }
 
+/** Build the answer document a worker writes for one `task` query. */
+function taskAnswer(options: {
+  readonly queryId: string
+  readonly target: string
+  readonly state: string
+  readonly result?: Record<string, unknown> | null
+  readonly body?: string
+  readonly progress?: Record<string, unknown> | null
+}): string {
+  const payload: Record<string, unknown> = {
+    state: options.state,
+    result: options.result ?? null,
+    body: options.body ?? '',
+  }
+  if (options.progress !== undefined && options.progress !== null) payload.progress = options.progress
+  return [
+    '---',
+    'ok: "true"',
+    'kind: "task"',
+    `query_id: ${JSON.stringify(options.queryId)}`,
+    `target: ${JSON.stringify(options.target)}`,
+    'worst_case_ms: 200',
+    '---',
+    '',
+    JSON.stringify(payload),
+    '',
+  ].join('\n')
+}
+
 /** Count entries of one inbox subdirectory whose name starts with `prefix`. */
 async function countFiles(dir: string, prefix: string): Promise<number> {
   const names = await readdir(dir).catch(() => [] as string[])
   return names.filter(name => name.startsWith(prefix)).length
 }
 
+/**
+ * Build one pending-approval file, as the plugin writes it.
+ *
+ * The body is the payload the CLI parses; the frontmatter repeats the identity
+ * so a test can read either side.
+ */
+function approvalRequestContent(options: {
+  readonly approvalId: string
+  readonly taskId: string
+  readonly toolName?: string
+  readonly callId?: string
+  readonly reason?: string
+  readonly displayReason?: string
+  readonly toolArguments?: string
+  readonly progress?: Record<string, unknown>
+}): string {
+  const body = {
+    approval_id: options.approvalId,
+    task_id: options.taskId,
+    session_id: 'session-fake-1',
+    tool_name: options.toolName ?? 'run_command',
+    call_id: options.callId ?? null,
+    reason: options.reason ?? null,
+    display_reason: options.displayReason ?? null,
+    tool_arguments: options.toolArguments ?? null,
+    progress: options.progress ?? null,
+  }
+  return [
+    '---',
+    `approval_id: ${JSON.stringify(options.approvalId)}`,
+    `task_id: ${JSON.stringify(options.taskId)}`,
+    'session_id: "session-fake-1"',
+    `tool_name: ${JSON.stringify(options.toolName ?? 'run_command')}`,
+    ...(options.callId === undefined ? [] : [`call_id: ${JSON.stringify(options.callId)}`]),
+    ...(options.reason === undefined ? [] : [`reason: ${JSON.stringify(options.reason)}`]),
+    '---',
+    '',
+    JSON.stringify(body, null, 2),
+    '',
+  ].join('\n')
+}
+
+/** Build one approval receipt, as the plugin writes it. */
+function approvalAck(options: {
+  readonly approvalId: string
+  readonly taskId: string
+  readonly ok: boolean
+  readonly outcome: string
+  readonly error?: string
+  readonly worstCaseMs?: number
+}): string {
+  return [
+    '---',
+    `approval_id: ${JSON.stringify(options.approvalId)}`,
+    `task_id: ${JSON.stringify(options.taskId)}`,
+    `ok: ${JSON.stringify(options.ok ? 'true' : 'false')}`,
+    `outcome: ${JSON.stringify(options.outcome)}`,
+    `worst_case_ms: ${String(options.worstCaseMs ?? 200)}`,
+    ...(options.error === undefined ? [] : [`error: ${JSON.stringify(options.error)}`]),
+    '---',
+    '',
+  ].join('\n')
+}
+
 async function startFakeWorker(dir: string): Promise<FakeWorker> {
   const requests: CancelRequest[] = []
+  const queries: QueryRequest[] = []
+  const decisions: ApprovalDecisionRequest[] = []
   const handled = new Set<string>()
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
   const worker: FakeWorker = {
     requests,
+    queries,
+    decisions,
+    answerTasks: true,
     async stop() {
       stopped = true
       if (timer !== undefined) clearTimeout(timer)
@@ -247,6 +402,29 @@ async function startFakeWorker(dir: string): Promise<FakeWorker> {
     }
   }
 
+  const readDecision = async (name: string): Promise<ApprovalDecisionRequest> => {
+    const content = await readFile(join(dir, name), 'utf8')
+    return {
+      name,
+      content,
+      approvalId: readQuoted(content, 'approval_id'),
+      decision: readQuoted(content, 'decision'),
+      taskId: readField(content, 'task_id') === undefined ? '' : readQuoted(content, 'task_id'),
+      reason: readField(content, 'reason') === undefined ? '' : readQuoted(content, 'reason'),
+    }
+  }
+
+  const readQuery = async (name: string): Promise<QueryRequest> => {
+    const content = await readFile(join(dir, name), 'utf8')
+    return {
+      name,
+      content,
+      queryId: name.slice('query-'.length, -'.md'.length),
+      kind: readField(content, 'kind') === undefined ? '' : readQuoted(content, 'kind'),
+      target: readField(content, 'target') === undefined ? '' : readQuoted(content, 'target'),
+    }
+  }
+
   const tick = async (): Promise<void> => {
     if (stopped) return
     let names: string[] = []
@@ -258,12 +436,36 @@ async function startFakeWorker(dir: string): Promise<FakeWorker> {
     for (const name of names) {
       if (handled.has(name) || !name.endsWith('.md')) continue
       if (name.includes('.tmp') || name.endsWith('.running')) continue
-      if (name.startsWith('cancel-ack-')) continue
+      if (name.startsWith('cancel-ack-') || name.startsWith('approval-ack-')) continue
+      if (name.startsWith('approval-decision-')) {
+        handled.add(name)
+        const request = await readDecision(name)
+        decisions.push(request)
+        const custom = worker.onDecision?.(request)
+        if (custom === null) continue
+        const ack = custom ?? approvalAck({
+          approvalId: request.approvalId,
+          taskId: request.taskId,
+          ok: true,
+          outcome: request.decision === 'allow' ? 'allowed' : 'rejected',
+        })
+        await publish(dir, `approval-ack-${request.approvalId}.md`, ack)
+        continue
+      }
+      // A pending approval is the plugin's own file; this fake worker has
+      // nothing to do with it.
+      if (name.startsWith('approval-')) continue
       handled.add(name)
       if (name.startsWith('query-')) {
-        await answerQuery(name)
+        const request = await readQuery(name)
+        queries.push(request)
+        const answer = worker.onQuery?.(request)
+        if (answer === undefined) await answerQuery(name)
+        else await publish(dir, `answer-${request.queryId}.md`, answer)
       } else if (name.startsWith('task-')) {
-        await answerTask(name)
+        const taskId = readQuoted(await readFile(join(dir, name), 'utf8'), 'task_id')
+        await worker.onTask?.(taskId)
+        if (worker.answerTasks) await answerTask(name)
       } else if (name.startsWith('cancel-')) {
         const request = await readCancel(name)
         requests.push(request)
@@ -481,6 +683,262 @@ test('dispatch aborts before writing a task file when the liveness probe fails',
   assert.equal(res.code, 2)
   const files = await readdir(dir)
   assert.equal(files.some(name => name.startsWith('task-')), false)
+})
+
+test('a checkpoint reports progress instead of killing the task, and exits 3', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.answerTasks = false
+  worker.onQuery = request => request.kind === 'task'
+    ? taskAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      state: 'running',
+      progress: {
+        session_id: 'session-cli-1',
+        elapsed_sec: 12,
+        last_activity_sec_ago: 3,
+        tool_calls: 4,
+        last_tool: 'run_command',
+        window_sec: 1,
+        omitted_entries: 0,
+        recent: [{ at_sec: 10, text: 'Running the auth tests.' }],
+      },
+    })
+    : undefined
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'checkpoint-1',
+      '--body', 'Long test-fix loop.',
+      '--checkpoint', '0.5',
+      '--probe-ms', '1000',
+    ])
+    assert.equal(res.code, 3, res.stderr)
+    assert.match(res.stdout, /checkpoint: waited 0\.5s for result-checkpoint-1\.md/u)
+    assert.match(res.stdout, /still running/u)
+    assert.match(res.stdout, /NOT interrupted/u)
+    assert.match(res.stdout, /tool_calls: 4 \(last: run_command\)/u)
+    assert.match(res.stdout, /Running the auth tests\./u)
+    assert.match(res.stdout, /wait checkpoint-1/u)
+    assert.match(res.stdout, /cancel checkpoint-1 --reason/u)
+
+    // No hard timeout was written, and the task was left for the worker.
+    const written = await readFile(join(dir, 'task-checkpoint-1.md'), 'utf8')
+    assert.equal(written.includes('timeout_sec'), false)
+    assert.equal(await countFiles(dir, 'result-'), 0)
+    assert.equal(await countFiles(dir, 'cancel-'), 0)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('the checkpoint JSON carries the state and progress, and --wait-sec is its alias', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.answerTasks = false
+  worker.onQuery = request => request.kind === 'task'
+    ? taskAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      state: 'queued',
+      progress: { session_id: null, elapsed_sec: 2, last_activity_sec_ago: 1, tool_calls: 0, last_tool: null, window_sec: 1, omitted_entries: 0, recent: [] },
+    })
+    : undefined
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'checkpoint-2',
+      '--body', 'Still queued.',
+      '--wait-sec', '0.5',
+      '--probe-ms', '1000',
+      '--json',
+    ])
+    assert.equal(res.code, 3, res.stderr)
+    const parsed = JSON.parse(res.stdout) as {
+      ok: boolean
+      checkpoint: boolean
+      stage: string
+      taskId: string
+      checkpointSec: number
+      state: string
+      progress: { tool_calls: number }
+      queryId: string
+    }
+    assert.equal(parsed.ok, false)
+    assert.equal(parsed.checkpoint, true)
+    assert.equal(parsed.stage, 'checkpoint')
+    assert.equal(parsed.taskId, 'checkpoint-2')
+    assert.equal(parsed.checkpointSec, 0.5)
+    assert.equal(parsed.state, 'queued')
+    assert.equal(parsed.progress.tool_calls, 0)
+    assert.match(parsed.queryId, /^q-/u)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('a task that finishes at the checkpoint returns its result without another wait', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.answerTasks = false
+  worker.onQuery = request => request.kind === 'task'
+    ? taskAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      state: 'finished',
+      result: {
+        status: 'done',
+        session_id: 'session-race',
+        cwd: dir,
+        duration_sec: 90,
+        error: null,
+      },
+      body: 'Race summary: finished just in time.',
+    })
+    : undefined
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'checkpoint-3',
+      '--body', 'Finish during the checkpoint.',
+      '--checkpoint', '0.5',
+      '--probe-ms', '1000',
+      '--json',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    const parsed = JSON.parse(res.stdout) as {
+      status: string
+      sessionId: string
+      cwd: string
+      durationSec: number
+      body: string
+    }
+    assert.equal(parsed.status, 'done')
+    assert.equal(parsed.sessionId, 'session-race')
+    assert.equal(parsed.cwd, dir)
+    assert.equal(parsed.durationSec, 90)
+    assert.equal(parsed.body, 'Race summary: finished just in time.')
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('wait blocks for a dispatched task and reports done or error', async () => {
+  const dir = await makeInbox()
+  const port = new FakePort()
+  const service = new InboxService({
+    port,
+    config: () => FAST_CONFIG,
+    logger: { warn: () => {} },
+  })
+  await service.start(dir)
+  try {
+    const dispatched = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'wait-done-1',
+      '--body', 'Finish it.',
+      '--no-wait',
+      '--json',
+    ])
+    assert.equal(dispatched.code, 0, dispatched.stderr)
+
+    const done = await runCli(['wait', 'wait-done-1', '--dir', dir, '--checkpoint', '5', '--probe-ms', '1000'])
+    assert.equal(done.code, 0, done.stderr)
+    assert.match(done.stdout, /^status: done$/mu)
+    assert.match(done.stdout, /Summary: all checks passed\./u)
+
+    port.outcome = {
+      kind: 'settled',
+      text: 'It broke.',
+      reason: { kind: 'error', error: { message: 'provider exploded', code: 'UNKNOWN' } },
+    }
+    const failedDispatch = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'wait-fail-1',
+      '--body', 'Fail it.',
+      '--no-wait',
+      '--json',
+    ])
+    assert.equal(failedDispatch.code, 0, failedDispatch.stderr)
+
+    const failed = await runCli(['wait', 'wait-fail-1', '--dir', dir, '--checkpoint', '5', '--probe-ms', '1000'])
+    assert.equal(failed.code, 1, failed.stderr)
+    assert.match(failed.stdout, /^status: error$/mu)
+    assert.match(failed.stdout, /error: provider exploded/u)
+  } finally {
+    await service.stop()
+  }
+})
+
+test('wait expires into a checkpoint report and leaves the turn running', async () => {
+  const dir = await makeInbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.emits.push(
+    { kind: 'text', at: Date.now(), text: 'Still working through the tests.' },
+    { kind: 'tool', at: Date.now(), name: 'read' },
+  )
+  const service = new InboxService({
+    port,
+    config: () => FAST_CONFIG,
+    logger: { warn: () => {} },
+  })
+  await service.start(dir)
+  try {
+    const dispatched = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'wait-live-1',
+      '--body', 'Take your time.',
+      '--no-wait',
+      '--json',
+    ])
+    assert.equal(dispatched.code, 0, dispatched.stderr)
+    const deadline = Date.now() + 3000
+    while (port.prompts.length === 0) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for the task to be admitted')
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+
+    const expired = await runCli(['wait', 'wait-live-1', '--dir', dir, '--checkpoint', '0.5', '--probe-ms', '1500'])
+    assert.equal(expired.code, 3, expired.stderr)
+    assert.match(expired.stdout, /still running/u)
+    assert.match(expired.stdout, /tool_calls: 1 \(last: read\)/u)
+    assert.match(expired.stdout, /Still working through the tests\./u)
+    // The turn is untouched: the checkpoint never asks for a cancel.
+    assert.equal(port.prompts.length, 1)
+  } finally {
+    held.resolve({ kind: 'settled', text: 'Finished after all.', reason: { kind: 'completed' } })
+    await service.stop()
+  }
+})
+
+test('passing both checkpoint spellings is refused before a task is written', async () => {
+  const dir = await makeInbox()
+  const res = await runCli([
+    'dispatch',
+    '--dir', dir,
+    '--cwd', dir,
+    '--checkpoint', '5',
+    '--wait-sec', '5',
+    '--body', 'Ambiguous.',
+  ])
+  assert.equal(res.code, 2)
+  assert.match(res.stderr, /same option/u)
+  assert.equal((await readdir(dir)).some(name => name.startsWith('task-')), false)
 })
 
 test('cancel writes a quoted request, with the reason line only when given', async () => {
@@ -805,6 +1263,280 @@ test('task --limit and --window-sec narrow the progress block the plugin answers
     held.resolve({ kind: 'settled', text: 'Found it.', reason: { kind: 'completed' } })
     await service.stop()
   }
+})
+
+/** One complete progress snapshot, as an approval request embeds it. */
+function approvalProgress(): Record<string, unknown> {
+  return {
+    session_id: 'session-fake-1',
+    elapsed_sec: 12,
+    last_activity_sec_ago: 3,
+    tool_calls: 4,
+    last_tool: 'run_command',
+    window_sec: 0,
+    omitted_entries: 0,
+    recent: [{ at_sec: 10, text: 'Applying the migration.' }],
+  }
+}
+
+/** One result file a fake worker publishes. */
+function resultContent(taskId: string, status: 'done' | 'error', body: string, error?: string): string {
+  return [
+    '---',
+    `task_id: ${JSON.stringify(taskId)}`,
+    `status: ${JSON.stringify(status)}`,
+    'session_id: "session-fake-1"',
+    `cwd: "d:/code/p"`,
+    'duration_sec: 2',
+    ...(error === undefined ? [] : [`error: ${JSON.stringify(error)}`]),
+    '---',
+    '',
+    body,
+    '',
+  ].join('\n')
+}
+
+test('dispatch wakes on a pending approval with its progress and exits 4', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.answerTasks = false
+  worker.onTask = async (taskId) => {
+    await publish(dir, `approval-${taskId}-abcdef.md`, approvalRequestContent({
+      approvalId: `${taskId}-abcdef`,
+      taskId,
+      toolName: 'run_command',
+      callId: 'call-7',
+      reason: 'writes outside the workspace',
+      displayReason: 'Write outside the workspace',
+      toolArguments: '{"command":"npm run migrate"}',
+      progress: approvalProgress(),
+    }))
+  }
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'approval-e2e',
+      '--body', 'Run the migration.',
+      '--checkpoint', '5',
+    ])
+    assert.equal(res.code, 4, res.stderr)
+    assert.match(res.stdout, /approval required: approval-e2e-abcdef/u)
+    assert.match(res.stdout, /tool_name: run_command/u)
+    assert.match(res.stdout, /call_id: call-7/u)
+    assert.match(res.stdout, /reason: writes outside the workspace/u)
+    assert.match(res.stdout, /tool_arguments:\n\{"command":"npm run migrate"\}/u)
+    assert.match(res.stdout, /progress: 12s elapsed, last sign of life 3s ago/u)
+    assert.match(res.stdout, /tool_calls: 4 \(last: run_command\)/u)
+    assert.match(res.stdout, /Applying the migration\./u)
+    assert.match(res.stdout, /approve approval-e2e-abcdef --wait --checkpoint 5/u)
+    assert.match(res.stdout, /reject approval-e2e-abcdef --wait --checkpoint 5/u)
+    assert.match(res.stdout, /cancel approval-e2e --reason/u)
+    // The request stays in place: the plugin withdraws it when the decision
+    // arrives, not when a client merely reads it.
+    assert.equal(await countFiles(dir, 'approval-decision-'), 0)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('wait reports a pending approval as JSON with the embedded progress and exits 4', async () => {
+  const dir = await makeInbox()
+  await publish(dir, 'approval-wait-approval-abcdef.md', approvalRequestContent({
+    approvalId: 'wait-approval-abcdef',
+    taskId: 'wait-approval',
+    reason: 'run_command needs a decision',
+    progress: approvalProgress(),
+  }))
+
+  const res = await runCli(['wait', 'wait-approval', '--dir', dir, '--json'])
+  assert.equal(res.code, 4, res.stderr)
+  const parsed = JSON.parse(res.stdout) as {
+    ok: boolean
+    approvalRequired: boolean
+    stage: string
+    taskId: string
+    approvalId: string
+    approval: { toolName: string; reason: string }
+    progress: { tool_calls: number; recent: { text: string }[] }
+  }
+  assert.equal(parsed.ok, false)
+  assert.equal(parsed.approvalRequired, true)
+  assert.equal(parsed.stage, 'approval')
+  assert.equal(parsed.taskId, 'wait-approval')
+  assert.equal(parsed.approvalId, 'wait-approval-abcdef')
+  assert.equal(parsed.approval.toolName, 'run_command')
+  assert.equal(parsed.approval.reason, 'run_command needs a decision')
+  assert.equal(parsed.progress.tool_calls, 4)
+  assert.deepEqual(parsed.progress.recent.map(sample => sample.text), ['Applying the migration.'])
+})
+
+test('approve --wait applies the decision and goes straight back to waiting for the task', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'approval-resume-1-abcdef.md', approvalRequestContent({
+    approvalId: 'resume-1-abcdef',
+    taskId: 'resume-1',
+    progress: approvalProgress(),
+  }))
+  worker.onDecision = (request) => {
+    setTimeout(() => {
+      void publish(dir, 'result-resume-1.md', resultContent('resume-1', 'done', 'Migration applied and tests pass.'))
+    }, 80)
+    return approvalAck({
+      approvalId: request.approvalId,
+      taskId: request.taskId,
+      ok: true,
+      outcome: 'allowed',
+    })
+  }
+  try {
+    const res = await runCli([
+      'approve', 'resume-1-abcdef',
+      '--dir', dir,
+      '--wait',
+      '--checkpoint', '5',
+      '--json',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    const parsed = JSON.parse(res.stdout) as { status: string; body: string; taskId: string }
+    assert.equal(parsed.status, 'done')
+    assert.equal(parsed.taskId, 'resume-1')
+    assert.equal(parsed.body, 'Migration applied and tests pass.')
+
+    assert.equal(worker.decisions.length, 1)
+    const decision = worker.decisions[0]
+    assert.ok(decision)
+    assert.equal(decision.decision, 'allow')
+    assert.equal(readQuoted(decision.content, 'approval_id'), 'resume-1-abcdef')
+    assert.equal(readQuoted(decision.content, 'task_id'), 'resume-1')
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('reject --wait denies the operation and still waits for the task', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'approval-resume-2-abcdef.md', approvalRequestContent({
+    approvalId: 'resume-2-abcdef',
+    taskId: 'resume-2',
+  }))
+  worker.onDecision = (request) => {
+    setTimeout(() => {
+      void publish(dir, 'result-resume-2.md', resultContent(
+        'resume-2',
+        'error',
+        'The write was denied, so the migration could not run.',
+        'permission rejected',
+      ))
+    }, 80)
+    return approvalAck({
+      approvalId: request.approvalId,
+      taskId: request.taskId,
+      ok: true,
+      outcome: 'rejected',
+    })
+  }
+  try {
+    const res = await runCli([
+      'reject', 'resume-2-abcdef',
+      '--dir', dir,
+      '--reason', 'out of scope',
+      '--wait',
+      '--checkpoint', '5',
+    ])
+    assert.equal(res.code, 1, res.stderr)
+    assert.match(res.stdout, /approval rejected for task resume-2; continuing to wait/u)
+    assert.match(res.stdout, /^status: error$/mu)
+    assert.match(res.stdout, /error: permission rejected/u)
+    assert.equal(worker.decisions[0]?.decision, 'reject')
+    assert.equal(worker.decisions[0]?.reason, 'out of scope')
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('approve without --wait prints the receipt and exits 0', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'approval-solo-1-abcdef.md', approvalRequestContent({
+    approvalId: 'solo-1-abcdef',
+    taskId: 'solo-1',
+  }))
+  try {
+    const res = await runCli(['approve', 'solo-1-abcdef', '--dir', dir, '--timeout', '5', '--json'])
+    assert.equal(res.code, 0, res.stderr)
+    const parsed = JSON.parse(res.stdout) as { ok: boolean; outcome: string; taskId: string; decision: string }
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.outcome, 'allowed')
+    assert.equal(parsed.taskId, 'solo-1')
+    assert.equal(parsed.decision, 'allow')
+    // No follow-up wait was requested, so no result was ever awaited.
+    assert.equal(await countFiles(dir, 'result-'), 0)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('an expired receipt is printed and never enters the follow-up wait', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'approval-expired-1-abcdef.md', approvalRequestContent({
+    approvalId: 'expired-1-abcdef',
+    taskId: 'expired-1',
+  }))
+  worker.onDecision = request => approvalAck({
+    approvalId: request.approvalId,
+    taskId: request.taskId,
+    ok: false,
+    outcome: 'expired',
+    error: 'this approval is no longer pending',
+  })
+  try {
+    const res = await runCli([
+      'approve', 'expired-1-abcdef',
+      '--dir', dir,
+      '--wait',
+      '--timeout', '5',
+      '--json',
+    ])
+    assert.equal(res.code, 1, res.stderr)
+    const parsed = JSON.parse(res.stdout) as { ok: boolean; outcome: string; error: string }
+    assert.equal(parsed.ok, false)
+    assert.equal(parsed.outcome, 'expired')
+    assert.match(parsed.error, /no longer pending/u)
+    assert.equal(await countFiles(dir, 'result-'), 0)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('approve exits 3 when the receipt never arrives', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'approval-silent-1-abcdef.md', approvalRequestContent({
+    approvalId: 'silent-1-abcdef',
+    taskId: 'silent-1',
+  }))
+  worker.onDecision = () => null
+  try {
+    const res = await runCli(['approve', 'silent-1-abcdef', '--dir', dir, '--timeout', '0.3'])
+    assert.equal(res.code, 3)
+    assert.match(res.stderr, /Timed out waiting 0\.3s for approval-ack-silent-1-abcdef\.md/u)
+    assert.equal(worker.decisions.length, 1, 'the decision was written before the wait')
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('approve refuses a reserved approval id before probing or writing anything', async () => {
+  const dir = await makeInbox()
+  const res = await runCli(['approve', 'decision-foo', '--dir', dir, '--probe-ms', '150'])
+  assert.equal(res.code, 2)
+  assert.match(res.stderr, /valid <approval-id>/u)
+  assert.equal(await countFiles(dir, 'approval-decision-'), 0)
 })
 
 test('the task query writes its progress parameters verbatim and refuses a zero limit', async () => {

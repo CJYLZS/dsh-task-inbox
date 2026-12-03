@@ -70,13 +70,19 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs status
 node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
   --cwd "/abs/path/to/repo" \
   --mode read-only \
+  --checkpoint 300 \
   --body "梳理 auth token 刷新流程并汇报关键文件路径。"
+node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id>
 node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id>
 ```
 
 `dsh-inbox.mjs` 按 `--dir` > `$DSH_INBOX_DIR` > `$DSH_HOME/inbox` > `~/.dsh/inbox` 解析收件箱目录。
 `dispatch` 默认先做一次 `status` 探活，未监听时立即失败（退出码 `2`）；退出码 `0` 表示任务
-`done`，`1` 表示 Worker 返回 `error` 或 `timeout`。
+`done`，`1` 表示 Worker 返回 `error`。
+
+任务没有硬超时。`--checkpoint <sec>`（默认 300，`--wait-sec` 是它的别名）是 `dispatch` 与
+`wait` 阻塞多久之后向 Worker 索要这个窗口内进展的时长。到期时命令打印进展并以退出码 `3`
+返回，**不会**动任务本身；继续等待还是中断纠偏，由上游 Agent 自己决定。
 
 ## 文件契约
 
@@ -88,7 +94,6 @@ task_id: "20261201-152001"
 cwd: "d:/code/my-project"
 session_id: ""
 mode: "edit"
-timeout_sec: 300
 ---
 
 请检查 src/auth/ 下的并发刷新逻辑，定位重复刷新原因并修复，最后跑 auth 单测。
@@ -101,7 +106,10 @@ timeout_sec: 300
 | `cwd` | **是** | 绝对路径，工作发生的目录。 |
 | `session_id` | 否 | 空：在该目录新开对话；有值：接着这个对话干。 |
 | `mode` | 否 | `read-only`（默认）、`edit` 或 `full-access`。它既是给模型的指令，也会设置会话的沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）。 |
-| `timeout_sec` | 否 | 本任务墙钟；`0` 或缺省用 `defaultTimeoutSec`。 |
+
+任务没有超时字段。旧上游仍可能发来的 `timeout_sec` 会像其他未知键一样被忽略：回合跑到自己
+结束，或被一条 `cancel` 请求叫停为止。"这个长回合还值不值得等"由上游 Agent 根据 `task` 查询
+返回的进展决定。
 
 写入必须原子：先写 `task-<id>.tmp.md`，写完再重命名为 `task-<id>.md`。插件忽略任何含
 `.tmp.` 的文件名。
@@ -121,7 +129,7 @@ duration_sec: 42
 改动 `src/auth/refresh.ts`。`npm test auth` 12/12 通过。
 ```
 
-`status` 为 `done`、`error`、`timeout`；后两者带 `error` 字段说明原因。`session_id` 是实际
+`status` 为 `done` 或 `error`；`error` 结果额外带 `error` 字段说明原因。`session_id` 是实际
 执行任务的对话——把它写进下一个任务就能接着同一个对话干，Worker 的上下文因此保持热的。
 
 ### 查询文件（上游写）
@@ -297,7 +305,11 @@ worst_case_ms: 1150
   半改完的树上重跑 edit 任务，比要求上游重新派单更糟。
 - **取消不排在任务后面。** 它在同一次扫描收新任务之前就被处理，所以不会出现"取消已经读到了，
   它指名的任务却还是开跑了"。
-- **被取消的回合也是正常结果。** 停一个正在跑的任务走的是和超时相同的路径，所以结果是
+- **任务没有硬超时。** 回合跑到自己结束，或被一条取消请求叫停为止；插件侧的计时器只能靠猜，
+  猜错就会杀掉一个健康的长任务。要不要继续等，是上游 Agent 根据 `task` 查询返回的进展做的判断。
+  自带客户端把这件事变成零 token 的动作：检查点（`--checkpoint`，默认 300 秒）到期时打印进展
+  并以退出码 `3` 返回，任务本身原样不动。
+- **被取消的回合也是正常结果。** 停一个正在跑的任务会中止它的回合，所以结果是
   `status: "error"` + `error: "cancelled"`，附上该回合已经产出的摘要；它已经改动过的文件保持
   原样，不会回滚。请求里的 `reason` 会以 `Reason:` 一行重复写在正文里——还没开跑就被取消的任务
   同样如此。
@@ -312,7 +324,6 @@ worst_case_ms: 1150
         inboxDir: ''            # 绝对路径；空 = 没指定目录
         autoWatch: false        # true = 加载时直接监听默认收件箱
         archiveAfterHours: 0    # > 0 = 过期的成品文件移进 archive/YYYY-MM/
-        defaultTimeoutSec: 300
         maxResultChars: 20000   # 结果文件里保留的模型输出上限
         maxProgressChars: 2000  # task 查询用于实时进度的字符预算
         sweepIntervalMs: 1000   # 兜底扫描间隔；fs.watch 是快路径

@@ -43,11 +43,19 @@ import { createSessionPort } from './session-port.ts'
 export { Config, defaultInboxDir, plainConfig, startupInboxDir } from './config.ts'
 export type { InboxConfig, InboxConfigInput } from './config.ts'
 export {
+  APPROVAL_ACK_PREFIX,
+  APPROVAL_DECISION_PREFIX,
+  APPROVAL_PREFIX,
   ARCHIVE_DIR_NAME,
+  RESERVED_APPROVAL_ID_PREFIXES,
   answerFileName,
+  approvalAckFileName,
+  approvalDecisionFileName,
+  approvalFileName,
   cancelAckFileName,
   cancelFileName,
   formatResult,
+  isApprovalId,
   isFileId,
   parseResult,
   parseTask,
@@ -65,6 +73,25 @@ export type {
 export { formatAnswer, parseQuery } from './query.ts'
 export { CANCEL_OUTCOMES, formatCancelAck, parseCancel } from './cancel.ts'
 export type { CancelAck, CancelOutcome, InboxCancel } from './cancel.ts'
+export {
+  APPROVAL_ACK_OUTCOMES,
+  APPROVAL_DECISIONS,
+  formatApprovalAck,
+  formatApprovalDecision,
+  formatApprovalRequest,
+  makeApprovalId,
+  parseApprovalDecision,
+  parseApprovalRequest,
+} from './approval.ts'
+export type {
+  ApprovalAck,
+  ApprovalAckOutcome,
+  ApprovalDecision,
+  ApprovalDecisionParseResult,
+  ApprovalRequestParseResult,
+  InboxApprovalDecision,
+  InboxApprovalRequest,
+} from './approval.ts'
 export type {
   InboxAnswer,
   InboxQuery,
@@ -81,11 +108,11 @@ export {
   PROGRESS_MAX_LIMIT,
   ProgressBuffer,
 } from './progress.ts'
-export type { ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
+export type { PendingApprovalSummary, ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
 export { answerBoundMs } from './inbox-service.ts'
 export type { InboxStatus } from './inbox-service.ts'
 export { composePrompt, dispatchTask } from './dispatch.ts'
-export type { DispatchOutcome, SessionPort } from './dispatch.ts'
+export type { ApprovalAnswer, ApprovalRequestInfo, DispatchOutcome, SessionPort } from './dispatch.ts'
 
 /** Plugin identity in cordis diagnostics. */
 export const name = 'task-inbox'

@@ -22,7 +22,7 @@ import type { InboxTask } from '../src/protocol.ts'
 /** A port that records what the dispatcher asked of it. */
 class FakePort implements SessionPort {
   readonly created: string[] = []
-  readonly prompts: { sessionId: string; prompt: string; timeoutMs: number; mode: string }[] = []
+  readonly prompts: { sessionId: string; prompt: string; mode: string }[] = []
   readonly statuses = new Map<string, SessionStatus>()
   outcome: RunOutcome = { kind: 'settled', text: 'finished', reason: { kind: 'completed' } }
 
@@ -46,11 +46,11 @@ class FakePort implements SessionPort {
   /**
    * @param sessionId - session prompted.
    * @param prompt - model-visible text.
-   * @param options - wall clock, cancellation, and the progress sink.
+   * @param options - sandbox mode, cancellation, and the progress sink.
    * @returns the outcome this fake was told to report.
    */
   async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
-    this.prompts.push({ sessionId, prompt, timeoutMs: options.timeoutMs, mode: options.mode })
+    this.prompts.push({ sessionId, prompt, mode: options.mode })
     options.onProgress({ kind: 'tool', at: 0, name: 'read' })
     return this.outcome
   }
@@ -67,7 +67,6 @@ function task(overrides: Partial<InboxTask> = {}): InboxTask {
     cwd: 'd:/code/project',
     sessionId: '',
     mode: 'edit',
-    timeoutSec: 60,
     body: 'Fix the race.',
     ...overrides,
   }
@@ -128,12 +127,6 @@ test('a cold named conversation is handed to the host to resume', async () => {
   assert.deepEqual(port.created, [])
   assert.equal(port.prompts[0]?.sessionId, 'session-cold')
   assert.equal(outcome.status, 'done')
-})
-
-test('the task timeout is what the port is given, in milliseconds', async () => {
-  const port = new FakePort()
-  await dispatch(port, task({ timeoutSec: 42 }))
-  assert.equal(port.prompts[0]?.timeoutMs, 42_000)
 })
 
 test('the task mode is handed to the port, which applies it to the session sandbox', async () => {
@@ -198,13 +191,6 @@ test('an unrecognized ending is reported instead of assumed successful', () => {
   assert.equal(outcome.status, 'error')
   assert.match(outcome.error ?? '', /does not recognize/u)
   assert.equal(outcome.body, 'text')
-})
-
-test('a timeout says so, and says the conversation may hold unfinished work', () => {
-  const outcome = interpret('session-a', { kind: 'timeout' })
-  assert.equal(outcome.status, 'timeout')
-  assert.match(outcome.body, /exceeded its time limit/u)
-  assert.match(outcome.body, /inspect it/u)
 })
 
 test('the plugin stopping is an error, not a result', () => {
