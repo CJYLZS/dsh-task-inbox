@@ -38,6 +38,7 @@ import {
   type SessionPort,
   type SessionStatus,
 } from './dispatch.ts'
+import type { TaskMode } from './protocol.ts'
 import { joinParagraphs } from './text.ts'
 
 /** Failure text for a composition that mounts no session controller. */
@@ -45,6 +46,54 @@ export const NO_CONTROLLER_MESSAGE = 'dsh-task-inbox requires the session contro
   + ' (@deepseek-ai/dsh-api-session-controller, mounted by the web and desktop bundles).'
   + ' This composition has none, so the plugin can neither create a conversation nor resume a cold one.'
   + ' Mount a bundle that includes it, or dispatch only to conversations that are already live.'
+
+/**
+ * The execution policies the harness understands.
+ *
+ * Declared locally, type-only, rather than imported from
+ * `@deepseek-ai/dsh-sandbox-policy`: that package is not a dependency of this
+ * plugin, and loading a second copy of a host package at runtime is exactly the
+ * failure this plugin's import discipline exists to prevent. The values are the
+ * host's own contract.
+ */
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+
+declare module '@deepseek-ai/dsh-session/types' {
+  interface SessionEventMap {
+    /**
+     * The execution policy the session's capability calls are checked against.
+     *
+     * Declared here because the package that owns this event
+     * (`@deepseek-ai/dsh-sandbox-policy`) is deliberately not a dependency: the
+     * host folds this event from the session log when it checks a call, so
+     * appending it is how a task controls the sandbox it runs under.
+     */
+    'sandbox/mode': { mode: SandboxMode; source?: 'delegation' }
+  }
+}
+
+/**
+ * The sandbox mode each task mode runs under.
+ *
+ * `read-only` keeps the session unable to write anything, `edit` confines it to
+ * the workspace the session was created in, and `full-access` removes that
+ * boundary. There is no switch around this: the mode the task names is the mode
+ * the session gets.
+ */
+const SANDBOX_MODES: Readonly<Record<TaskMode, SandboxMode>> = {
+  'read-only': 'read-only',
+  edit: 'workspace-write',
+  'full-access': 'danger-full-access',
+}
+
+/**
+ * Read the sandbox mode a task mode maps onto.
+ * @param mode - behaviour the task asked for.
+ * @returns the sandbox mode its session runs under.
+ */
+export function sandboxModeFor(mode: TaskMode): SandboxMode {
+  return SANDBOX_MODES[mode]
+}
 
 /**
  * Build the host port for one plugin instance.
@@ -178,6 +227,10 @@ async function runTurn(
   if (options.signal.aborted) onAbort()
 
   try {
+    // Before admission, not after: the host folds the mode from the session log
+    // when it checks each capability call, so a turn admitted under the previous
+    // policy would get its first writes past the mode this task asked for.
+    await applySandboxMode(ctx, controller, target, sandboxModeFor(options.mode))
     // The lifetime signal doubles as the admission signal: a plugin that stops
     // mid-admission must not leave a queued prompt behind for a watcher that no
     // longer exists.
@@ -197,6 +250,40 @@ async function runTurn(
     throw error
   }
   return outcome
+}
+
+/**
+ * Record the sandbox mode the next turn runs under.
+ *
+ * The mode is a durable session event, not a process setting: the host reads it
+ * from that session's own log, so a cold conversation is resumed first and the
+ * event lands in the log of the session that will run the turn. A live agent is
+ * used directly — resolving one is a no-op for it, but it may be the very agent
+ * this dispatch created and the controller has not published yet.
+ * @param ctx - plugin context.
+ * @param controller - host session controller, used to resume a cold session.
+ * @param target - session about to be prompted.
+ * @param mode - sandbox mode to record.
+ * @throws when a cold session cannot be resumed; the prompt would fail for the
+ *   same reason, and a turn admitted without the mode would break the contract.
+ */
+async function applySandboxMode(
+  ctx: Context,
+  controller: SessionController,
+  target: SessionId,
+  mode: SandboxMode,
+): Promise<void> {
+  const live = ctx.agents.get(target)
+  if (live !== undefined) {
+    live.session.append('sandbox/mode', { mode })
+    return
+  }
+  const resolved = await controller.resolveAgent(target)
+  if ('error' in resolved) {
+    throw new Error(`dsh-task-inbox could not resume session ${JSON.stringify(target)} to set its sandbox mode:`
+      + ` ${resolved.error.message}`)
+  }
+  resolved.agent.session.append('sandbox/mode', { mode })
 }
 
 /**

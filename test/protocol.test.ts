@@ -119,12 +119,25 @@ test('an empty body is refused', () => {
   if (!parsed.ok) assert.match(parsed.error, /body is empty/u)
 })
 
-test('an unknown mode names both accepted values', () => {
+test('mode accepts every behaviour the protocol names', () => {
+  for (const [mode, expected] of [
+    ['read-only', 'read-only'],
+    ['edit', 'edit'],
+    ['full-access', 'full-access'],
+  ] as const) {
+    const parsed = parseTask('20261201-152001', VALID.replace('mode: "edit"', `mode: "${mode}"`), { timeoutSec: 300 })
+    assert.equal(parsed.ok, true, mode)
+    if (parsed.ok) assert.equal(parsed.task.mode, expected)
+  }
+})
+
+test('an unknown mode names all accepted values', () => {
   const parsed = parseTask('20261201-152001', VALID.replace('mode: "edit"', 'mode: "careful"'), { timeoutSec: 300 })
   assert.equal(parsed.ok, false)
   if (!parsed.ok) {
     assert.match(parsed.error, /read-only/u)
     assert.match(parsed.error, /edit/u)
+    assert.match(parsed.error, /full-access/u)
   }
 })
 

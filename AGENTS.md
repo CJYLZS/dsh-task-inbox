@@ -19,7 +19,7 @@
 - **认领靠一次 rename**（`task-<id>.md` → `task-<id>.md.running`），这是跨进程唯一的互斥点。不要改成"读文件 + 内存标记"，那会让两个 DSH 进程同时跑一个任务。
 - **结果必须原子发布**：先写 `.tmp` 再 rename，rename 带 1~3 次短重试（Windows 上杀毒/索引器会短暂占用目标）。
 - **重启不重跑。** 残留的 `.running` 写成 `error` 结果并删除认领文件，不恢复成 `task-*.md`：在半改完的树上重跑 edit 任务，比要求上游重新派单更糟。
-- **`mode` 是提示词约定，不是沙箱。** 不要在文档或注释里说它会阻止写入；真正拦写的是会话自己的 sandbox mode。
+- **`mode` 同时是提示词约定和会话沙箱。** 派单时 `session-port` 会在 `controller.prompt()` 之前往目标会话追加 `sandbox/mode`（`read-only`→`read-only`、`edit`→`workspace-write`、`full-access`→`danger-full-access`），宿主在检查每次能力调用时从这个事件折叠出策略。`edit` 的写边界仍是会话创建时的 `header.cwd`；`full-access` 没有目录边界。不要加 `allowFullAccess` 之类的开关——任务写什么模式就得到什么沙箱。
 - **查询不进任务队列，答案是插件自己的状态。** 任何"等这个任务跑完再说"的实现都是错的：一条查询的期限是 `worst_case_ms`（毫秒级），一个回合可以是分钟级。答案在 `scan()` 里先于收任务生成。
 - **读不懂的查询也要写回答。** `ok: "false"` + `error` 是唯一可接受的失败形态；沉默等于上游永远阻塞。`answerFor()` 用 try/catch 把内部异常也变成一次 `ok:false` 回答。
 - **答案落盘之后才释放认领。** 写失败就留着 `query-*.md.running` 给下一次扫描重试——这一点与任务相反（任务重启不重跑），因为查询是只读的，重答永远安全。

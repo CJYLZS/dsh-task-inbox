@@ -22,7 +22,7 @@ import type { InboxTask } from '../src/protocol.ts'
 /** A port that records what the dispatcher asked of it. */
 class FakePort implements SessionPort {
   readonly created: string[] = []
-  readonly prompts: { sessionId: string; prompt: string; timeoutMs: number }[] = []
+  readonly prompts: { sessionId: string; prompt: string; timeoutMs: number; mode: string }[] = []
   readonly statuses = new Map<string, SessionStatus>()
   outcome: RunOutcome = { kind: 'settled', text: 'finished', reason: { kind: 'completed' } }
 
@@ -50,7 +50,7 @@ class FakePort implements SessionPort {
    * @returns the outcome this fake was told to report.
    */
   async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
-    this.prompts.push({ sessionId, prompt, timeoutMs: options.timeoutMs })
+    this.prompts.push({ sessionId, prompt, timeoutMs: options.timeoutMs, mode: options.mode })
     options.onProgress({ kind: 'tool', at: 0, name: 'read' })
     return this.outcome
   }
@@ -136,6 +136,14 @@ test('the task timeout is what the port is given, in milliseconds', async () => 
   assert.equal(port.prompts[0]?.timeoutMs, 42_000)
 })
 
+test('the task mode is handed to the port, which applies it to the session sandbox', async () => {
+  for (const mode of ['read-only', 'edit', 'full-access'] as const) {
+    const port = new FakePort()
+    await dispatch(port, task({ mode }))
+    assert.equal(port.prompts[0]?.mode, mode)
+  }
+})
+
 test('the session is reported before the turn starts, and the port reports into the same sink', async () => {
   const port = new FakePort()
   const { events } = await dispatch(port, task())
@@ -218,4 +226,11 @@ test('the prompt names the directory, the mode, and the task body verbatim', () 
 test('an edit task is told it may change the tree', () => {
   const prompt = composePrompt(task({ mode: 'edit' }))
   assert.match(prompt, /edit — you may create, modify, and delete files/u)
+})
+
+test('a full-access task is told the boundary is the machine, not the directory', () => {
+  const prompt = composePrompt(task({ mode: 'full-access' }))
+  assert.match(prompt, /full-access — you may create, modify, and delete files anywhere this machine allows/u)
+  assert.match(prompt, /outside the working directory/u)
+  assert.match(prompt, /the user approved this task explicitly/u)
 })

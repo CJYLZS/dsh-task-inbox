@@ -36,7 +36,7 @@ const FAST_CONFIG: InboxConfig = {
 
 class FakePort implements SessionPort {
   readonly created: string[] = []
-  readonly prompts: { sessionId: string; prompt: string }[] = []
+  readonly prompts: { sessionId: string; prompt: string; mode: string }[] = []
   readonly statuses = new Map<string, SessionStatus>()
   /** Facts reported as soon as a turn starts, standing in for session events. */
   readonly emits: ProgressEvent[] = []
@@ -54,7 +54,7 @@ class FakePort implements SessionPort {
   }
 
   async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
-    this.prompts.push({ sessionId, prompt })
+    this.prompts.push({ sessionId, prompt, mode: options.mode })
     for (const event of this.emits) options.onProgress(event)
     if (this.gate === undefined) return this.outcome
     const abandoned = new Promise<RunOutcome>((resolve) => {
@@ -357,6 +357,56 @@ test('dispatch runs a task, returns session_id, and supports stdin follow-up', a
   } finally {
     await service.stop()
   }
+})
+
+test('dispatch carries full-access from the command line into the task and its prompt', async () => {
+  const dir = await makeInbox()
+  const port = new FakePort()
+  const service = new InboxService({
+    port,
+    config: () => FAST_CONFIG,
+    logger: { warn: () => {} },
+  })
+  await service.start(dir)
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--mode', 'full-access',
+      '--body', 'Work outside the repository.',
+      '--json',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    // The mode reached the port, which applies it to the session's sandbox.
+    assert.equal(port.prompts[0]?.mode, 'full-access')
+    assert.match(port.prompts[0]?.prompt ?? '', /Mode: full-access/u)
+    assert.match(port.prompts[0]?.prompt ?? '', /anywhere this machine allows/u)
+  } finally {
+    await service.stop()
+  }
+})
+
+test('an unknown --mode names every accepted value and writes no task', async () => {
+  const dir = await makeInbox()
+  const res = await runCli([
+    'dispatch',
+    '--dir', dir,
+    '--cwd', dir,
+    '--mode', 'careful',
+    '--body', 'Should not be written.',
+  ])
+  assert.equal(res.code, 2)
+  assert.match(res.stderr, /read-only/u)
+  assert.match(res.stderr, /edit/u)
+  assert.match(res.stderr, /full-access/u)
+  assert.equal((await readdir(dir)).some(name => name.startsWith('task-')), false)
+})
+
+test('the help text names the full-access mode', async () => {
+  const res = await runCli(['--help'])
+  assert.equal(res.code, 0)
+  assert.match(res.stdout, /--mode <mode>\s+read-only \(default\), edit, or full-access/u)
 })
 
 test('dispatch exits 1 on busy session error and supports --no-wait + task query', async () => {

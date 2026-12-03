@@ -100,7 +100,7 @@ timeout_sec: 300
 | `task_id` | 否 | 出现时必须与文件名一致。 |
 | `cwd` | **是** | 绝对路径，工作发生的目录。 |
 | `session_id` | 否 | 空：在该目录新开对话；有值：接着这个对话干。 |
-| `mode` | 否 | `read-only`（默认）或 `edit`。 |
+| `mode` | 否 | `read-only`（默认）、`edit` 或 `full-access`。它既是给模型的指令，也会设置会话的沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）。 |
 | `timeout_sec` | 否 | 本任务墙钟；`0` 或缺省用 `defaultTimeoutSec`。 |
 
 写入必须原子：先写 `task-<id>.tmp.md`，写完再重命名为 `task-<id>.md`。插件忽略任何含
@@ -341,8 +341,9 @@ worst_case_ms: 1150
 
 ## 已知限制
 
-- **`mode` 是提示词约定，不是沙箱。** 它告诉模型可以做什么；真正拦写的是会话自己的沙箱模式。
-  `read-only` 任务仍然跑在一个允许编辑的会话里。
+- **`full-access` 的边界是整台机器，不是工作目录。** 该模式把会话沙箱设为 `danger-full-access`，
+  worker 可以写到 Harness 进程能写的任何位置。它只用于用户明确批准了这种范围的派单；
+  `read-only` 与 `edit` 分别仍然只能读、只能写会话的 `cwd`。
 - **任务 id 必须每次派单唯一。** 上一批结果被归档后，同 id 的新任务会被忽略，直到 Harness
   进程重启。查询 id 同理：复用一个已有答案的 id 不会再被回答，读到的是上一份答案。
 - **取消 id 必须每次请求唯一。** 回执已存在的请求不会被再次执行，复用 id 读到的是上一份回执。

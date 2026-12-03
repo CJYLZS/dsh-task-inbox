@@ -18,7 +18,7 @@ import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 const FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
-const TASK_MODES = new Set(['read-only', 'edit'])
+const TASK_MODES = new Set(['read-only', 'edit', 'full-access'])
 const DEFAULT_PROBE_MS = 2000
 const DEFAULT_WAIT_GRACE_SEC = 60
 const DEFAULT_FALLBACK_TIMEOUT_SEC = 300
@@ -467,7 +467,7 @@ function printUsage() {
     '',
     'Dispatch options:',
     '  --cwd <abs-path>       Absolute working directory for the worker (required)',
-    '  --mode <mode>          read-only (default) or edit',
+    '  --mode <mode>          read-only (default), edit, or full-access',
     '  --session <id>         Continue an existing DSH conversation; omit for a new one',
     '  --timeout <sec>        Task timeout in seconds (0/omitted uses plugin default)',
     '  --task-id <id>         Explicit task id (default: auto-generated)',
@@ -591,7 +591,7 @@ async function cmdDispatch(argv) {
 
   const mode = values.mode.trim()
   if (!TASK_MODES.has(mode)) {
-    throw new Error(`--mode must be "read-only" or "edit", got ${JSON.stringify(mode)}`)
+    throw new Error(`--mode must be one of "read-only", "edit", or "full-access", got ${JSON.stringify(mode)}`)
   }
 
   const sessionId = values.session.trim()

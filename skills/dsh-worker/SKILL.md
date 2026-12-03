@@ -67,10 +67,21 @@ node <skill-dir>/scripts/dsh-inbox.mjs dispatch \
 
 Key flags:
 - `--cwd <abs-path>` (**required**): absolute directory the worker operates in.
-  It is also the DSH session's sandbox boundary.
-- `--mode read-only|edit` (default: `read-only`): prompt directive telling the
-  worker whether it may modify files. Note that `mode` is a prompt convention,
-  not a hard sandbox — verify `--cwd` points to the intended repository.
+  It is also the DSH session's sandbox boundary for `read-only` and `edit`;
+  `full-access` lifts that boundary.
+- `--mode read-only|edit|full-access` (default: `read-only`): the worker's
+  permission for this task. It both directs the worker in the prompt and sets
+  the DSH session's sandbox mode, so the worker is actually confined:
+  - `read-only` sets the session sandbox to `read-only` — the worker cannot
+    create, modify, or delete files.
+  - `edit` sets it to `workspace-write` — the worker may write inside `--cwd`,
+    the session's workspace boundary.
+  - `full-access` sets it to `danger-full-access` — the worker may write
+    anywhere the Harness process can, including outside `--cwd`. **If the user
+    explicitly approves, tasks may be dispatched using the full-access mode**;
+    otherwise stay with `read-only` or `edit`.
+  Never use `full-access` on a task whose `--cwd` you would not trust with
+  unrestricted writes, since that mode is the whole machine, not the repository.
 - `--session <id>` (optional): omit to start a new DSH conversation attached to
   the `--cwd` workspace; pass the `session_id` from a previous result to
   continue that warm conversation.

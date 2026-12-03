@@ -16,7 +16,7 @@
  */
 
 import type { TurnEndReason } from '@deepseek-ai/dsh-session'
-import type { InboxTask, ResultStatus } from './protocol.ts'
+import type { InboxTask, ResultStatus, TaskMode } from './protocol.ts'
 import type { ProgressEvent } from './progress.ts'
 
 /** Whether a live conversation is inside a turn. */
@@ -55,6 +55,14 @@ export const CANCELLED_ABORT: AbortCause = 'cancelled'
 export interface RunOptions {
   /** Wall clock the attempt may take. */
   readonly timeoutMs: number
+  /**
+   * Behaviour the task asked for.
+   *
+   * The port applies it to the target session's sandbox mode before admitting
+   * the prompt, so the permission the model is told about and the permission
+   * the host enforces are the same fact.
+   */
+  readonly mode: TaskMode
   /**
    * Cancellation of this attempt, from either side: the task's own cancel, or
    * the plugin's lifetime. The abort reason says which.
@@ -126,6 +134,21 @@ export function busyMessage(sessionId: string): string {
 }
 
 /**
+ * How each task mode is described to the model.
+ *
+ * The sentence states the permission, not a preference: the same mode also sets
+ * the session's sandbox mode, so a model that ignores it still cannot write
+ * beyond what the host allows. The wrapper stays fixed across tasks, which is
+ * what keeps the prompt prefix stable in the provider's cache.
+ */
+const MODE_INSTRUCTIONS: Readonly<Record<TaskMode, string>> = {
+  'read-only': 'read-only — do not create, modify, or delete files; report what you find.',
+  edit: 'edit — you may create, modify, and delete files under the working directory.',
+  'full-access': 'full-access — you may create, modify, and delete files anywhere this machine allows,'
+    + ' including outside the working directory; the user approved this task explicitly.',
+}
+
+/**
  * Build the model-visible text for one task.
  *
  * The task body stays verbatim: it is the upstream agent's work order and the
@@ -135,13 +158,10 @@ export function busyMessage(sessionId: string): string {
  * @returns the complete prompt admitted to the conversation.
  */
 export function composePrompt(task: InboxTask): string {
-  const mode = task.mode === 'edit'
-    ? 'edit — you may create, modify, and delete files under the working directory.'
-    : 'read-only — do not create, modify, or delete files; report what you find.'
   return [
     `[task-inbox] Task ${task.id}`,
     `Working directory: ${task.cwd}`,
-    `Mode: ${mode}`,
+    `Mode: ${MODE_INSTRUCTIONS[task.mode]}`,
     '',
     task.body,
     '',
@@ -183,6 +203,7 @@ export async function dispatchTask(
 
   const outcome = await port.run(sessionId, composePrompt(task), {
     timeoutMs: task.timeoutSec * 1000,
+    mode: task.mode,
     signal: options.signal,
     onProgress: options.onProgress,
   })

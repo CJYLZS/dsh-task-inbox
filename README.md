@@ -105,7 +105,7 @@ Report only: root cause, files changed, test result.
 | `task_id` | no | Must match the file name when present. |
 | `cwd` | **yes** | Absolute directory the work happens in. |
 | `session_id` | no | Empty: start a new conversation here. Set: continue exactly that conversation. |
-| `mode` | no | `read-only` (default) or `edit`. |
+| `mode` | no | `read-only` (default), `edit`, or `full-access`. It both instructs the model and sets the session's sandbox mode (`read-only` / `workspace-write` / `danger-full-access`). |
 | `timeout_sec` | no | Wall clock for this task; `0` or absent uses `defaultTimeoutSec`. |
 
 Writers publish atomically: write `task-<id>.tmp.md`, then rename to `task-<id>.md`. The
@@ -369,9 +369,10 @@ result file and the file has moved.
 
 ## Known limitations
 
-- **`mode` is a prompt directive, not a sandbox.** It tells the model what it may do; the
-  file policy that actually refuses writes is the session's own sandbox mode. A `read-only`
-  task still runs in a conversation whose policy permits edits.
+- **`full-access` is the whole machine, not the working directory.** That mode sets the session's
+  sandbox to `danger-full-access`, so the worker may write anywhere the Harness process can. It is
+  there for tasks the user explicitly approved with that reach; `read-only` and `edit` stay
+  confined to reading and to the session's `cwd` respectively.
 - **Task ids must be unique per dispatch.** A second task with the same id after the first
   result was archived is ignored until the Harness process restarts. The same holds for query
   ids: a query that reuses an id whose answer still exists is not answered again, so the answer

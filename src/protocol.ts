@@ -62,8 +62,16 @@ export const ARCHIVE_DIR_NAME = 'archive'
 /** Suffix the claim rename appends, so a claimed file no longer matches its published name. */
 export const CLAIM_SUFFIX = '.running'
 
-/** The two behaviours a task may ask for. */
-export const TASK_MODES = ['read-only', 'edit'] as const
+/**
+ * The behaviours a task may ask for.
+ *
+ * A mode is not only a prompt directive: it also sets the sandbox mode of the
+ * session that runs the task, so the permission the model is told about and the
+ * permission the host enforces are the same fact. `read-only` is confined to
+ * reading, `edit` writes inside the session's workspace, and `full-access` may
+ * write anywhere the harness process itself can.
+ */
+export const TASK_MODES = ['read-only', 'edit', 'full-access'] as const
 
 /** One requested task behaviour. */
 export type TaskMode = typeof TASK_MODES[number]
@@ -167,7 +175,7 @@ export interface InboxTask {
   readonly cwd: string
   /** Exact session to run in, or empty to create a new one. */
   readonly sessionId: string
-  /** Requested behaviour, carried into the prompt. */
+  /** Requested behaviour: carried into the prompt and applied as the session's sandbox mode. */
   readonly mode: TaskMode
   /** Wall clock the task may run for, in seconds. */
   readonly timeoutSec: number
