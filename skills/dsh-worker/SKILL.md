@@ -51,10 +51,13 @@ node <skill-dir>/scripts/dsh-inbox.mjs dispatch \
   - `edit` → `workspace-write` (writes confined to `--cwd`).
   - `full-access` → `danger-full-access` (unrestricted machine writes; **only use when the user explicitly approves**).
 - `--session <id>`: omit to start a new conversation in `--cwd`; pass a prior `session_id` to continue warm context.
+- `--compact`: compact the named `--session` before admitting the task (requires `--session`; fails without sending the prompt if compaction fails or no compaction backend is mounted).
 - `--body <text>` | `--body-file <path>` | stdin: task instructions (prefer `--body-file` or stdin for multi-line prompts).
 - `--task-id <id>`: custom task ID (default: auto-generated).
 - `--no-probe`: skip initial liveness check.
 - `--no-wait`: publish and return `task_id` immediately.
+
+Completed results report `context_tokens`, `context_window`, and `context_ratio` (when measurable), plus `compacted` when `--compact` was requested.
 
 ### 3. Wait for a dispatched task
 
@@ -64,13 +67,15 @@ node <skill-dir>/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
 
 Blocks for `result-<task-id>.md` without creating a new task. Use after `--no-wait` or after a checkpoint (`3`) when you decide to keep waiting. If the task finished right before the checkpoint query, returns the final result directly (`0`/`1`).
 
-### 4. Query a task (read-only)
+### 4. Query a task or session (read-only)
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs task <task-id> [--limit 5] [--window-sec 0]
+node <skill-dir>/scripts/dsh-inbox.mjs session <session-id>
 ```
 
-Reports `unknown`, `queued`, `running` (with `progress`: `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, and recent sampled assistant text — never reasoning or tool output), or `finished` (with result fields and body). `--limit` caps samples (default `5`, max `20`); `--window-sec` restricts to the last N seconds (`0` = whole turn).
+- `task`: reports `unknown`, `queued`, `running` (with `progress`: `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, live `context_tokens` / `context_window` / `context_ratio` when measurable, and recent sampled assistant text — never reasoning or tool output), or `finished` (with result fields, context level, and body). `--limit` caps samples (default `5`, max `20`); `--window-sec` restricts to the last N seconds (`0` = whole turn).
+- `session`: probes a conversation's live state (`idle`, `running`, or `cold`) and current context usage (`context_tokens`, `context_window`, `context_ratio`) without waking a cold session. Use before resuming an older `session_id` to decide whether to reuse, compact, or start fresh.
 
 ### 5. Answer a permission approval
 
@@ -91,18 +96,28 @@ node <skill-dir>/scripts/dsh-inbox.mjs cancel <task-id> --reason "off track: edi
 
 Abandons a queued or running task and records `Reason: <text>` in `result-<task-id>.md`. Outcomes: `cancelled_queued`, `cancelling_running`, `already_finished` (result left untouched), or `unknown`. Supports `--timeout <sec>` for ack wait cap.
 
-## Decision Guide: Checkpoints & Approvals
+## Decision Guide: Context Budget, Checkpoints & Approvals
+
+### Context budget & compaction (400k best-effort rule)
+Make a **best effort** to keep a worker session's context below **400k tokens** — context beyond ~400k typically carries substantial stale or irrelevant information that degrades agent judgment and reliability.
+
+- **Best-effort, never interrupt mid-turn for 400k**: Do **not** `cancel` a healthy, on-track running task just because its checkpoint `progress` approaches or crosses 400k (e.g., 399k → 410k). Let the active turn finish cleanly.
+- **Prevent via task scoping & splitting**: The primary way to stay under 400k is splitting complex work into focused, bounded tasks rather than packing multi-stage goals into one turn.
+- **Decide between turns** using `context_tokens` from the previous `result` (or `session <session-id>` before resuming an older session):
+  - **Below 400k** and continuing related work → reuse with `--session <id>`.
+  - **At or above 400k** (e.g., a rare complex turn exceeded 400k on its own) and prior context is still useful → pass `--session <id> --compact` on the next dispatch so the worker compacts before seeing the new prompt.
+  - **Switching to an unrelated task or stage** → omit `--session` and start a fresh conversation (cleaner and cheaper than compacting).
 
 ### At a checkpoint (exit `3`)
-`dispatch` and `wait` never cancel on expiry; they automatically query the last checkpoint window and print `progress`. Decide from `last_activity_sec_ago`, `tool_calls`, and `recent`:
+`dispatch` and `wait` never cancel on expiry; they automatically query the last checkpoint window and print `progress` (including live `context_tokens` / `context_window` / `context_ratio` when available). Decide from `last_activity_sec_ago`, `tool_calls`, and `recent`:
 
 | Signal | Action |
 | --- | --- |
-| Active (`last_activity_sec_ago` small, `tool_calls` rising) and on target | `wait <task-id>` to continue zero-token waiting |
+| Active (`last_activity_sec_ago` small, `tool_calls` rising) and on target | `wait <task-id>` to continue zero-token waiting (even if `context_tokens` approaches/crosses 400k; compact before the *next* turn instead) |
 | Stalled (`last_activity_sec_ago` large, `tool_calls` flat) or looping on the same error | `cancel <task-id> --reason "..."`, then re-dispatch a narrower task |
 | Off track (wrong files, wrong assumptions, unwanted refactor) | `cancel <task-id> --reason "..."` immediately, then inspect `git status` / `git diff` |
 
-After cancelling, either **continue the warm session** (`--session <id>` with explicit correction) if the context is still useful, or **clean the tree and start a fresh session** if the misunderstanding was structural.
+After cancelling, either **continue the warm session** (`--session <id>`, adding `--compact` if `context_tokens` is high) if the context is still useful, or **clean the tree and start a fresh session** if the misunderstanding was structural.
 
 ### On a permission request (exit `4`)
 When the worker hits a sandbox/permission boundary, `dispatch` / `wait` wake immediately with `approval_id`, `tool_name`, `tool_arguments`, `reason`, and an embedded `progress` snapshot (no extra `task` query needed).

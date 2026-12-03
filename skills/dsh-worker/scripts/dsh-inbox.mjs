@@ -541,6 +541,28 @@ function formatStatusText(res) {
   return lines.join('\n')
 }
 
+/**
+ * Render one session query answer.
+ *
+ * The context block is printed only when the worker could read it, so the shape
+ * says "no number" instead of inventing a zero for a conversation whose
+ * occupancy no mounted service can answer.
+ * @param {object} res - answer returned by {@link runQuery}.
+ * @returns {string} printable text.
+ */
+function formatSessionText(res) {
+  const p = res.payload ?? {}
+  const lines = [
+    `session_id: ${p.session_id ?? res.target}`,
+    `status: ${p.status ?? 'unknown'}`,
+  ]
+  if (p.context_tokens !== undefined) lines.push(`context_tokens: ${p.context_tokens}`)
+  if (p.context_window !== undefined) lines.push(`context_window: ${p.context_window}`)
+  if (p.context_ratio !== undefined) lines.push(`context_ratio: ${p.context_ratio}`)
+  lines.push(`worst_case_ms: ${res.worstCaseMs}`)
+  return lines.join('\n')
+}
+
 function formatTaskQueryText(res) {
   const p = res.payload ?? {}
   const lines = [
@@ -553,6 +575,8 @@ function formatTaskQueryText(res) {
     lines.push(`cwd: ${p.result.cwd}`)
     lines.push(`duration_sec: ${p.result.duration_sec}`)
     if (p.result.error) lines.push(`error: ${p.result.error}`)
+    lines.push(...formatContextLines(p.result))
+    if (p.result.compacted !== undefined) lines.push(`compacted: ${p.result.compacted}`)
   }
   if (p.body) {
     lines.push('', p.body)
@@ -561,6 +585,64 @@ function formatTaskQueryText(res) {
     lines.push('', ...formatProgressLines(p.progress))
   }
   return lines.join('\n')
+}
+
+/**
+ * Render the context block of a result or a progress snapshot.
+ *
+ * One spelling for every surface — the result file, the `task` answer, the
+ * checkpoint report, and the approval request all print the same three lines —
+ * so an orchestrator that reads one already knows how to read the rest. The
+ * plugin's protocol fields are snake_case and this CLI's flattened result is
+ * camelCase, so the printer accepts either spelling rather than making a caller
+ * translate.
+ * @param {object} source - result or progress object.
+ * @returns {string[]} the lines that have a value.
+ */
+function formatContextLines(source) {
+  const tokens = source.context_tokens ?? source.contextTokens
+  const window = source.context_window ?? source.contextWindow
+  const ratio = source.context_ratio ?? source.contextRatio
+  const lines = []
+  if (tokens !== undefined) lines.push(`context_tokens: ${tokens}`)
+  if (window !== undefined) lines.push(`context_window: ${window}`)
+  if (ratio !== undefined) lines.push(`context_ratio: ${ratio}`)
+  return lines
+}
+
+/**
+ * Read an optional numeric field out of a parsed document.
+ * @param {unknown} value - candidate value.
+ * @returns {number | undefined} the number, or undefined when absent or unusable.
+ */
+function numberValue(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * Read an optional numeric frontmatter field.
+ *
+ * An absent field and an empty one mean the same thing here — no measurement —
+ * so neither is read as `0`, which would claim a conversation is empty.
+ * @param {Map<string, string>} fields - parsed frontmatter.
+ * @param {string} key - field name.
+ * @returns {number | undefined} the number, or undefined.
+ */
+function readNumberField(fields, key) {
+  const raw = fields.get(key)
+  if (raw === undefined || raw.trim() === '') return undefined
+  return numberValue(Number(raw))
+}
+
+/**
+ * Compute how full a context window is, when both figures are known.
+ * @param {number | undefined} tokens - next-request estimate.
+ * @param {number | undefined} window - context-window capacity.
+ * @returns {number | undefined} a three-decimal fraction, or undefined.
+ */
+function contextRatio(tokens, window) {
+  if (tokens === undefined || window === undefined || window <= 0) return undefined
+  return Math.round((tokens / window) * 1000) / 1000
 }
 
 /**
@@ -578,6 +660,7 @@ function formatProgressLines(progress) {
     `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
     `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
     `omitted_entries: ${progress.omitted_entries}`,
+    ...formatContextLines(progress),
   ]
   if (progress.pending_approval) {
     const pending = progress.pending_approval
@@ -601,6 +684,8 @@ function formatResultText(parsed) {
     `cwd: ${parsed.cwd}`,
     `duration_sec: ${parsed.durationSec}`,
     ...(parsed.error ? [`error: ${parsed.error}`] : []),
+    ...formatContextLines(parsed),
+    ...(parsed.compacted === undefined ? [] : [`compacted: ${parsed.compacted}`]),
     '',
     parsed.body,
   ]
@@ -635,6 +720,11 @@ function parseCheckpointSec(values) {
  */
 function parseResultFile(raw, fallback) {
   const { fields, body } = parseFrontmatter(raw)
+  const contextTokens = readNumberField(fields, 'context_tokens')
+  const contextWindow = readNumberField(fields, 'context_window')
+  const storedRatio = readNumberField(fields, 'context_ratio')
+  const ratio = storedRatio ?? contextRatio(contextTokens, contextWindow)
+  const compacted = fields.get('compacted')
   return {
     taskId: fields.get('task_id') ?? fallback.taskId,
     status: fields.get('status') ?? 'error',
@@ -642,6 +732,10 @@ function parseResultFile(raw, fallback) {
     cwd: fields.get('cwd') ?? fallback.cwd,
     durationSec: Number(fields.get('duration_sec') ?? '0'),
     ...(fields.get('error') ? { error: fields.get('error') } : {}),
+    ...(contextTokens === undefined ? {} : { contextTokens }),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(ratio === undefined ? {} : { contextRatio: ratio }),
+    ...(compacted === 'true' ? { compacted: true } : compacted === 'false' ? { compacted: false } : {}),
     body,
   }
 }
@@ -660,6 +754,9 @@ function parseResultFile(raw, fallback) {
 function resultFromQuery(check, taskId, fallbackCwd) {
   const payload = check.payload ?? {}
   const result = payload.result ?? {}
+  const contextTokens = numberValue(result.context_tokens)
+  const contextWindow = numberValue(result.context_window)
+  const ratio = numberValue(result.context_ratio) ?? contextRatio(contextTokens, contextWindow)
   return {
     taskId,
     status: result.status ?? 'error',
@@ -667,6 +764,10 @@ function resultFromQuery(check, taskId, fallbackCwd) {
     cwd: result.cwd ?? fallbackCwd,
     durationSec: Number(result.duration_sec ?? 0),
     ...(result.error ? { error: result.error } : {}),
+    ...(contextTokens === undefined ? {} : { contextTokens }),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(ratio === undefined ? {} : { contextRatio: ratio }),
+    ...(typeof result.compacted === 'boolean' ? { compacted: result.compacted } : {}),
     body: payload.body ?? '',
   }
 }
@@ -947,6 +1048,7 @@ function printUsage() {
     '',
     'Commands:',
     '  status                 Probe the worker and show watched dir / running / queue',
+    '  session <session-id>   Show one conversation\'s live state and context level',
     '  task <task-id>         Query the state (and result) of a dispatched task',
     '  wait <task-id>         Wait for the result; at the checkpoint, report progress instead',
     '  cancel <task-id>       Ask the worker to abandon a queued or running task',
@@ -974,6 +1076,8 @@ function printUsage() {
     '  --cwd <abs-path>       Absolute working directory for the worker (required)',
     '  --mode <mode>          read-only (default), edit, or full-access',
     '  --session <id>         Continue an existing DSH conversation; omit for a new one',
+    '  --compact              Compact that conversation before the task starts',
+    '                         (requires --session; fails when no compaction backend is mounted)',
     '  --task-id <id>         Explicit task id (default: auto-generated)',
     '  --body <text>          Task instructions (or pass --body-file / pipe via stdin)',
     '  --body-file <path>     Read task instructions from a UTF-8 file',
@@ -1056,6 +1160,44 @@ async function cmdTask(argv) {
 }
 
 /**
+ * Probe one conversation's live state and context level.
+ *
+ * The question is read-only and answered from the session's own log, so it is
+ * safe to ask about a conversation nobody is using: the worker does not wake a
+ * cold session to measure it. The id is passed through verbatim because it never
+ * becomes part of a file name — only the query file's own generated id does.
+ * @param {string[]} argv - arguments after the `session` subcommand.
+ * @returns {Promise<number>} exit code: 0 answered, 2 query failed.
+ */
+async function cmdSession(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      dir: { type: 'string' },
+      'probe-ms': { type: 'string' },
+      archive: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+    },
+    allowPositionals: true,
+  })
+  const target = positionals[0]?.trim() ?? ''
+  if (target === '') {
+    throw new Error('session command requires a <session-id>')
+  }
+  const dir = values.dir?.trim() || defaultInboxDir()
+  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
+  const res = await runQuery(dir, 'session', target, probeMs, { archive: shouldArchive(values) })
+  if (values.json) {
+    console.log(JSON.stringify(res, null, 2))
+  } else if (res.ok) {
+    console.log(formatSessionText(res))
+  } else {
+    console.error(res.error ?? 'session query failed')
+  }
+  return res.ok ? 0 : 2
+}
+
+/**
  * Probe worker liveness with one status query.
  *
  * `dispatch` and `cancel` both refuse to write a request into an inbox nobody
@@ -1081,6 +1223,7 @@ async function cmdDispatch(argv) {
       cwd: { type: 'string' },
       mode: { type: 'string', default: 'read-only' },
       session: { type: 'string', default: '' },
+      compact: { type: 'boolean', default: false },
       checkpoint: { type: 'string' },
       'task-id': { type: 'string' },
       body: { type: 'string' },
@@ -1109,6 +1252,13 @@ async function cmdDispatch(argv) {
   const sessionId = values.session.trim()
   if (/\s/u.test(sessionId)) {
     throw new Error('--session must not contain whitespace')
+  }
+
+  // A new conversation has no history to compact, so asking for one without
+  // naming the conversation is a usage error rather than a task that fails
+  // later: nothing is written, and the fix is on the command line.
+  if (values.compact && sessionId === '') {
+    throw new Error('--compact requires --session <session-id>: a new conversation has no history to compact')
   }
 
   // Validated before anything is written, so a bad flag leaves no task file.
@@ -1151,6 +1301,9 @@ async function cmdDispatch(argv) {
     `cwd: ${JSON.stringify(cwd)}`,
     `session_id: ${JSON.stringify(sessionId)}`,
     `mode: ${JSON.stringify(mode)}`,
+    // Written only when asked for, so a dispatch that predates this flag
+    // produces exactly the file it always did.
+    ...(values.compact ? ['compact: true'] : []),
     '---',
     '',
     body,
@@ -1160,11 +1313,11 @@ async function cmdDispatch(argv) {
   const taskPath = await atomicWrite(dir, `task-${taskId}.md`, frontmatter)
 
   if (values['no-wait']) {
-    const out = { ok: true, dispatched: true, taskId, taskPath, dir }
+    const out = { ok: true, dispatched: true, taskId, taskPath, dir, ...(values.compact ? { compact: true } : {}) }
     if (values.json) {
       console.log(JSON.stringify(out, null, 2))
     } else {
-      console.log(`dispatched: ${taskId}\npath: ${taskPath}`)
+      console.log(`dispatched: ${taskId}${values.compact ? ' (compact: true)' : ''}\npath: ${taskPath}`)
     }
     return 0
   }
@@ -1507,6 +1660,8 @@ async function main() {
   try {
     if (command === 'status') {
       process.exitCode = await cmdStatus(rest)
+    } else if (command === 'session') {
+      process.exitCode = await cmdSession(rest)
     } else if (command === 'task') {
       process.exitCode = await cmdTask(rest)
     } else if (command === 'cancel') {

@@ -23,6 +23,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AssistantMessage, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
@@ -40,6 +41,8 @@ import {
   type SessionPort,
   type SessionStatus,
 } from './dispatch.ts'
+import { NO_COMPACTION_BACKEND_MESSAGE, compactionFor } from './compaction.ts'
+import { liveContextLevel, measureSession, type ContextMeasurement } from './measure.ts'
 import type { TaskMode } from './protocol.ts'
 import { joinParagraphs, truncateText } from './text.ts'
 
@@ -181,6 +184,12 @@ export function createSessionPort(ctx: Context): SessionPort {
     run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
       return runTurn(ctx, sessionId, prompt, options)
     },
+    async measure(sessionId: string, signal?: AbortSignal): Promise<ContextMeasurement | undefined> {
+      return await measureSession(ctx, sessionId, signal)
+    },
+    liveContext(sessionId: string): ContextMeasurement | undefined {
+      return liveContextLevel(ctx, sessionId)
+    },
   }
 }
 
@@ -226,6 +235,8 @@ async function runTurn(
   const parts: string[] = []
   let turn: number | undefined
   let settled = false
+  /** Whether the requested compaction ran, once the prompt is about to be admitted. */
+  let compacted: boolean | undefined
   let resolveOutcome: (outcome: RunOutcome) => void = () => {}
   const outcome = new Promise<RunOutcome>((resolve) => { resolveOutcome = resolve })
   // Arguments are cached only for the duration of this turn, and only so an
@@ -307,17 +318,32 @@ async function runTurn(
     for (const pending of pendingApprovalSignals) pending.abort()
     pendingApprovalSignals.clear()
     options.signal.removeEventListener('abort', onAbort)
-    resolveOutcome(result)
+    // The compaction fact belongs to a turn that actually ran, so it is
+    // attached here rather than by the caller: an abort during compaction
+    // settles as `aborted` and reports no compaction at all.
+    resolveOutcome(result.kind === 'settled' && compacted !== undefined ? { ...result, compacted } : result)
   }
 
   options.signal.addEventListener('abort', onAbort, { once: true })
   if (options.signal.aborted) onAbort()
+  // An attempt abandoned before it started has nothing left to do: recording a
+  // sandbox mode or admitting a prompt for it would be work nobody asked for.
+  if (settled) return outcome
 
   try {
     // Before admission, not after: the host folds the mode from the session log
     // when it checks each capability call, so a turn admitted under the previous
     // policy would get its first writes past the mode this task asked for.
-    await applySandboxMode(ctx, controller, target, sandboxModeFor(options.mode))
+    const agent = await applySandboxMode(ctx, controller, target, sandboxModeFor(options.mode))
+    // Also before admission: compaction rewrites the surface the prompt is about
+    // to join, and a prompt admitted first would be summarized away or left
+    // outside the range the backend chose.
+    if (options.compact === true) {
+      compacted = await compactBeforePrompt(ctx, agent, options)
+      // The attempt may have been abandoned while the compaction ran; it is
+      // settled already, and a prompt must not follow it.
+      if (settled) return outcome
+    }
     // The lifetime signal doubles as the admission signal: a plugin that stops
     // mid-admission must not leave a queued prompt behind for a watcher that no
     // longer exists.
@@ -328,6 +354,10 @@ async function runTurn(
       content: [{ type: 'text', text: prompt }],
     }, options.signal)
   } catch (error: unknown) {
+    // An abort that raced the compaction or the admission is already settled by
+    // `onAbort`, and its outcome — not the thrown abort reason — is what the
+    // result must report.
+    if (settled) return outcome
     // Admission failed, so no turn exists to follow. Release the listeners and
     // let the caller report the host's own message.
     settled = true
@@ -339,6 +369,48 @@ async function runTurn(
     throw error
   }
   return outcome
+}
+
+/**
+ * Compact one conversation before its task prompt is admitted.
+ *
+ * The backend is resolved through the Agent rather than the host context,
+ * because web and desktop compositions mount compaction inside each agent
+ * preset; a host-only lookup would find nothing and every `compact: true` task
+ * would fail on exactly the deployments that use presets.
+ *
+ * Three refusals, all of them before the prompt: no backend, a backend that
+ * throws, and a compaction the attempt's own signal abandoned. The prompt is
+ * never admitted in any of them — an uncompacted prompt would spend the context
+ * the task asked to free.
+ * @param ctx - plugin context.
+ * @param agent - the idle Agent whose history is compacted.
+ * @param options - the attempt's cancellation.
+ * @returns whether a compaction actually happened; `false` means the backend
+ *   found no safe useful range and the prompt may proceed unchanged.
+ * @throws when this composition reaches no backend, or the compaction failed.
+ */
+async function compactBeforePrompt(ctx: Context, agent: Agent, options: RunOptions): Promise<boolean> {
+  const engine = compactionFor(ctx, agent)
+  if (engine === undefined) throw new Error(NO_COMPACTION_BACKEND_MESSAGE)
+  try {
+    return await engine.compactNow(agent, options.signal) !== null
+  } catch (error: unknown) {
+    // A cancellation is the attempt ending, not the compaction failing; the
+    // caller reads `settled` and reports the abort it already decided.
+    if (options.signal.aborted) throw error
+    throw new Error(`dsh-task-inbox could not compact session ${JSON.stringify(agent.session.id)}`
+      + ` before this task: ${errorMessage(error)}`)
+  }
+}
+
+/**
+ * Render a thrown value without trusting its string coercion.
+ * @param error - thrown value.
+ * @returns a message safe to put in a result file.
+ */
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
@@ -423,6 +495,8 @@ async function forwardApproval(
  * @param controller - host session controller, used to resume a cold session.
  * @param target - session about to be prompted.
  * @param mode - sandbox mode to record.
+ * @returns the idle Agent that will run the turn, so a pre-dispatch compaction
+ *   can resolve its preset-scoped backend from the same Agent.
  * @throws when a cold session cannot be resumed; the prompt would fail for the
  *   same reason, and a turn admitted without the mode would break the contract.
  */
@@ -431,11 +505,11 @@ async function applySandboxMode(
   controller: SessionController,
   target: SessionId,
   mode: SandboxMode,
-): Promise<void> {
+): Promise<Agent> {
   const live = ctx.agents.get(target)
   if (live !== undefined) {
     live.session.append('sandbox/mode', { mode })
-    return
+    return live
   }
   const resolved = await controller.resolveAgent(target)
   if ('error' in resolved) {
@@ -443,6 +517,7 @@ async function applySandboxMode(
       + ` ${resolved.error.message}`)
   }
   resolved.agent.session.append('sandbox/mode', { mode })
+  return resolved.agent
 }
 
 /**

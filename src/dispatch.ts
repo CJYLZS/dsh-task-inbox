@@ -16,6 +16,7 @@
  */
 
 import type { TurnEndReason } from '@deepseek-ai/dsh-session'
+import type { ContextMeasurement } from './measure.ts'
 import type { InboxTask, ResultStatus, TaskMode } from './protocol.ts'
 import type { ProgressEvent } from './progress.ts'
 
@@ -103,6 +104,15 @@ export interface RunOptions {
    */
   readonly signal: AbortSignal
   /**
+   * Compact the target conversation before the prompt is admitted.
+   *
+   * Absent or `false` means the previous behaviour exactly: the prompt goes in
+   * as it stands. The port resolves the compaction backend, refuses the attempt
+   * when this composition reaches none, and never admits the prompt of a
+   * compaction that failed or was abandoned.
+   */
+  readonly compact?: boolean
+  /**
    * Sink for the facts a `task` query reports while the turn runs.
    *
    * Called synchronously from the session listener, so it must stay cheap: the
@@ -121,7 +131,16 @@ export interface RunOptions {
 
 /** How one prompted turn ended. */
 export type RunOutcome =
-  | { readonly kind: 'settled'; readonly text: string; readonly reason: TurnEndReason }
+  | {
+    readonly kind: 'settled'
+    readonly text: string
+    readonly reason: TurnEndReason
+    /**
+     * Whether a requested pre-dispatch compaction ran, present only when the
+     * task asked for one and the prompt was admitted.
+     */
+    readonly compacted?: boolean
+  }
   | { readonly kind: 'aborted'; readonly cause: AbortCause }
 
 /** The host capabilities a dispatch needs. */
@@ -148,6 +167,31 @@ export interface SessionPort {
    * @returns how the turn ended.
    */
   run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome>
+
+  /**
+   * Read one conversation's context level without waking it.
+   *
+   * Optional because a fake port in a test need not model measurement, and a
+   * deployment without a query service has no numbers to give. Callers omit the
+   * fields when this returns `undefined`, so a missing implementation loses a
+   * number rather than a task.
+   * @param sessionId - session identity.
+   * @param signal - cancellation for the read.
+   * @returns the measurement, or `undefined` when no source has numbers.
+   */
+  measure?(sessionId: string, signal?: AbortSignal): Promise<ContextMeasurement | undefined>
+
+  /**
+   * Read a live conversation's context level synchronously.
+   *
+   * Synchronous on purpose: this runs while a `task` query is being answered,
+   * and that answer must stay millisecond-scale. A conversation without a live
+   * Agent has no synchronous source, so the fields are omitted rather than
+   * measured by waking it.
+   * @param sessionId - session identity.
+   * @returns the measurement, or `undefined` when the session is not live.
+   */
+  liveContext?(sessionId: string): ContextMeasurement | undefined
 }
 
 /** One finished attempt, ready to be written as a result file. */
@@ -160,7 +204,20 @@ export interface DispatchOutcome {
   readonly body: string
   /** Failure reason, present exactly for `error`. */
   readonly error?: string
+  /** Whether the requested pre-dispatch compaction ran, when one was asked for. */
+  readonly compacted?: boolean
 }
+
+/**
+ * Failure text for `compact: true` on a task that names no conversation.
+ *
+ * A conversation this task would create has no history, so there is nothing to
+ * compact. Reporting that rather than creating the session and pretending the
+ * request was honoured is the only answer that tells the upstream what to fix.
+ */
+export const COMPACT_WITHOUT_SESSION = 'compact: true requires a session_id: a new conversation'
+  + ' has no history to compact. Name the conversation to compact with session_id,'
+  + ' or drop compact to start a fresh one.'
 
 /**
  * Explain that a named conversation is busy.
@@ -237,6 +294,17 @@ export async function dispatchTask(
 ): Promise<DispatchOutcome> {
   let sessionId = task.sessionId
   if (sessionId === '') {
+    // Checked before anything is created: a compaction with no conversation to
+    // compact cannot be honoured, and opening a session only to fail would
+    // leave the GUI with a conversation nobody asked for.
+    if (task.compact) {
+      return {
+        sessionId: '',
+        status: 'error',
+        body: COMPACT_WITHOUT_SESSION,
+        error: COMPACT_WITHOUT_SESSION,
+      }
+    }
     sessionId = await port.create(task.cwd)
   } else if (port.status(sessionId) === 'running') {
     return { sessionId, status: 'error', body: busyMessage(sessionId), error: 'session-busy' }
@@ -250,6 +318,7 @@ export async function dispatchTask(
   const outcome = await port.run(sessionId, composePrompt(task), {
     mode: task.mode,
     signal: options.signal,
+    compact: task.compact,
     onProgress: options.onProgress,
     ...(options.onApproval === undefined ? {} : { onApproval: options.onApproval }),
   })
@@ -281,8 +350,13 @@ export function interpret(sessionId: string, outcome: RunOutcome): DispatchOutco
             + ' Dispatch it again once the inbox is watching.',
           error: 'plugin-stopped',
         }
-    case 'settled':
-      return interpretReason(sessionId, outcome.text, outcome.reason)
+    case 'settled': {
+      const reported = interpretReason(sessionId, outcome.text, outcome.reason)
+      // Only a task that asked for a compaction reports whether one ran, so a
+      // result file written before this feature existed stays byte for byte the
+      // same when read back.
+      return outcome.compacted === undefined ? reported : { ...reported, compacted: outcome.compacted }
+    }
   }
 }
 

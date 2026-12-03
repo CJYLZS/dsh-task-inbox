@@ -19,6 +19,7 @@ import type {
   SessionStatus,
 } from '../src/dispatch.ts'
 import type { ProgressEvent } from '../src/progress.ts'
+import type { ContextMeasurement } from '../src/measure.ts'
 import { formatResult, splitFrontmatter } from '../src/protocol.ts'
 
 /** Directories this test created, removed when it finishes. */
@@ -66,6 +67,16 @@ class FakePort implements SessionPort {
   readonly approvalRequests: ApprovalRequestInfo[] = []
   /** The answers the worker gave back, in request order. */
   readonly approvalAnswers: ApprovalAnswer[] = []
+  /** What `measure` reports for a finished task; `undefined` means no source. */
+  measurement: ContextMeasurement | undefined
+  /** What `liveContext` reports while a task runs; `undefined` means no source. */
+  live: ContextMeasurement | undefined
+  /** Sessions `measure` was asked about, in order. */
+  readonly measured: string[] = []
+  /** Whether each admitted turn asked for a pre-dispatch compaction. */
+  readonly compactRequests: boolean[] = []
+  /** When set, `measure` throws instead of answering. */
+  measureThrows = false
 
   /**
    * @param sessionId - session identity.
@@ -93,6 +104,7 @@ class FakePort implements SessionPort {
    */
   async run(sessionId: string, prompt: string, options: RunOptions): Promise<RunOutcome> {
     this.prompts.push({ sessionId, prompt })
+    this.compactRequests.push(options.compact === true)
     for (const event of this.emits) options.onProgress(event)
     // Stand in for the host asking a permission question mid-turn: the run does
     // not continue until the worker's forwarder answers it.
@@ -128,6 +140,23 @@ class FakePort implements SessionPort {
       else options.signal.addEventListener('abort', stop, { once: true })
     })
     return Promise.race([gate, abandoned])
+  }
+
+  /**
+   * @param sessionId - session asked about.
+   * @returns the measurement this fake was told to report.
+   */
+  async measure(sessionId: string): Promise<ContextMeasurement | undefined> {
+    this.measured.push(sessionId)
+    if (this.measureThrows) throw new Error('measurement backend failed')
+    return this.measurement
+  }
+
+  /**
+   * @returns the live context level this fake was told to report.
+   */
+  liveContext(): ContextMeasurement | undefined {
+    return this.live
   }
 }
 
@@ -218,6 +247,14 @@ function fieldsOf(text: string): ReadonlyMap<string, string> {
 /** A `task` answer narrowed to the fields these tests read. */
 interface LiveAnswer {
   readonly state: string
+  readonly result?: {
+    readonly status: string
+    readonly session_id: string
+    readonly context_tokens?: number
+    readonly context_window?: number
+    readonly context_ratio?: number
+    readonly compacted?: boolean
+  } | null
   readonly progress?: {
     readonly session_id: string | null
     readonly elapsed_sec: number
@@ -227,6 +264,9 @@ interface LiveAnswer {
     readonly window_sec: number
     readonly omitted_entries: number
     readonly recent: readonly { readonly at_sec: number; readonly text: string }[]
+    readonly context_tokens?: number
+    readonly context_window?: number
+    readonly context_ratio?: number
   }
 }
 
@@ -470,7 +510,7 @@ test('a query this worker cannot read is answered with its reason', async () => 
   const fields = fieldsOf(answer)
   assert.equal(fields.get('ok'), 'false')
   assert.equal(fields.get('query_id'), 'q-bad')
-  assert.match(fields.get('error') ?? '', /must be one of status \| task/u)
+  assert.match(fields.get('error') ?? '', /must be one of status \| task \| session/u)
   assert.deepEqual(bodyOf(answer), { error: fields.get('error') })
   await service.stop()
 })
@@ -534,6 +574,8 @@ test('a task query answered while the task runs reports what the turn is doing',
   assert.equal(progress.last_tool, 'read')
   assert.deepEqual(progress.recent.map(sample => sample.text), ['Reading the retry loop first.'])
   assert.equal(progress.omitted_entries, 0)
+  // No live measurement source, so the fields are absent rather than zero.
+  assert.equal('context_tokens' in progress, false)
 
   held.resolve({ kind: 'settled', text: 'Found it.', reason: { kind: 'completed' } })
   await waitForFile(join(dir, 'result-live.md'))
@@ -1093,4 +1135,161 @@ test('cancelling one concurrent task leaves the other running task untouched', a
   assert.equal(fieldsOf(r2).get('status'), 'done')
   await waitUntil(() => service.status().runningIds.length === 0)
   await service.stop()
+})
+
+test('a finished task reports the session context level it measured', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-ctx.md'), '---\ncwd: "d:/code/p"\nsession_id: "session-ctx"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  port.measurement = { contextTokens: 12345, contextWindow: 200000 }
+  const service = await worker(dir, port)
+  try {
+    const result = await waitForFile(join(dir, 'result-ctx.md'))
+    const fields = fieldsOf(result)
+    assert.equal(fields.get('context_tokens'), '12345')
+    assert.equal(fields.get('context_window'), '200000')
+    assert.equal(fields.get('context_ratio'), '0.062')
+    // The measurement is of the conversation that just ran, not of anything else.
+    assert.deepEqual(port.measured, ['session-ctx'])
+
+    // The same numbers travel in a `task` answer, so an orchestrator that lost
+    // the result file can still decide whether the next dispatch needs a compaction.
+    await writeFile(join(dir, 'query-q-ctx.md'), '---\nkind: "task"\ntarget: "ctx"\n---\n')
+    const body = bodyOf(await waitForFile(join(dir, 'answer-q-ctx.md'))) as LiveAnswer
+    assert.equal(body.state, 'finished')
+    assert.equal(body.result?.context_tokens, 12345)
+    assert.equal(body.result?.context_window, 200000)
+    assert.equal(body.result?.context_ratio, 0.062)
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a deployment with no measurement source writes no context fields at all', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-nomeasure.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  port.measureThrows = true
+  const service = await worker(dir, port)
+  try {
+    const result = await waitForFile(join(dir, 'result-nomeasure.md'))
+    assert.equal(fieldsOf(result).get('status'), 'done')
+    // A measurement that throws loses a number, never the result: the upstream
+    // is blocked on this file.
+    for (const key of ['context_tokens', 'context_window', 'context_ratio', 'compacted']) {
+      assert.equal(fieldsOf(result).get(key), undefined, key)
+    }
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a compact task records whether the compaction actually ran', async () => {
+  for (const ran of [true, false]) {
+    const dir = await inbox()
+    const port = new FakePort()
+    port.outcome = { kind: 'settled', text: 'Compacted run.', reason: { kind: 'completed' }, compacted: ran }
+    const service = await worker(dir, port)
+    try {
+      await writeFile(
+        join(dir, 'task-c.md'),
+        '---\ncwd: "d:/code/p"\nsession_id: "session-c"\ncompact: true\n---\n\nContinue.\n',
+      )
+      const result = await waitForFile(join(dir, 'result-c.md'))
+      assert.equal(fieldsOf(result).get('status'), 'done')
+      assert.equal(fieldsOf(result).get('compacted'), String(ran))
+      // The request reached the port, which is what actually compacts.
+      assert.deepEqual(port.compactRequests, [true])
+    } finally {
+      await service.stop()
+    }
+  }
+})
+
+test('a compact task without a session is refused before any conversation is opened', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-nosession.md'), '---\ncwd: "d:/code/p"\ncompact: true\n---\n\nContinue.\n')
+  const port = new FakePort()
+  const service = await worker(dir, port)
+  try {
+    const result = await waitForFile(join(dir, 'result-nosession.md'))
+    const fields = fieldsOf(result)
+    assert.equal(fields.get('status'), 'error')
+    assert.match(fields.get('error') ?? '', /no history to compact/u)
+    assert.deepEqual(port.created, [])
+    assert.deepEqual(port.prompts, [])
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a running task query reports the live context level', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-live-ctx.md'), '---\ncwd: "d:/code/p"\n---\n\nLong job.\n')
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.live = { contextTokens: 64000, contextWindow: 128000 }
+  const service = await worker(dir, port)
+  try {
+    await waitUntil(() => port.prompts.length === 1)
+    await writeFile(join(dir, 'query-q-live-ctx.md'), '---\nkind: "task"\ntarget: "live-ctx"\n---\n')
+    const body = bodyOf(await waitForFile(join(dir, 'answer-q-live-ctx.md'))) as LiveAnswer
+    assert.equal(body.state, 'running')
+    assert.equal(body.progress?.context_tokens, 64000)
+    assert.equal(body.progress?.context_window, 128000)
+    assert.equal(body.progress?.context_ratio, 0.5)
+  } finally {
+    held.resolve({ kind: 'settled', text: 'Done.', reason: { kind: 'completed' } })
+    await service.stop()
+  }
+})
+
+test('a session query reports idle, running, and cold without waking the conversation', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  port.statuses.set('session-idle', 'idle')
+  port.statuses.set('session-running', 'running')
+  port.measurement = { contextTokens: 64000, contextWindow: 128000 }
+  const service = await worker(dir, port)
+  try {
+    const cases = [
+      ['session-idle', 'idle'],
+      ['session-running', 'running'],
+      ['session-cold', 'cold'],
+    ] as const
+    for (const [sessionId, expected] of cases) {
+      const queryId = `q-${sessionId}`
+      await writeFile(join(dir, `query-${queryId}.md`), `---\nkind: "session"\ntarget: ${JSON.stringify(sessionId)}\n---\n`)
+      const answer = await waitForFile(join(dir, `answer-${queryId}.md`))
+      assert.equal(fieldsOf(answer).get('kind'), 'session')
+      assert.equal(fieldsOf(answer).get('target'), sessionId)
+      assert.deepEqual(bodyOf(answer), {
+        session_id: sessionId,
+        status: expected,
+        context_tokens: 64000,
+        context_window: 128000,
+        context_ratio: 0.5,
+      })
+    }
+    // The same read answers every case, including the cold one: nothing was woken.
+    assert.deepEqual(port.measured, ['session-idle', 'session-running', 'session-cold'])
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a session query without a target is refused with a reason the client can act on', async () => {
+  const dir = await inbox()
+  const service = await worker(dir, new FakePort())
+  try {
+    await writeFile(join(dir, 'query-q-empty-session.md'), '---\nkind: "session"\n---\n')
+    const answer = await waitForFile(join(dir, 'answer-q-empty-session.md'))
+    const fields = fieldsOf(answer)
+    assert.equal(fields.get('ok'), 'false')
+    assert.equal(fields.get('kind'), '')
+    assert.match(fields.get('error') ?? '', /target is required for a "session" query/u)
+  } finally {
+    await service.stop()
+  }
 })

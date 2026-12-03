@@ -70,9 +70,31 @@ export type {
   ResultStatus,
   TaskMode,
 } from './protocol.ts'
-export { formatAnswer, parseQuery } from './query.ts'
+export { formatAnswer, parseQuery, QUERY_KINDS, SESSION_STATES } from './query.ts'
 export { CANCEL_OUTCOMES, formatCancelAck, parseCancel } from './cancel.ts'
 export type { CancelAck, CancelOutcome, InboxCancel } from './cancel.ts'
+export {
+  contextRatio,
+  liveContextLevel,
+  measurementFromMeter,
+  measurementFromProjection,
+  measureSession,
+  readProjectionMeasurement,
+} from './measure.ts'
+export type {
+  ContextMeasurement,
+  ContextPressureLike,
+  MeteredAgent,
+  SessionObservationLike,
+  SessionQueryLike,
+  TokenMeterLike,
+} from './measure.ts'
+export { compactionFor, NO_COMPACTION_BACKEND_MESSAGE } from './compaction.ts'
+export type {
+  AgentPresetsLike,
+  CompactionAgentLike,
+  CompactionEngineLike,
+} from './compaction.ts'
 export {
   APPROVAL_ACK_OUTCOMES,
   APPROVAL_DECISIONS,
@@ -96,6 +118,8 @@ export type {
   InboxAnswer,
   InboxQuery,
   QueryKind,
+  SessionPayload,
+  SessionState,
   StatusPayload,
   TaskPayload,
   TaskResult,
@@ -111,7 +135,7 @@ export {
 export type { PendingApprovalSummary, ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
 export { answerBoundMs } from './inbox-service.ts'
 export type { InboxStatus } from './inbox-service.ts'
-export { composePrompt, dispatchTask } from './dispatch.ts'
+export { COMPACT_WITHOUT_SESSION, composePrompt, dispatchTask } from './dispatch.ts'
 export type { ApprovalAnswer, ApprovalRequestInfo, DispatchOutcome, SessionPort } from './dispatch.ts'
 
 /** Plugin identity in cordis diagnostics. */

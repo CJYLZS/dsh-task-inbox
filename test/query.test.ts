@@ -110,19 +110,77 @@ test('a query body is ignored, so an upstream may leave notes in it', () => {
   assert.equal(parsed.ok, true)
 })
 
-test('a missing kind names both answerable kinds', () => {
+test('a missing kind names every answerable kind', () => {
   const parsed = parseQuery('q4', '---\nquery_id: "q4"\n---\n')
   assert.equal(parsed.ok, false)
   if (!parsed.ok) {
     assert.match(parsed.error, /status/u)
     assert.match(parsed.error, /task/u)
+    assert.match(parsed.error, /session/u)
   }
 })
 
 test('an unknown kind is refused instead of answered as something else', () => {
   const parsed = parseQuery('q5', '---\nkind: "everything"\n---\n')
   assert.equal(parsed.ok, false)
-  if (!parsed.ok) assert.match(parsed.error, /must be one of status \| task/u)
+  if (!parsed.ok) assert.match(parsed.error, /must be one of status \| task \| session/u)
+})
+
+test('a session query carries the conversation it asks about', () => {
+  const parsed = parseQuery('q6', '---\nkind: "session"\ntarget: "session-3f2a91c4"\n---\n')
+  assert.deepEqual(parsed, {
+    ok: true,
+    query: { id: 'q6', kind: 'session', target: 'session-3f2a91c4', progressLimit: 5, progressWindowSec: 0 },
+  })
+})
+
+test('a session query without a target is refused, because it names no conversation', () => {
+  const parsed = parseQuery('q6', '---\nkind: "session"\n---\n')
+  assert.equal(parsed.ok, false)
+  if (!parsed.ok) assert.match(parsed.error, /target is required for a "session" query/u)
+})
+
+test('a session target need not look like a task id: it never names a file', () => {
+  const parsed = parseQuery('q6', '---\nkind: "session"\ntarget: "abc.def-123"\n---\n')
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.equal(parsed.query.target, 'abc.def-123')
+})
+
+test('a session answer reports the live state and only the numbers it has', () => {
+  const text = formatAnswer({
+    queryId: 'q7',
+    kind: 'session',
+    target: 'session-abc',
+    worstCaseMs: 1150,
+    payload: {
+      session_id: 'session-abc',
+      status: 'idle',
+      context_tokens: 4200,
+      context_window: 128000,
+      context_ratio: 0.033,
+    },
+  })
+  const { fields, body } = readAnswer(text)
+  assert.equal(fields.get('kind'), 'session')
+  assert.equal(fields.get('target'), 'session-abc')
+  assert.deepEqual(body, {
+    session_id: 'session-abc',
+    status: 'idle',
+    context_tokens: 4200,
+    context_window: 128000,
+    context_ratio: 0.033,
+  })
+})
+
+test('a cold session answer omits every number it could not read', () => {
+  const text = formatAnswer({
+    queryId: 'q8',
+    kind: 'session',
+    target: 'session-cold',
+    worstCaseMs: 1150,
+    payload: { session_id: 'session-cold', status: 'cold' },
+  })
+  assert.deepEqual(readAnswer(text).body, { session_id: 'session-cold', status: 'cold' })
 })
 
 test('a task query without a target is refused', () => {

@@ -31,7 +31,7 @@ import {
 } from './progress.ts'
 
 /** The questions this plugin answers. */
-export const QUERY_KINDS = ['status', 'task'] as const
+export const QUERY_KINDS = ['status', 'task', 'session'] as const
 
 /** One answerable question. */
 export type QueryKind = typeof QUERY_KINDS[number]
@@ -42,13 +42,27 @@ export const TASK_STATES = ['unknown', 'queued', 'running', 'finished'] as const
 /** One reported task state. */
 export type TaskState = typeof TASK_STATES[number]
 
+/**
+ * The states a conversation can be reported in.
+ *
+ * `cold` covers every conversation this process holds no live Agent for — the
+ * one that exists on disk and the one that never did. The distinction costs a
+ * read this plugin does not own, and a `session` query never wakes a session to
+ * learn it; the context numbers, which do come from that session's own log,
+ * tell the caller whether there was anything to measure.
+ */
+export const SESSION_STATES = ['idle', 'running', 'cold'] as const
+
+/** One reported conversation state. */
+export type SessionState = typeof SESSION_STATES[number]
+
 /** One query parsed out of a query file. */
 export interface InboxQuery {
   /** Query identity, from the file name and confirmed by `query_id`. */
   readonly id: string
   /** Which question is asked. */
   readonly kind: QueryKind
-  /** Task id a `task` query asks about; empty for `status`. */
+  /** Task id a `task` query asks about, or session id a `session` query asks about; empty for `status`. */
   readonly target: string
   /**
    * Samples a `task` answer may carry, from `progress_limit`; already clamped
@@ -74,6 +88,35 @@ export interface TaskResult {
   readonly duration_sec: number
   /** Failure reason; `null` for a `done` result. */
   readonly error: string | null
+  /** Estimated next-request tokens of the session, when the result recorded one. */
+  readonly context_tokens?: number
+  /** Routed context-window capacity, when the result recorded one. */
+  readonly context_window?: number
+  /** Window-occupancy fraction, when both figures are known. */
+  readonly context_ratio?: number
+  /** Whether a requested pre-dispatch compaction ran; omitted when none was asked for. */
+  readonly compacted?: boolean
+}
+
+/**
+ * What a `session` query reports.
+ *
+ * Read-only and answerable for a cold conversation: the measurement comes from
+ * the session's own log, so asking what a conversation's context looks like
+ * never wakes it. Numbers are omitted rather than zeroed when no service
+ * answered, which is the same rule every other surface follows.
+ */
+export interface SessionPayload {
+  /** Conversation the answer is about. */
+  readonly session_id: string
+  /** Live turn state, or `cold` when this process holds no Agent for it. */
+  readonly status: SessionState
+  /** Estimated tokens the next request would cost, when readable. */
+  readonly context_tokens?: number
+  /** Routed context-window capacity, when known. */
+  readonly context_window?: number
+  /** Window-occupancy fraction, when both figures are known. */
+  readonly context_ratio?: number
 }
 
 /** What a `status` query reports. */
@@ -120,7 +163,7 @@ export type InboxAnswer =
     readonly kind: QueryKind | ''
     readonly target: string
     readonly worstCaseMs: number
-    readonly payload: StatusPayload | TaskPayload
+    readonly payload: StatusPayload | TaskPayload | SessionPayload
   }
   | {
     readonly queryId: string
@@ -175,6 +218,12 @@ export function parseQuery(id: string, source: string): QueryParseResult {
     if (!isFileId(target)) {
       return reject(`frontmatter target must be a task id, got ${JSON.stringify(target)}`)
     }
+  }
+  // A session id never becomes part of a file name, so it only has to be
+  // present: refusing one for looking unlike a task id would reject a real
+  // conversation the host itself named.
+  if (kind === 'session' && target === '') {
+    return reject('frontmatter target is required for a "session" query: name the session_id to report on')
   }
 
   const limitRaw = block.fields.get('progress_limit')

@@ -20,6 +20,7 @@
  */
 
 import { isAbsolute } from 'node:path'
+import { contextRatio } from './measure.ts'
 import { truncateText } from './text.ts'
 
 /** Prefix of a task file name. */
@@ -238,6 +239,14 @@ export interface InboxTask {
   readonly sessionId: string
   /** Requested behaviour: carried into the prompt and applied as the session's sandbox mode. */
   readonly mode: TaskMode
+  /**
+   * Compact the conversation before this task's prompt is admitted.
+   *
+   * Only meaningful together with a named `sessionId`: a conversation this task
+   * is about to create has no history to compact, so the pair is refused rather
+   * than silently ignored.
+   */
+  readonly compact: boolean
   /** Markdown body, already trimmed. */
   readonly body: string
 }
@@ -268,6 +277,27 @@ export interface InboxResult {
   readonly error?: string
   /** Model summary, already truncated to the configured budget. */
   readonly body: string
+  /**
+   * Estimated tokens the session's next request would cost, when it was
+   * readable. Omitted rather than zero when no measurement service answered.
+   */
+  readonly contextTokens?: number
+  /** Routed context-window capacity of that session, when known. */
+  readonly contextWindow?: number
+  /**
+   * How full the window was, as a three-decimal fraction.
+   *
+   * Derived from the two figures above, and omitted exactly when either is
+   * missing: a ratio without a denominator would be invented.
+   */
+  readonly contextRatio?: number
+  /**
+   * Whether the requested pre-dispatch compaction ran.
+   *
+   * Present only for a task that asked with `compact: true`: `false` means the
+   * backend found no safe range and the prompt was admitted as it stood.
+   */
+  readonly compacted?: boolean
 }
 
 /** One frontmatter block and the body that follows it. */
@@ -355,13 +385,31 @@ export function nonNegativeInteger(raw: string): number | undefined {
 }
 
 /**
+ * Read a non-negative decimal from a frontmatter scalar.
+ *
+ * Used by the one ratio field, which is a fraction rather than a count. The
+ * leading-digit requirement is what refuses `NaN`, `Infinity`, and exponent
+ * notation: this protocol writes a rounded plain decimal, so anything else is
+ * a hand edit that should not be trusted into an answer.
+ * @param raw - scalar as written.
+ * @returns the number, or `undefined` when it is not a non-negative decimal.
+ */
+export function nonNegativeDecimal(raw: string): number | undefined {
+  if (!/^\d+(?:\.\d+)?$/u.test(raw)) return undefined
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : undefined
+}
+
+/**
  * Parse one task file into the work order it describes.
  *
  * `cwd` and a non-empty body are required; `mode` defaults to `read-only` so a
- * producer that forgets the field gets the behaviour that cannot damage a tree.
- * Unknown keys are ignored, so a newer upstream may add its own metadata — and
- * an older one may still send `timeout_sec`, which this plugin no longer
- * interprets: a task runs until its turn ends or the upstream cancels it.
+ * producer that forgets the field gets the behaviour that cannot damage a tree,
+ * and `compact` defaults to `false` so a producer that predates it gets exactly
+ * the behaviour it had before. Unknown keys are ignored, so a newer upstream may
+ * add its own metadata — and an older one may still send `timeout_sec`, which
+ * this plugin no longer interprets: a task runs until its turn ends or the
+ * upstream cancels it.
  * @param id - task id derived from the file name.
  * @param source - complete task file contents.
  * @returns the task, or the reason the file was refused.
@@ -390,10 +438,19 @@ export function parseTask(id: string, source: string): TaskParseResult {
     return reject(`frontmatter mode must be one of ${TASK_MODES.join(' | ')}, got ${JSON.stringify(modeRaw)}`)
   }
 
+  // An unknown spelling is refused rather than read as `false`: a producer that
+  // wrote `compact: yes` meant to compact, and admitting the prompt uncompacted
+  // would silently do the opposite of what it asked.
+  const compactRaw = (block.fields.get('compact') ?? 'false').trim()
+  if (compactRaw !== 'true' && compactRaw !== 'false') {
+    return reject(`frontmatter compact must be true or false, got ${JSON.stringify(compactRaw)}`)
+  }
+  const compact = compactRaw === 'true'
+
   const body = block.body.trim()
   if (body === '') return reject('task body is empty; put the work order below the frontmatter block')
 
-  return { ok: true, task: { id, cwd, sessionId, mode, body } }
+  return { ok: true, task: { id, cwd, sessionId, mode, compact, body } }
 }
 
 /**
@@ -415,10 +472,17 @@ export function quoteScalar(value: string): string {
  * the upstream stores one `session_id` and reuses it on the next task to keep a
  * conversation going, and it never has to re-open the task file it may already
  * have archived.
+ *
+ * The context fields are optional on purpose. A composition with no measurement
+ * service writes none of them, so a result file stays byte for byte what an
+ * older reader expects; a reader that knows them gets the occupancy of the
+ * conversation it is about to continue, which is the number that decides
+ * whether the next dispatch should ask for a compaction.
  * @param result - the completed attempt.
  * @returns complete file contents, newline-terminated.
  */
 export function formatResult(result: InboxResult): string {
+  const ratio = result.contextRatio ?? contextRatio(result.contextTokens, result.contextWindow)
   const lines = [
     '---',
     `task_id: ${quoteScalar(result.taskId)}`,
@@ -427,6 +491,10 @@ export function formatResult(result: InboxResult): string {
     `cwd: ${quoteScalar(result.cwd)}`,
     `duration_sec: ${String(result.durationSec)}`,
     ...(result.error === undefined ? [] : [`error: ${quoteScalar(result.error)}`]),
+    ...(result.contextTokens === undefined ? [] : [`context_tokens: ${String(result.contextTokens)}`]),
+    ...(result.contextWindow === undefined ? [] : [`context_window: ${String(result.contextWindow)}`]),
+    ...(ratio === undefined ? [] : [`context_ratio: ${String(ratio)}`]),
+    ...(result.compacted === undefined ? [] : [`compacted: ${quoteScalar(result.compacted ? 'true' : 'false')}`]),
     '---',
     '',
     result.body.trim(),
@@ -452,6 +520,14 @@ export interface PublishedResult {
   readonly durationSec: number
   /** Failure reason, present exactly for `error` results. */
   readonly error?: string
+  /** Estimated next-request tokens, when the result recorded one. */
+  readonly contextTokens?: number
+  /** Routed context-window capacity, when the result recorded one. */
+  readonly contextWindow?: number
+  /** Stored window-occupancy fraction, when the result recorded one. */
+  readonly contextRatio?: number
+  /** Whether the requested pre-dispatch compaction ran. */
+  readonly compacted?: boolean
   /** Result body as written. */
   readonly body: string
 }
@@ -478,12 +554,30 @@ export function parseResult(source: string): PublishedResult | undefined {
   const durationSec = nonNegativeInteger(durationRaw)
   if (durationSec === undefined) return undefined
   const error = block.fields.get('error')
+  const tokensRaw = block.fields.get('context_tokens')
+  const windowRaw = block.fields.get('context_window')
+  const ratioRaw = block.fields.get('context_ratio')
+  const compactedRaw = block.fields.get('compacted')
+  const contextTokens = tokensRaw === undefined ? undefined : nonNegativeInteger(tokensRaw)
+  const contextWindow = windowRaw === undefined ? undefined : nonNegativeInteger(windowRaw)
+  // The stored ratio is preferred when it is readable, and recomputed when only
+  // its two inputs are: a file written before the field existed still answers
+  // the same question.
+  const contextStored = ratioRaw === undefined ? undefined : nonNegativeDecimal(ratioRaw)
+  const storedRatio = contextStored ?? contextRatio(contextTokens, contextWindow)
+  let compacted: boolean | undefined
+  if (compactedRaw === 'true') compacted = true
+  else if (compactedRaw === 'false') compacted = false
   return {
     status,
     sessionId,
     cwd,
     durationSec,
     ...(error === undefined || error === '' ? {} : { error }),
+    ...(contextTokens === undefined ? {} : { contextTokens }),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(storedRatio === undefined ? {} : { contextRatio: storedRatio }),
+    ...(compacted === undefined ? {} : { compacted }),
     body: block.body.trim(),
   }
 }

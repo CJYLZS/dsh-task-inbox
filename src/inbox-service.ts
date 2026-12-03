@@ -65,11 +65,13 @@ import {
   parseQuery,
   type InboxAnswer,
   type InboxQuery,
+  type SessionPayload,
   type StatusPayload,
   type TaskPayload,
   type TaskResult,
 } from './query.ts'
 import { ProgressBuffer, type ProgressSnapshot } from './progress.ts'
+import { contextRatio, type ContextMeasurement } from './measure.ts'
 import type { InboxConfig } from './config.ts'
 
 /** What the last finished task reported. */
@@ -394,12 +396,7 @@ export class InboxService {
     const directory = this.directory
     if (directory === undefined) return 'delegate'
     if (request.signal.aborted) return 'cancelled'
-    const settings = this.options.config()
-    const progress = attempt.progress.snapshot({
-      limit: 10,
-      windowSec: 0,
-      maxChars: settings.maxProgressChars,
-    })
+    const progress = this.snapshotFor(attempt.progress, 10, 0)
     const approvalId = makeApprovalId(attempt.task.id)
     const document: InboxApprovalRequest = {
       approvalId,
@@ -779,7 +776,7 @@ export class InboxService {
       // reporting the parse failure would answer a question it stopped asking.
       const task: InboxTask = parsed.ok
         ? parsed.task
-        : { id: cancel.target, cwd: '', sessionId: '', mode: 'read-only', body: '' }
+        : { id: cancel.target, cwd: '', sessionId: '', mode: 'read-only', compact: false, body: '' }
       const written = await this.publishCancelled(directory, task, cancel.reason)
       return {
         ...base,
@@ -956,6 +953,14 @@ export class InboxService {
             worstCaseMs,
             payload: await this.taskPayload(directory, query),
           }
+        case 'session':
+          return {
+            queryId: id,
+            kind: query.kind,
+            target: query.target,
+            worstCaseMs,
+            payload: await this.sessionPayload(query.target),
+          }
         default:
           // QUERY_KINDS is closed and parseQuery refuses anything outside it, so
           // this is unreachable until a kind is added in one place but not here.
@@ -981,6 +986,33 @@ export class InboxService {
       ...status.runningIds.length > 1 ? { running_ids: status.runningIds } : {},
       queued: status.queuedIds,
       last: status.last === undefined ? null : { id: status.last.id, status: status.last.status },
+    }
+  }
+
+  /**
+   * Read one conversation's live state and context level.
+   *
+   * This is a read of a session's own log, not of this worker's memory: a
+   * conversation that is cold is measured without being woken, which is what
+   * makes the query safe to ask about a conversation nobody is using. A session
+   * this process holds no Agent for is reported `cold` — including an id that
+   * never existed, because telling those apart would need a durable read this
+   * query deliberately does not depend on.
+   * @param sessionId - conversation the query named.
+   * @returns the reported state and whatever numbers could be read.
+   */
+  private async sessionPayload(sessionId: string): Promise<SessionPayload> {
+    const live = this.options.port.status(sessionId)
+    const measurement = await this.measuredContext(sessionId)
+    const tokens = measurement?.contextTokens
+    const window = measurement?.contextWindow
+    const ratio = contextRatio(tokens, window)
+    return {
+      session_id: sessionId,
+      status: live ?? 'cold',
+      ...(tokens === undefined ? {} : { context_tokens: tokens }),
+      ...(window === undefined ? {} : { context_window: window }),
+      ...(ratio === undefined ? {} : { context_ratio: ratio }),
     }
   }
 
@@ -1020,12 +1052,19 @@ export class InboxService {
         body: truncateResult(text.trim(), this.options.config().maxResultChars),
       }
     }
+    // Recomputed when the file carries the two inputs but no stored fraction,
+    // so a result written by an older build answers the same question.
+    const ratio = published.contextRatio ?? contextRatio(published.contextTokens, published.contextWindow)
     const result: TaskResult = {
       status: published.status,
       session_id: published.sessionId,
       cwd: published.cwd,
       duration_sec: published.durationSec,
       error: published.error ?? null,
+      ...(published.contextTokens === undefined ? {} : { context_tokens: published.contextTokens }),
+      ...(published.contextWindow === undefined ? {} : { context_window: published.contextWindow }),
+      ...ratio === undefined ? {} : { context_ratio: ratio },
+      ...(published.compacted === undefined ? {} : { compacted: published.compacted }),
     }
     return {
       state: 'finished',
@@ -1046,11 +1085,68 @@ export class InboxService {
    * @returns the block to report.
    */
   private progressSnapshot(progress: ProgressBuffer, query: InboxQuery): ProgressSnapshot {
+    return this.snapshotFor(progress, query.progressLimit, query.progressWindowSec)
+  }
+
+  /**
+   * Build one progress snapshot, including the live context level.
+   *
+   * The context read is the port's synchronous one, taken from the live Agent's
+   * own meter: a `task` query must answer in milliseconds, and an asynchronous
+   * projection read would either delay the answer or wake a conversation. The
+   * same block feeds a checkpoint report and an approval request, so a blocked
+   * or long-running task tells the orchestrator how full its context is without
+   * an extra query.
+   * @param progress - the attempt's in-memory progress buffer.
+   * @param limit - samples to report.
+   * @param windowSec - sample window in seconds; `0` means unlimited.
+   * @returns the snapshot to embed in an answer or approval request.
+   */
+  private snapshotFor(progress: ProgressBuffer, limit: number, windowSec: number): ProgressSnapshot {
+    const context = this.liveContext(progress.runningSessionId)
     return progress.snapshot({
-      limit: query.progressLimit,
-      windowSec: query.progressWindowSec,
+      limit,
+      windowSec,
       maxChars: this.options.config().maxProgressChars,
+      ...(context === undefined ? {} : { context }),
     })
+  }
+
+  /**
+   * Read one live conversation's context level, without failing the answer.
+   *
+   * A port that cannot measure — a fake in a test, or a deployment with no
+   * meter — leaves the fields out, and a port that throws on this session
+   * loses a number rather than the whole query.
+   * @param sessionId - conversation to measure, when one is known.
+   * @returns the measurement, or `undefined`.
+   */
+  private liveContext(sessionId: string | undefined): ContextMeasurement | undefined {
+    if (sessionId === undefined) return undefined
+    try {
+      return this.options.port.liveContext?.(sessionId)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Read one conversation's context level for a result file.
+   *
+   * Unlike {@link liveContext} this may read a cold session's log, which is the
+   * whole point: the conversation that just ran a task is usually still live,
+   * but a task that ended in a cancelled turn may already have been released,
+   * and its occupancy is still what the next dispatch needs to know.
+   * @param sessionId - conversation the attempt ran in, or empty when none was.
+   * @returns the measurement, or `undefined` when no service answered.
+   */
+  private async measuredContext(sessionId: string): Promise<ContextMeasurement | undefined> {
+    if (sessionId === '') return undefined
+    try {
+      return await this.options.port.measure?.(sessionId)
+    } catch {
+      return undefined
+    }
   }
 
   /**
@@ -1192,6 +1288,13 @@ export class InboxService {
       const message = describe(error)
       outcome = { sessionId: task.sessionId, status: 'error', body: message, error: message }
     }
+    // Measured after the turn, not before: the number the upstream wants is the
+    // occupancy of the conversation it is about to continue, and the turn just
+    // changed it. A port with no measurement service contributes nothing.
+    const measurement = await this.measuredContext(outcome.sessionId)
+    const tokens = measurement?.contextTokens
+    const window = measurement?.contextWindow
+    const ratio = contextRatio(tokens, window)
     const result: InboxResult = {
       taskId: task.id,
       status: outcome.status,
@@ -1199,6 +1302,10 @@ export class InboxService {
       cwd: task.cwd,
       durationSec: Math.max(0, Math.round((Date.now() - started) / 1000)),
       ...outcome.error === undefined ? {} : { error: outcome.error },
+      ...(tokens === undefined ? {} : { contextTokens: tokens }),
+      ...(window === undefined ? {} : { contextWindow: window }),
+      ...(ratio === undefined ? {} : { contextRatio: ratio }),
+      ...(outcome.compacted === undefined ? {} : { compacted: outcome.compacted }),
       body: truncateResult(
         // The upstream's own words, repeated where a human reads the outcome.
         outcome.error === 'cancelled' ? withCancelReason(outcome.body, attempt.cancelReason) : outcome.body,

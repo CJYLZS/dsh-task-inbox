@@ -148,3 +148,35 @@ test('the history is bounded, so an hour-long turn cannot grow it without limit'
   assert.equal(snapshot.recent.at(-1)?.text, `step ${PROGRESS_BUFFER_CAPACITY + 9}`)
   assert.equal(snapshot.recent.length + snapshot.omitted_entries, PROGRESS_BUFFER_CAPACITY)
 })
+
+test('the running session is named once the dispatcher reports it', () => {
+  const progress = buffer()
+  assert.equal(progress.runningSessionId, undefined)
+  progress.record({ kind: 'session', sessionId: 'session-3f2a91c4' })
+  assert.equal(progress.runningSessionId, 'session-3f2a91c4')
+})
+
+test('a supplied context level is reported with its derived fraction', () => {
+  const snapshot = buffer().snapshot({
+    ...LIMITS,
+    now: 0,
+    context: { contextTokens: 32000, contextWindow: 128000 },
+  })
+  assert.equal(snapshot.context_tokens, 32000)
+  assert.equal(snapshot.context_window, 128000)
+  assert.equal(snapshot.context_ratio, 0.25)
+})
+
+test('a context level with no window reports tokens but no fraction', () => {
+  const snapshot = buffer().snapshot({ ...LIMITS, now: 0, context: { contextTokens: 900 } })
+  assert.equal(snapshot.context_tokens, 900)
+  assert.equal('context_window' in snapshot, false)
+  assert.equal('context_ratio' in snapshot, false)
+})
+
+test('no context source leaves every field out instead of reporting zero', () => {
+  const snapshot = buffer().snapshot({ ...LIMITS, now: 0 })
+  assert.equal('context_tokens' in snapshot, false)
+  assert.equal('context_window' in snapshot, false)
+  assert.equal('context_ratio' in snapshot, false)
+})

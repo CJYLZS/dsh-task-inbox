@@ -391,6 +391,9 @@ function parseProgress(value: unknown): ProgressSnapshot | undefined {
     recent.push({ at_sec: entry.at_sec, text: entry.text })
   }
   const pending = parsePendingApproval(record.pending_approval)
+  const contextTokens = optionalNumber(record.context_tokens)
+  const contextWindow = optionalNumber(record.context_window)
+  const contextRatioValue = optionalNumber(record.context_ratio)
   return {
     session_id: sessionId,
     elapsed_sec: elapsedSec,
@@ -401,7 +404,23 @@ function parseProgress(value: unknown): ProgressSnapshot | undefined {
     omitted_entries: omittedEntries,
     recent,
     ...(pending === undefined ? {} : { pending_approval: pending }),
+    ...(contextTokens === undefined ? {} : { context_tokens: contextTokens }),
+    ...(contextWindow === undefined ? {} : { context_window: contextWindow }),
+    ...(contextRatioValue === undefined ? {} : { context_ratio: contextRatioValue }),
   }
+}
+
+/**
+ * Read an optional number out of a progress block.
+ *
+ * A missing field and a malformed one read the same way — as absent — because
+ * the occupancy is decoration on the snapshot: refusing the whole request over
+ * it would block a turn on a cosmetic field.
+ * @param value - value from the parsed JSON body.
+ * @returns the number, or `undefined` when absent or unusable.
+ */
+function optionalNumber(value: unknown): number | undefined {
+  return isFiniteNumber(value) ? value : undefined
 }
 
 /**

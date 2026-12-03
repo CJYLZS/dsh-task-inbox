@@ -18,6 +18,7 @@
  * @module dsh-task-inbox/progress
  */
 
+import { contextRatio, type ContextMeasurement } from './measure.ts'
 import { truncateText } from './text.ts'
 
 /**
@@ -111,6 +112,17 @@ export interface ProgressSnapshot {
   readonly recent: readonly ProgressSample[]
   /** Approval the turn is blocked on; omitted when none is pending. */
   readonly pending_approval?: PendingApprovalSummary
+  /**
+   * Estimated tokens the running session's next request would cost.
+   *
+   * Omitted when the attempt's conversation is not live or the composition has
+   * no meter: a `task` query never wakes a conversation to measure it.
+   */
+  readonly context_tokens?: number
+  /** Routed context-window capacity of that conversation, when known. */
+  readonly context_window?: number
+  /** How full the window is, as a three-decimal fraction, when both figures are known. */
+  readonly context_ratio?: number
 }
 
 /** What one snapshot is limited by. */
@@ -123,6 +135,13 @@ export interface ProgressSnapshotOptions {
   readonly maxChars: number
   /** Observation time; defaults to now, and tests pin it. */
   readonly now?: number
+  /**
+   * Context level of the running conversation, read synchronously by the caller.
+   *
+   * Passed in rather than read here so this module stays a value object: the
+   * worker owns the port, and the buffer never learns about the host.
+   */
+  readonly context?: ContextMeasurement
 }
 
 /** One recorded sample, kept with its observation time. */
@@ -153,6 +172,18 @@ export class ProgressBuffer {
   constructor(startedAt = Date.now()) {
     this.startedAt = startedAt
     this.lastActivityAt = startedAt
+  }
+
+  /**
+   * The conversation this attempt is running in.
+   *
+   * Reported by the port before the turn starts, so a `task` query answered
+   * while the task is still queued has nothing to report: the session does not
+   * exist yet.
+   * @returns the session identity, or `undefined` before one was reported.
+   */
+  get runningSessionId(): string | undefined {
+    return this.sessionId
   }
 
   /**
@@ -244,6 +275,9 @@ export class ProgressBuffer {
       break
     }
     recent.reverse()
+    const tokens = options.context?.contextTokens
+    const window = options.context?.contextWindow
+    const ratio = contextRatio(tokens, window)
     return {
       session_id: this.sessionId ?? null,
       elapsed_sec: this.secondsSince(now),
@@ -254,6 +288,9 @@ export class ProgressBuffer {
       omitted_entries: eligible.length - recent.length,
       recent,
       ...(this.pendingApproval === undefined ? {} : { pending_approval: this.pendingApproval }),
+      ...(tokens === undefined ? {} : { context_tokens: tokens }),
+      ...(window === undefined ? {} : { context_window: window }),
+      ...(ratio === undefined ? {} : { context_ratio: ratio }),
     }
   }
 

@@ -20,7 +20,6 @@ import {
   type ApprovalOutcome,
   type ApprovalRequestEvent,
 } from '../src/session-port.ts'
-
 /** One `session.append` call the fake agent recorded. */
 interface Appended {
   readonly type: string
@@ -349,4 +348,210 @@ test('cancelling the attempt settles a pending approval as cancelled', async () 
   assert.equal(await pending, 'cancelled')
   assert.equal(forwarded?.aborted, true)
   await running
+})
+
+/** One fake compaction engine's call, tagged with where the engine was mounted. */
+interface CompactCall {
+  readonly where: 'presets' | 'agent' | 'host'
+  readonly agent: unknown
+  readonly signal: AbortSignal
+}
+
+/** A host whose compaction mounts and behavior a test controls. */
+interface CompactHost {
+  readonly ctx: Context
+  /** Every append, compaction, and prompt, in order. */
+  readonly order: string[]
+  /** Every engine call, in order. */
+  readonly calls: CompactCall[]
+  /** How many prompts were admitted. */
+  readonly prompts: () => number
+}
+
+/**
+ * Build a host with a compaction engine at one or more mounts.
+ *
+ * `where` lists the mounts that exist. Each installed engine is independent, so
+ * a test that names two proves which one the port resolved by looking at the
+ * call it recorded.
+ * @param options - mounts to install, and what an engine does when it runs.
+ * @returns the host.
+ */
+function compactHost(options: {
+  readonly where?: readonly ('presets' | 'agent' | 'host')[]
+  readonly behavior?: (signal: AbortSignal) => Promise<unknown | null>
+}): CompactHost {
+  const order: string[] = []
+  const calls: CompactCall[] = []
+  const install = (where: CompactCall['where']): unknown => {
+    if (options.where?.includes(where) !== true) return undefined
+    return {
+      async compactNow(agent: unknown, signal: AbortSignal): Promise<unknown | null> {
+        order.push(`compact:${where}`)
+        calls.push({ where, agent, signal })
+        const behavior = options.behavior ?? (async () => ({ compactionId: 'c1' }))
+        return await behavior(signal)
+      },
+    }
+  }
+  const agent = {
+    status: 'idle',
+    cancel: () => {},
+    session: {
+      id: 'session-1',
+      append: (type: string): void => { order.push(`append:${type}`) },
+    },
+    ctx: { get: (name: string) => (name === 'compaction' ? install('agent') : undefined) },
+  }
+  const presets = {
+    serviceFor: (_agent: unknown, name: string) => (name === 'compaction' ? install('presets') : undefined),
+  }
+  let promptCount = 0
+  let listener: ((session: { readonly id: string }, event: unknown) => void) | undefined
+  const controller = {
+    async prompt(): Promise<void> {
+      promptCount += 1
+      order.push('prompt')
+      listener?.({ id: 'session-1' }, { type: 'turn/start', data: { turn: 1 } })
+      listener?.({ id: 'session-1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+    async resolveAgent(): Promise<{ readonly agent: unknown }> {
+      order.push('resolve')
+      return { agent }
+    },
+  } as unknown as SessionController
+  const ctx = {
+    agents: { get: () => agent },
+    get: (name: string) => {
+      if (name === 'sessionController') return controller
+      if (name === 'agentPresets') return presets
+      if (name === 'compaction') return install('host')
+      return undefined
+    },
+    on: (name: string, handler: (...args: never[]) => unknown) => {
+      if (name === 'session/event') listener = handler as unknown as typeof listener
+      return () => {}
+    },
+  } as unknown as Context
+  return { ctx, order, calls, prompts: () => promptCount }
+}
+
+/**
+ * Run one task through a host.
+ * @param host - fake host.
+ * @param options - compaction request and cancellation.
+ * @returns how the attempt ended.
+ */
+function runCompact(
+  host: CompactHost,
+  options: { readonly compact?: boolean; readonly signal?: AbortSignal } = {},
+): Promise<RunOutcome> {
+  return createSessionPort(host.ctx).run('session-1', 'work order', {
+    mode: 'edit',
+    signal: options.signal ?? new AbortController().signal,
+    compact: options.compact ?? true,
+    onProgress: () => {},
+  })
+}
+
+test('a compact task with no reachable backend fails before its prompt is admitted', async () => {
+  const host = compactHost({ where: [] })
+  await assert.rejects(runCompact(host), /no compaction backend is reachable/u)
+  assert.deepEqual(host.order, ['append:sandbox/mode'])
+  assert.equal(host.prompts(), 0)
+})
+
+test('a compaction that returns a result is recorded and the prompt follows it', async () => {
+  const host = compactHost({ where: ['presets'] })
+  const outcome = await runCompact(host)
+  assert.deepEqual(host.order, ['append:sandbox/mode', 'compact:presets', 'prompt'])
+  assert.equal(outcome.kind, 'settled')
+  if (outcome.kind === 'settled') assert.equal(outcome.compacted, true)
+})
+
+test('the preset mount is preferred over the agent context and the host', async () => {
+  const host = compactHost({ where: ['presets', 'agent', 'host'] })
+  await runCompact(host)
+  assert.deepEqual(host.calls.map(call => call.where), ['presets'])
+})
+
+test('the agent context answers when no preset mount provides the backend', async () => {
+  const host = compactHost({ where: ['agent', 'host'] })
+  await runCompact(host)
+  assert.deepEqual(host.calls.map(call => call.where), ['agent'])
+})
+
+test('the host context remains the headless fallback', async () => {
+  const host = compactHost({ where: ['host'] })
+  await runCompact(host)
+  assert.deepEqual(host.calls.map(call => call.where), ['host'])
+})
+
+test('a compaction that finds no safe range still admits the prompt', async () => {
+  const host = compactHost({ where: ['host'], behavior: async () => null })
+  const outcome = await runCompact(host)
+  assert.deepEqual(host.order, ['append:sandbox/mode', 'compact:host', 'prompt'])
+  assert.equal(outcome.kind, 'settled')
+  if (outcome.kind === 'settled') assert.equal(outcome.compacted, false)
+})
+
+test('a compaction that fails reports the reason and admits no prompt', async () => {
+  const host = compactHost({
+    where: ['host'],
+    behavior: async () => { throw new Error('summarizer exhausted its retries') },
+  })
+  await assert.rejects(runCompact(host), /could not compact session "session-1".*summarizer exhausted/u)
+  assert.equal(host.prompts(), 0)
+  assert.equal(host.order.includes('prompt'), false)
+})
+
+test('a task that did not ask for compaction never consults the backend', async () => {
+  const host = compactHost({ where: ['presets', 'agent', 'host'] })
+  const outcome = await runCompact(host, { compact: false })
+  assert.deepEqual(host.calls, [])
+  assert.equal(outcome.kind, 'settled')
+  if (outcome.kind === 'settled') assert.equal(outcome.compacted, undefined)
+})
+
+test('a compaction abandoned by the attempt settles as a cancel and admits no prompt', async () => {
+  const attempt = new AbortController()
+  const host = compactHost({
+    where: ['host'],
+    behavior: async () => {
+      attempt.abort('cancelled')
+      throw new Error('compaction was aborted')
+    },
+  })
+  const outcome = await runCompact(host, { signal: attempt.signal })
+  assert.deepEqual(outcome, { kind: 'aborted', cause: 'cancelled' })
+  assert.equal(host.prompts(), 0)
+  assert.equal(host.order.includes('prompt'), false)
+})
+
+test('the port answers a measurement through the query service and the live meter', async () => {
+  const agent = { session: { id: 'session-1' } }
+  let disposed = 0
+  const ctx = {
+    agents: { get: () => agent },
+    get: (name: string) => {
+      if (name === 'sessionQuery') {
+        return {
+          async observeSession() {
+            return {
+              projections: { values: { contextPressure: { projectedTokens: 3000, contextWindow: 32000 } } },
+              [Symbol.dispose]: () => { disposed += 1 },
+            }
+          },
+        }
+      }
+      if (name === 'tokenMeter') {
+        return { measure: () => ({ totalTokens: 1234 }), contextPressure: () => ({ contextWindow: 32000 }) }
+      }
+      return undefined
+    },
+  } as unknown as Context
+  const port = createSessionPort(ctx)
+  assert.deepEqual(await port.measure?.('session-1'), { contextTokens: 3000, contextWindow: 32000 })
+  assert.deepEqual(port.liveContext?.('session-1'), { contextTokens: 1234, contextWindow: 32000 })
+  assert.equal(disposed, 1)
 })

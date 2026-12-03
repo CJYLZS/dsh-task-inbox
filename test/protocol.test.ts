@@ -41,9 +41,33 @@ test('a complete task file yields the work order it describes', () => {
       cwd: 'd:/code/my-project',
       sessionId: '',
       mode: 'edit',
+      compact: false,
       body: 'Fix the refresh race in src/auth and run the tests.',
     },
   })
+})
+
+test('compact defaults to false, so a producer that predates it behaves as before', () => {
+  const parsed = parseTask('20261201-152001', VALID)
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.equal(parsed.task.compact, false)
+})
+
+test('compact: true is carried through with the session it names', () => {
+  const source = VALID.replace('session_id: ""', 'session_id: "session-abc"').replace('mode: "edit"', 'mode: "edit"\ncompact: true')
+  const parsed = parseTask('20261201-152001', source)
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) {
+    assert.equal(parsed.task.compact, true)
+    assert.equal(parsed.task.sessionId, 'session-abc')
+  }
+})
+
+test('an unreadable compact value is refused instead of read as false', () => {
+  const source = VALID.replace('mode: "edit"', 'mode: "edit"\ncompact: yes')
+  const parsed = parseTask('20261201-152001', source)
+  assert.equal(parsed.ok, false)
+  if (!parsed.ok) assert.match(parsed.error, /compact must be true or false/u)
 })
 
 test('mode defaults to read-only, because forgetting it must not permit edits', () => {
@@ -194,6 +218,118 @@ test('a failure result carries its reason as a quotable scalar', () => {
   assert.equal('ok' in block, false)
   if ('ok' in block) return
   assert.equal(block.fields.get('error'), 'session "other" is already running')
+})
+
+test('a result without measurements writes none of the optional context fields', () => {
+  const text = formatResult({
+    taskId: 'a1',
+    status: 'done',
+    sessionId: 'session-abc',
+    cwd: 'd:/code/x',
+    durationSec: 2,
+    body: 'Done.',
+  })
+  for (const key of ['context_tokens', 'context_window', 'context_ratio', 'compacted']) {
+    assert.equal(text.includes(`${key}:`), false, key)
+  }
+})
+
+test('a result with measurements writes tokens, window, and the derived ratio', () => {
+  const text = formatResult({
+    taskId: 'a1',
+    status: 'done',
+    sessionId: 'session-abc',
+    cwd: 'd:/code/x',
+    durationSec: 2,
+    contextTokens: 12345,
+    contextWindow: 200000,
+    compacted: true,
+    body: 'Done.',
+  })
+  const block = splitFrontmatter(text)
+  assert.equal('ok' in block, false)
+  if ('ok' in block) return
+  assert.equal(block.fields.get('context_tokens'), '12345')
+  assert.equal(block.fields.get('context_window'), '200000')
+  assert.equal(block.fields.get('context_ratio'), '0.062')
+  assert.equal(block.fields.get('compacted'), 'true')
+})
+
+test('a compaction that found nothing to do is reported as false, not omitted', () => {
+  const text = formatResult({
+    taskId: 'a1',
+    status: 'done',
+    sessionId: 'session-abc',
+    cwd: 'd:/code/x',
+    durationSec: 2,
+    compacted: false,
+    body: 'Done.',
+  })
+  assert.match(text, /^compacted: "false"$/mu)
+})
+
+test('context fields written to a result read back as the same numbers', () => {
+  const text = formatResult({
+    taskId: 'a1',
+    status: 'done',
+    sessionId: 'session-abc',
+    cwd: 'd:/code/x',
+    durationSec: 9,
+    contextTokens: 50000,
+    contextWindow: 100000,
+    body: 'Done.',
+  })
+  const published = parseResult(text)
+  assert.ok(published !== undefined)
+  assert.equal(published.contextTokens, 50000)
+  assert.equal(published.contextWindow, 100000)
+  assert.equal(published.contextRatio, 0.5)
+  assert.equal(published.compacted, undefined)
+})
+
+test('a ratio is recomputed when a result records its inputs but not the fraction', () => {
+  const source = [
+    '---',
+    'task_id: "a1"',
+    'status: "done"',
+    'session_id: "session-abc"',
+    'cwd: "d:/code/x"',
+    'duration_sec: 1',
+    'context_tokens: 2500',
+    'context_window: 10000',
+    '---',
+    '',
+    'Done.',
+    '',
+  ].join('\n')
+  const published = parseResult(source)
+  assert.equal(published?.contextRatio, 0.25)
+})
+
+test('a malformed context field is dropped rather than trusted', () => {
+  const source = [
+    '---',
+    'task_id: "a1"',
+    'status: "done"',
+    'session_id: "session-abc"',
+    'cwd: "d:/code/x"',
+    'duration_sec: 1',
+    'context_tokens: many',
+    'context_window: 0',
+    'context_ratio: NaN',
+    'compacted: maybe',
+    '---',
+    '',
+    'Done.',
+    '',
+  ].join('\n')
+  const published = parseResult(source)
+  assert.ok(published !== undefined)
+  assert.equal(published.contextTokens, undefined)
+  assert.equal(published.contextWindow, 0)
+  // A zero window cannot produce a ratio: the denominator is not a capacity.
+  assert.equal(published.contextRatio, undefined)
+  assert.equal(published.compacted, undefined)
 })
 
 test('truncation keeps the marker inside the budget it reports on', () => {

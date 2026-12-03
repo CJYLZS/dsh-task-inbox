@@ -703,6 +703,9 @@ test('a checkpoint reports progress instead of killing the task, and exits 3', a
         window_sec: 1,
         omitted_entries: 0,
         recent: [{ at_sec: 10, text: 'Running the auth tests.' }],
+        context_tokens: 48000,
+        context_window: 128000,
+        context_ratio: 0.375,
       },
     })
     : undefined
@@ -722,6 +725,9 @@ test('a checkpoint reports progress instead of killing the task, and exits 3', a
     assert.match(res.stdout, /NOT interrupted/u)
     assert.match(res.stdout, /tool_calls: 4 \(last: run_command\)/u)
     assert.match(res.stdout, /Running the auth tests\./u)
+    assert.match(res.stdout, /context_tokens: 48000/u)
+    assert.match(res.stdout, /context_window: 128000/u)
+    assert.match(res.stdout, /context_ratio: 0\.375/u)
     assert.match(res.stdout, /wait checkpoint-1/u)
     assert.match(res.stdout, /cancel checkpoint-1 --reason/u)
 
@@ -1276,6 +1282,9 @@ function approvalProgress(): Record<string, unknown> {
     window_sec: 0,
     omitted_entries: 0,
     recent: [{ at_sec: 10, text: 'Applying the migration.' }],
+    context_tokens: 48000,
+    context_window: 128000,
+    context_ratio: 0.375,
   }
 }
 
@@ -1330,6 +1339,8 @@ test('dispatch wakes on a pending approval with its progress and exits 4', async
     assert.match(res.stdout, /progress: 12s elapsed, last sign of life 3s ago/u)
     assert.match(res.stdout, /tool_calls: 4 \(last: run_command\)/u)
     assert.match(res.stdout, /Applying the migration\./u)
+    assert.match(res.stdout, /context_tokens: 48000/u)
+    assert.match(res.stdout, /context_ratio: 0\.375/u)
     assert.match(res.stdout, /approve approval-e2e-abcdef --wait --checkpoint 5/u)
     assert.match(res.stdout, /reject approval-e2e-abcdef --wait --checkpoint 5/u)
     assert.match(res.stdout, /cancel approval-e2e --reason/u)
@@ -1556,4 +1567,225 @@ test('the task query writes its progress parameters verbatim and refuses a zero 
   assert.equal(refused.code, 2)
   assert.match(refused.stderr, /--limit must be a positive integer/u)
   assert.equal((await readdir(dir)).filter(name => name.startsWith('query-')).length, 1)
+})
+
+/** Build the answer document a worker writes for one `session` query. */
+function sessionAnswer(options: {
+  readonly queryId: string
+  readonly target: string
+  readonly status: string
+  readonly contextTokens?: number
+  readonly contextWindow?: number
+  readonly contextRatio?: number
+}): string {
+  return [
+    '---',
+    'ok: "true"',
+    'kind: "session"',
+    `query_id: ${JSON.stringify(options.queryId)}`,
+    `target: ${JSON.stringify(options.target)}`,
+    'worst_case_ms: 200',
+    '---',
+    '',
+    JSON.stringify({
+      session_id: options.target,
+      status: options.status,
+      ...(options.contextTokens === undefined ? {} : { context_tokens: options.contextTokens }),
+      ...(options.contextWindow === undefined ? {} : { context_window: options.contextWindow }),
+      ...(options.contextRatio === undefined ? {} : { context_ratio: options.contextRatio }),
+    }),
+    '',
+  ].join('\n')
+}
+
+test('session asks about one conversation and prints its state and context level', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.onQuery = request => request.kind === 'session'
+    ? sessionAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      status: 'idle',
+      contextTokens: 48000,
+      contextWindow: 128000,
+      contextRatio: 0.375,
+    })
+    : undefined
+  try {
+    const text = await runCli(['session', 'session-abc', '--dir', dir, '--probe-ms', '1000'])
+    assert.equal(text.code, 0, text.stderr)
+    assert.match(text.stdout, /^session_id: session-abc$/mu)
+    assert.match(text.stdout, /^status: idle$/mu)
+    assert.match(text.stdout, /^context_tokens: 48000$/mu)
+    assert.match(text.stdout, /^context_window: 128000$/mu)
+    assert.match(text.stdout, /^context_ratio: 0\.375$/mu)
+
+    const json = await runCli(['session', 'session-abc', '--dir', dir, '--probe-ms', '1000', '--json'])
+    assert.equal(json.code, 0, json.stderr)
+    const parsed = JSON.parse(json.stdout) as {
+      ok: boolean
+      kind: string
+      target: string
+      payload: { session_id: string; status: string; context_tokens: number; context_ratio: number }
+    }
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.kind, 'session')
+    assert.equal(parsed.target, 'session-abc')
+    assert.equal(parsed.payload.status, 'idle')
+    assert.equal(parsed.payload.context_tokens, 48000)
+    assert.equal(parsed.payload.context_ratio, 0.375)
+
+    // The answer is archived only when asked, exactly like every other read.
+    const archived = await runCli(['session', 'session-cold', '--dir', dir, '--probe-ms', '1000', '--archive'])
+    assert.equal(archived.code, 0, archived.stderr)
+    assert.equal(await countFiles(join(dir, 'archive'), 'answer-'), 1)
+  } finally {
+    await worker.stop()
+  }
+
+  // The query that was written names the kind and the conversation verbatim.
+  const sessionQuery = worker.queries.find(query => query.kind === 'session')
+  assert.ok(sessionQuery !== undefined)
+  assert.equal(readQuoted(sessionQuery.content, 'target'), 'session-abc')
+})
+
+test('session refuses an id-less invocation before writing a query', async () => {
+  const dir = await makeInbox()
+  const res = await runCli(['session', '--dir', dir])
+  assert.equal(res.code, 2)
+  assert.match(res.stderr, /requires a <session-id>/u)
+  assert.equal(await countFiles(dir, 'query-'), 0)
+})
+
+test('dispatch --compact records the request and refuses to compact a new conversation', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  try {
+    const missing = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--compact',
+      '--body', 'Continue the conversation.',
+      '--json',
+    ])
+    assert.equal(missing.code, 2)
+    assert.match(missing.stderr, /--compact requires --session/u)
+    assert.equal(await countFiles(dir, 'task-'), 0)
+
+    const compact = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--session', 'session-c',
+      '--compact',
+      '--task-id', 'cli-compact-1',
+      '--body', 'Continue the conversation.',
+      '--no-wait',
+      '--json',
+    ])
+    assert.equal(compact.code, 0, compact.stderr)
+    const written = await readFile(join(dir, 'task-cli-compact-1.md'), 'utf8')
+    assert.match(written, /^compact: true$/mu)
+    const parsed = JSON.parse(compact.stdout) as { compact: boolean }
+    assert.equal(parsed.compact, true)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('a dispatched task keeps its frontmatter unchanged when --compact is absent', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'cli-plain-1',
+      '--body', 'Plain dispatch.',
+      '--no-wait',
+      '--json',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    const written = await readFile(join(dir, 'task-cli-plain-1.md'), 'utf8')
+    assert.equal(written.includes('compact:'), false)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('wait prints the context level and compaction status a result carries', async () => {
+  const dir = await makeInbox()
+  await publish(dir, 'result-cli-ctx-1.md', [
+    '---',
+    'task_id: "cli-ctx-1"',
+    'status: "done"',
+    'session_id: "session-fake-1"',
+    'cwd: "d:/code/p"',
+    'duration_sec: 3',
+    'context_tokens: 65000',
+    'context_window: 128000',
+    'context_ratio: 0.508',
+    'compacted: true',
+    '---',
+    '',
+    'Summary: context measured.',
+    '',
+  ].join('\n'))
+
+  const text = await runCli(['wait', 'cli-ctx-1', '--dir', dir, '--checkpoint', '2'])
+  assert.equal(text.code, 0, text.stderr)
+  assert.match(text.stdout, /^context_tokens: 65000$/mu)
+  assert.match(text.stdout, /^context_window: 128000$/mu)
+  assert.match(text.stdout, /^context_ratio: 0\.508$/mu)
+  assert.match(text.stdout, /^compacted: true$/mu)
+
+  const json = await runCli(['wait', 'cli-ctx-1', '--dir', dir, '--checkpoint', '2', '--json'])
+  assert.equal(json.code, 0, json.stderr)
+  const parsed = JSON.parse(json.stdout) as {
+    contextTokens: number
+    contextWindow: number
+    contextRatio: number
+    compacted: boolean
+  }
+  assert.equal(parsed.contextTokens, 65000)
+  assert.equal(parsed.contextWindow, 128000)
+  assert.equal(parsed.contextRatio, 0.508)
+  assert.equal(parsed.compacted, true)
+})
+
+test('a task query about a finished task prints its context level and compaction status', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.onQuery = request => request.kind === 'task'
+    ? taskAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      state: 'finished',
+      result: {
+        status: 'done',
+        session_id: 'session-fake-1',
+        cwd: dir,
+        duration_sec: 5,
+        error: null,
+        context_tokens: 12000,
+        context_window: 64000,
+        context_ratio: 0.188,
+        compacted: false,
+      },
+      body: 'Summary: finished.',
+    })
+    : undefined
+  try {
+    const res = await runCli(['task', 'cli-ctx-2', '--dir', dir, '--probe-ms', '1000'])
+    assert.equal(res.code, 0, res.stderr)
+    assert.match(res.stdout, /^context_tokens: 12000$/mu)
+    assert.match(res.stdout, /^context_window: 64000$/mu)
+    assert.match(res.stdout, /^context_ratio: 0\.188$/mu)
+    // `false` is a fact here — the backend found no safe range — not a missing field.
+    assert.match(res.stdout, /^compacted: false$/mu)
+  } finally {
+    await worker.stop()
+  }
 })
