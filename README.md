@@ -1,97 +1,192 @@
 # dsh-task-inbox
 
-Turn a DeepSeek Harness conversation into a **file-driven worker** for another agent.
+English | [中文](README.zh.md)
 
-An orchestrator — Antigravity, a script, another model — writes `task-<id>.md` into one
-directory and waits for `result-<id>.md`. The searching, editing, and test running happen
-inside the Harness conversation; only the summary travels back. The orchestrator's context
-stays small no matter how much work the worker did.
+## Overview
 
-It can also ask what became of a dispatch: `query-<id>.md` is answered from the plugin's own
-state into `answer-<id>.md`, without waiting for a task or touching a conversation. While a task
-is still running, that answer reports what its turn is doing — recent assistant text and the tools
-it has called — so an orchestrator can tell a busy turn from a stuck one.
+Turn DeepSeek Harness into a **file-driven autonomous worker** for another AI agent (Antigravity, Claude Code, Codex) or automation script.
 
-```
-upstream agent                          .dsh-inbox/                     this plugin
-   |                                        |                              |
-   |-- 1. write task-<id>.tmp.md            |                              |
-   |-- 2. rename to task-<id>.md ---------> | -- 3. claim (atomic rename) ->|
-   |                                        |                              |-- 4. run the turn
-   |-- 5. wait for a file (0 tokens)        | <-- 6. result-<id>.md --------|
-   |<-- 7. read the summary                 |                              |
-```
+An upstream orchestrator writes a task file into an inbox directory and waits with zero token cost. Broad codebase exploration, multi-file edits, and iterative test-fix loops all happen inside a Harness conversation, and only a concise summary comes back — **your orchestrator's context window and token budget stay small no matter how much work the worker does**. Every task runs in a real workspace session inside DSH, so you can watch it live, step in, or take over at any time.
 
-## Install
+## Key Features
 
-The plugin is a normal Harness bundle patch:
+- **Protect orchestrator context & budget.** Execution is decoupled over plain files with zero-token waiting; heavy tool traffic stays in Harness while only the distilled summary returns.
+- **Observable & take-over ready.** New sessions attach to the workspace matching the task's `cwd`, making every worker turn visible and interactive in the DSH GUI instead of an opaque background job.
+- **Ready-to-use cross-agent Skill.** Ships with `skills/dsh-worker/` (`SKILL.md` + zero-dependency Node 22+ client `dsh-inbox.mjs`) for Antigravity, Claude Code, Codex, and other skill-enabled agents.
+- **Full asynchronous control plane.** Supports **cross-session concurrency with per-session FIFO queueing**, read-only live progress sampling, timeout-free checkpointing, **permission approval forwarding** (so tasks do not stall waiting for a human at the DSH window), and cancellation with reason.
 
-```jsonc
-// <DSH_HOME>/profiles/<profile>/package.json
-{
-  "dependencies": { "dsh-task-inbox": "github:CJYLZS/dsh-task-inbox" },
-  "dsh": { "profile": { "bundles": [
-    "@deepseek-ai/dsh-base",
-    "@deepseek-ai/dsh-web-app",
-    "dsh-task-inbox"
-  ] } }
-}
-```
+## Table of Contents
 
-Restart the app after installing. The bundle ships a built `lib/`, so no build step runs on
-your machine.
+- [Key Features](#key-features)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Upstream Agent Integration (Skill)](#upstream-agent-integration-skill)
+- [Compatibility](#compatibility)
+- [How It Works & Scheduling](#how-it-works--scheduling)
+- [File Protocol](#file-protocol)
+- [Configuration & Archiving](#configuration--archiving)
+- [Known Limitations](#known-limitations)
+- [Development](#development)
 
-## Use
+-----
 
-```
-/inbox on D:\work\inbox     # start watching a directory
-/inbox status               # what is watching, what is running, what is queued
-/inbox off                  # stop; a running turn is cancelled
+## Installation
+
+### Desktop (Recommended)
+
+Open the plugin manager in DeepSeek Harness Desktop and paste this repository's GitHub URL:
+
+```text
+https://github.com/CJYLZS/dsh-task-inbox
 ```
 
-`/inbox on` with no path uses `inboxDir` from configuration, then `$DSH_INBOX_DIR`, then
-`$DSH_HOME/inbox`, then `~/.dsh/inbox`.
+**Restart the app** after installing. The built `lib/` artifacts are committed to the repository, so no local build step is required.
 
-Watching is on for one directory at a time, and the switch is per Harness process, not per
-conversation: the inbox is a mailbox, and every task says which conversation should open it.
+### Web / CLI (Alternative)
 
-A deployment that always serves an upstream agent should not need the command at all: with
-`autoWatch: true`, or with `DSH_INBOX_DIR` exported, the watcher starts with the plugin, so a
-Harness restart resumes where it left off and the upstream never learns the process changed.
-
-## Upstream Agent Skill
-
-The repository bundles a cross-agent skill in `skills/dsh-worker/` (`SKILL.md` + a zero-dependency
-Node 22+ client `scripts/dsh-inbox.mjs`) so an orchestrator such as Antigravity, Claude Code, or
-Codex can delegate work without hand-crafting files or polling in a loop.
-
-Copy or symlink `skills/dsh-worker/` into your agent's skills directory (for example,
-`~/.gemini/config/skills/dsh-worker` or `.agents/skills/dsh-worker` for Antigravity,
-`~/.claude/skills/dsh-worker` for Claude Code), then invoke:
+If you manage a standalone Web / CLI profile:
 
 ```sh
-node skills/dsh-worker/scripts/dsh-inbox.mjs status
-node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
-  --cwd "/abs/path/to/repo" \
-  --mode read-only \
-  --checkpoint 300 \
-  --body "Summarize how auth token refresh works."
-node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id>
-node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id>
+dsh plugin --profile web add github:CJYLZS/dsh-task-inbox
 ```
 
-`dsh-inbox.mjs` resolves the inbox directory from `--dir`, `$DSH_INBOX_DIR`, `$DSH_HOME/inbox`, or
-`~/.dsh/inbox`. Before writing a task, `dispatch` probes `status` by default so an unwatched inbox
-fails fast (exit code `2`); exit code `0` means `done`, and `1` means the worker returned `error`.
+Update to the latest commit on the default branch or remove the plugin:
 
-There is no task deadline. `--checkpoint <sec>` (default 300, `--wait-sec` as its alias) is how long
-`dispatch` or `wait` blocks before asking the worker for the progress of that window. When it
-expires the command prints the progress and exits `3` without touching the task, so the orchestrator
-decides whether to wait again or to cancel and correct course.
+```sh
+dsh plugin --profile web update dsh-task-inbox
+dsh plugin --profile web remove dsh-task-inbox
+```
 
-## The file contract
+Restart Harness after installing or updating.
 
-### Task — written by the upstream
+-----
+
+## Quick Start
+
+Get your first delegated task running in three steps:
+
+### 1. Start watching an inbox
+
+Run the slash command in any Harness conversation:
+
+```text
+/inbox on                   # watch the default inbox directory
+/inbox on D:\work\inbox     # or watch an explicit absolute directory
+/inbox status               # show watched dir, running & queued tasks
+/inbox off                  # stop watching (cancels running tasks)
+```
+
+> **Recommended for dedicated workers:** enable `autoWatch: true` in plugin settings (or set `inboxDir` / export `DSH_INBOX_DIR`). The watcher then starts automatically on every launch and resumes seamlessly across restarts.
+
+### 2. Install the bundled Skill in your orchestrator
+
+Copy or symlink `skills/dsh-worker/` into your upstream agent's skills directory:
+
+- **Antigravity**: `~/.gemini/config/skills/dsh-worker` (or `.agents/skills/dsh-worker` in your project)
+- **Claude Code**: `~/.claude/skills/dsh-worker`
+- **Codex / other skill-enabled tools**: your tool's skills folder
+
+### 3. Probe liveness and dispatch a task
+
+```sh
+# 1) Verify the worker is watching
+node skills/dsh-worker/scripts/dsh-inbox.mjs status
+
+# 2) Dispatch a read-only investigation
+node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
+  --cwd "/abs/path/to/your-repo" \
+  --mode read-only \
+  --checkpoint 300 \
+  --body "Trace the auth token refresh flow and report key file paths and concurrency risks."
+```
+
+DSH opens a session under the matching workspace, runs the turn, and returns the concise summary along with `session_id`. Pass `--session <session_id>` on follow-up dispatches to keep the warm conversation context.
+
+-----
+
+## Upstream Agent Integration (Skill)
+
+`skills/dsh-worker/scripts/dsh-inbox.mjs` is a zero-dependency Node 22+ CLI wrapping atomic writes, liveness probes, checkpoint polling, permission approvals, and cancellation:
+
+```sh
+# Check worker liveness, running/queued tasks, and query response bound
+node skills/dsh-worker/scripts/dsh-inbox.mjs status
+
+# Dispatch a task (--body / --body-file / stdin; --mode read-only|edit|full-access)
+node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
+  --cwd "/abs/path/to/repo" \
+  --mode edit \
+  --checkpoint 300 \
+  --body-file task.txt
+
+# Wait on an already-dispatched task (after --no-wait or a checkpoint exit)
+node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
+
+# Read-only status and live progress query for one task
+node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id> [--limit 5] [--window-sec 0]
+
+# Answer a forwarded permission request (--wait resumes waiting for the task result)
+node skills/dsh-worker/scripts/dsh-inbox.mjs approve <approval-id> --wait
+node skills/dsh-worker/scripts/dsh-inbox.mjs reject <approval-id> --wait --reason "out of scope"
+
+# Cancel a queued or running task
+node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "plan changed"
+```
+
+Inbox directory resolution matches the plugin: `--dir` > `$DSH_INBOX_DIR` > `$DSH_HOME/inbox` > `~/.dsh/inbox`.
+
+### Exit Codes
+
+| Code | `dispatch` / `wait` / `approve --wait` / `reject --wait` | `approve` / `reject` (no `--wait`) | `cancel` |
+| --- | --- | --- | --- |
+| `0` | Task finished (`done`) | Decision accepted | Cancel acknowledged |
+| `1` | Task failed (`error`, e.g. `session-busy`) | Decision refused or expired | Cancel refused |
+| `2` | Worker not watching or CLI usage error | Worker not watching or CLI error | Worker not watching or CLI error |
+| `3` | **Checkpoint reached** (task still running; live `progress` printed) | Receipt timed out | Ack timed out |
+| `4` | **Approval required** (paused on permission; details + `progress` printed) | — | — |
+
+-----
+
+## Compatibility
+
+- **DeepSeek Harness**: `>= 0.2.2-rc.1` (developed and verified against `0.2.2-rc.5`).
+- **Node.js**: `>= 22.19` (also required by the bundled `dsh-inbox.mjs` script).
+- **Coexistence**: Registers only `/inbox` and one directory watcher. It takes over no official service rows and adds no model tools, so it works cleanly alongside plugins such as `dsh-remote-development`.
+
+-----
+
+## How It Works & Scheduling
+
+```text
+Upstream agent                          inbox/                         This plugin
+   |                                      |                              |
+   |-- 1. write task-<id>.tmp.md          |                              |
+   |-- 2. rename -> task-<id>.md -------> | -- 3. atomic claim (.running)|
+   |                                      |                              |-- 4. run turn
+   |   [optional] query/cancel/approval   | <======= live control =====> |
+   |-- 5. wait (0 tokens)                 | <-- 6. result-<id>.md -------|
+   |<-- 7. read concise summary           |                              |
+```
+
+- **Concurrent across sessions, FIFO within a session.** Tasks without `session_id` each get their own ephemeral lane and run concurrently; tasks targeting the same `session_id` queue FIFO in that session's lane.
+- **Immediate reject on external busy sessions.** If a targeted `session_id` is currently busy outside the inbox (e.g. an active GUI turn), the plugin immediately publishes an `error` (`session-busy`) result rather than interleaving prompts.
+- **Workspace attachment.** New sessions attach to the workspace for `cwd` (creating it if needed) so every worker session appears grouped and controllable in the GUI.
+- **`mode` drives both prompt and sandbox.** `read-only` → `read-only`, `edit` → `workspace-write` (confined to `cwd`), `full-access` → `danger-full-access` (unrestricted machine writes; use only with explicit user approval).
+- **No hard task timeout.** The plugin never kills a healthy long turn on a timer. The client's `--checkpoint` (default `300s`) simply queries progress and exits `3`, leaving the continue-vs-cancel decision to the orchestrator.
+- **Approval forwarding.** When an inbox-dispatched turn hits a permission check, the plugin intercepts `approval/request` **only for that task's session** and forwards it to the upstream via `approval-<id>.md`. Other GUI sessions continue prompting normally.
+- **Scan order & durability.** Each scan processes `cancel → approval decision → query → task`, so control traffic never waits behind long turns. Claims use atomic cross-process `rename`, outputs publish via `.tmp` + rename, and `.running` leftovers after a crash/restart settle as `error` instead of silently re-running an edit task on a half-modified tree.
+
+-----
+
+## File Protocol
+
+All upstream writes must be atomic: write `<prefix>-<id>.tmp.md` first, then rename to `<prefix>-<id>.md` (any filename containing `.tmp.` is ignored).
+
+IDs must start with an ASCII letter or digit, contain no path separators or whitespace, and never end with `.tmp` or `.running`. `cancel_id` must not start with `ack-`; `approval_id` reserves the `decision-` and `ack-` prefixes.
+
+### 1. Tasks: `task-<id>.md` → `result-<id>.md`
+
+**Task file (upstream writes):**
 
 ```markdown
 ---
@@ -101,26 +196,18 @@ session_id: ""
 mode: "edit"
 ---
 
-Fix the concurrent-refresh race in `src/auth/`, then run the auth unit tests.
-Report only: root cause, files changed, test result.
+Find and fix the concurrent token refresh bug under src/auth/, then run the auth tests.
+Report only: root cause, changed files, test results.
 ```
 
-| key | required | meaning |
+| Field | Required | Meaning |
 | --- | --- | --- |
-| `task_id` | no | Must match the file name when present. |
-| `cwd` | **yes** | Absolute directory the work happens in. |
-| `session_id` | no | Empty: start a new conversation here. Set: continue exactly that conversation. |
-| `mode` | no | `read-only` (default), `edit`, or `full-access`. It both instructs the model and sets the session's sandbox mode (`read-only` / `workspace-write` / `danger-full-access`). |
+| `task_id` | No | If present, must match the filename. |
+| `cwd` | **Yes** | Absolute working directory and sandbox boundary for `read-only` / `edit`. |
+| `session_id` | No | Empty opens a new session; non-empty continues that session. |
+| `mode` | No | `read-only` (default), `edit`, or `full-access`. |
 
-A task has no timeout key. `timeout_sec` from an older producer is ignored like any other unknown
-key: the turn runs until it ends or until a `cancel` request names it. Deciding that a long turn is
-no longer worth waiting for belongs to the upstream agent, which makes it from the progress a
-`task` query reports.
-
-Writers publish atomically: write `task-<id>.tmp.md`, then rename to `task-<id>.md`. The
-plugin ignores any name containing `.tmp.`.
-
-### Result — written by this plugin
+**Result file (plugin writes):**
 
 ```markdown
 ---
@@ -131,285 +218,97 @@ cwd: "d:/code/my-project"
 duration_sec: 42
 ---
 
-Root cause: two callers refreshed the same token because the in-flight promise was
-cleared before the request settled. Changed `src/auth/refresh.ts`. `npm test auth` passes 12/12.
+Root cause: both callers cleared the in-flight promise before it settled.
+Edited `src/auth/refresh.ts`. `npm test auth` 12/12 passing.
 ```
 
-`status` is `done` or `error`. An `error` result also carries an `error` field with the reason.
-`session_id` is the conversation that ran the task: pass it back on the next task to continue that
-conversation, which keeps the worker's context warm.
+`status` is `done` or `error`; error results include an `error` field explaining why.
 
-### Query — written by the upstream
+### 2. Queries: `query-<id>.md` → `answer-<id>.md`
 
-A result only appears when a task finishes, so a dispatch that was lost leaves the upstream
-waiting for a file that will never be written. A query asks this plugin what it knows, and it is
-answered from the plugin's own state: no conversation, no model, nothing queued behind a
-running task.
+Answered directly from the plugin's in-memory state — no model call, no queueing behind active turns — within `worst_case_ms` (default ~`1150 ms`).
 
-```markdown
----
-query_id: "q-20261201-160000"
-kind: "task"
-target: "20261201-152001"
----
-```
-
-| key | required | meaning |
+| Field | Required | Meaning |
 | --- | --- | --- |
-| `query_id` | no | Must match the file name when present. |
-| `kind` | **yes** | `status` or `task`. |
-| `target` | for `task` | Task id to report on. |
-| `progress_limit` | no | Samples a `running` answer may carry: default 5, at most 20. |
-| `progress_window_sec` | no | Only sample the last this many seconds of the turn; `0` or omitted means the whole turn. |
+| `query_id` | No | If present, must match the filename. |
+| `kind` | **Yes** | `status` (inbox overview) or `task` (single task state). |
+| `target` | For `task` | Task ID to inspect. |
+| `progress_limit` | No | Max progress samples when `running` (default `5`, clamped to `20`). |
+| `progress_window_sec` | No | Limit samples to the last N seconds (`0` or omitted = whole turn). |
 
-| kind | what comes back |
-| --- | --- |
-| `status` | Watched directory, the running task, the queued task ids, the last result. |
-| `task` | `unknown`, `queued`, `running`, or `finished` for one task id — with the published result's fields and body when there is one, and the running turn's recent progress while it is still running. |
+Answer bodies are always a single JSON object:
+- `kind: "status"` reports watched directory, earliest active `running` task (plus `running_ids` when multiple tasks run concurrently), aggregated `queued` IDs, and `last`.
+- `kind: "task"` reports `state` (`unknown` / `queued` / `running` / `finished`).
+  - When `finished`, includes the result fields and body.
+  - When `running`, includes `progress`: `session_id`, `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, `window_sec`, `omitted_entries`, and `recent` (assistant text only, capped at 300 chars/entry; no reasoning or tool payloads). While paused on a permission prompt, `progress` also includes `pending_approval: { approval_id, tool_name, reason }`.
 
-`unknown` is the answer that matters: the plugin never saw that task id, so the dispatch was lost
-or its result was never written. Send it again. The body of a query file is free-form and
-ignored, so an upstream may leave its own notes in it.
+Malformed queries still receive an answer (`ok: "false"` + `error`). Silence past `worst_case_ms` means the plugin is not loaded or not watching that directory.
 
-### Answer — written by this plugin
+### 3. Permission Approvals: `approval-<id>.md` → `approval-decision-<id>.md` → `approval-ack-<id>.md`
 
-```markdown
----
-query_id: "q-20261201-160000"
-kind: "task"
-target: "20261201-152001"
-ok: "true"
-worst_case_ms: 1150
----
+When `forwardApprovals: true` (default) and a worker turn hits a permission check:
 
-{
-  "state": "finished",
-  "result": {
-    "status": "done",
-    "session_id": "session-3f2a91c4",
-    "cwd": "d:/code/my-project",
-    "duration_sec": 42,
-    "error": null
-  },
-  "body": "Root cause: two callers refreshed the same token because ..."
-}
-```
+1. **Plugin writes `approval-<id>.md`** (`<id>` is `<task_id>-<6-hex>`): frontmatter carries `approval_id`, `task_id`, `session_id`, `tool_name` (and optional `call_id`, `reason`); JSON body carries `display_reason`, `tool_arguments` (capped at 2000 chars), and a `progress` snapshot.
+2. **Upstream writes `approval-decision-<id>.md`**: frontmatter requires `decision: "allow" | "reject"` and accepts optional `approval_id`, `task_id`, `reason`.
+3. **Plugin writes `approval-ack-<id>.md`**: reports `ok` and `outcome` (`allowed` / `rejected` / `expired` / `unknown`). `allow` grants a single call (`allowed-once`); `reject` denies that call while letting the turn continue and adapt.
 
-The body is always one JSON object, so the upstream parses rather than reads it. `ok` is
-`"false"` when the query file itself could not be read — no `kind`, an unknown one, or a `task`
-query without a target — and `error` says why. A refused query is still answered: silence would
-tell the upstream nothing at all.
+### 4. Cancellation: `cancel-<id>.md` → `cancel-ack-<id>.md`
 
-**Give up after `worst_case_ms`.** That is this plugin's worst case for producing an answer: one
-scan interval, the watcher debounce, and the publish retry budget. With the defaults it is
-1150 ms. If no `answer-<id>.md` exists by then, the query failed — the plugin is not loaded, or
-it is not watching that directory — and waiting longer will not help. `/inbox status` prints the
-same value as `Query answer bound`.
+Requires `target` and accepts optional `cancel_id` and `reason`. Answered in the same scan pass with `outcome`:
+- `cancelled_queued`: removed from its lane; `result-<target>.md` is immediately written as `error` / `cancelled`.
+- `cancelling_running`: active turn aborted; result publishes via the normal path (`error: "cancelled"`).
+- `already_finished`: existing result left untouched.
+- `unknown`: task ID not found.
 
-#### Progress while a task runs
+When `reason` is non-empty, `Reason: <reason>` is appended to the cancelled result body.
 
-A `task` query answered while the worker is inside that task's turn carries a `progress` object as
-well. It is sampled from the session events this process already receives and kept in memory:
-nothing is written to disk, nothing is replayed, and no model is asked anything.
+-----
 
-```json
-{
-  "state": "running",
-  "result": null,
-  "body": "",
-  "progress": {
-    "session_id": "session-3f2a91c4",
-    "elapsed_sec": 320,
-    "last_activity_sec_ago": 5,
-    "tool_calls": 14,
-    "last_tool": "run_command",
-    "window_sec": 600,
-    "omitted_entries": 6,
-    "recent": [{ "at_sec": 210, "text": "The retry loop is the suspect." }]
-  }
-}
-```
+## Configuration & Archiving
 
-| field | meaning |
-| --- | --- |
-| `session_id` | Conversation running the task; `null` only in the moment before a new one exists. |
-| `elapsed_sec` | Seconds since the task started. |
-| `last_activity_sec_ago` | Seconds since the last sampled message or tool call. |
-| `tool_calls`, `last_tool` | How many tools the turn has called, and the most recent one. |
-| `window_sec` | Window the answer applied; `0` means the whole turn. |
-| `omitted_entries` | Samples the window held but the answer did not carry, so `recent.length + omitted_entries` is what it held. |
-| `recent` | Oldest first; `at_sec` is seconds from the start of the task. |
+All options are optional and configurable via the DSH plugin settings page or `cordis.patch.yml`:
 
-Read `last_activity_sec_ago` against `tool_calls`: a rising gap with the count still climbing is a
-turn working quietly, while both standing still is a turn that has stalled. Only assistant text is
-sampled — never reasoning, never tool arguments, never tool output — because the question is
-whether the work is moving in the right direction, and tool traffic is both the bulkiest and the
-least trustworthy thing to forward.
+| Option | Default | When it takes effect | Description |
+| --- | --- | --- | --- |
+| `inboxDir` | `""` | On load or next `/inbox on` | Explicit absolute inbox path; empty falls back to default resolution. |
+| `autoWatch` | `false` | On load only | Start watching the default inbox automatically when the plugin loads. |
+| `archiveAfterHours` | `0` | Immediately | Move spent output files older than N hours into `archive/YYYY-MM/` (`0` disables). |
+| `forwardApprovals` | `true` | Immediately | Forward permission prompts for inbox sessions to upstream; `false` delegates to GUI. |
+| `maxResultChars` | `20000` | Immediately | Maximum model output characters kept in `result-*.md`. |
+| `maxProgressChars` | `2000` | Immediately | Total character budget for `progress.recent`; oldest entries drop first. |
+| `sweepIntervalMs` | `1000` | On watcher start | Fallback directory scan interval in ms (min `50`); `fs.watch` is the fast path. |
 
-Each sample keeps at most 300 characters, and the whole list is capped by `maxProgressChars` (2000
-by default). Over budget, the oldest samples go first, so the newest progress always survives and
-`omitted_entries` says how much was dropped. `progress` is absent for `queued`, `finished` and
-`unknown` answers, so a consumer written before this existed still parses them unchanged.
+### Archiving
 
-### Cancel — written by the upstream
+Two independent options:
+- **Consumer-driven (recommended):** pass `--archive` (or set `DSH_INBOX_ARCHIVE=1`) to `dsh-inbox.mjs` so each read result/answer/receipt is moved into `<inboxDir>/archive/`.
+- **Age-based:** set `archiveAfterHours > 0` to move aged output files (`result-*`, `answer-*`, `cancel-ack-*`, `approval-ack-*`) into `archive/YYYY-MM/`. Pending requests (`task-*`, `query-*`, `cancel-*`, `approval-*`, `approval-decision-*`), `.running` claims, and `.tmp` files are never moved.
 
-```markdown
----
-cancel_id: "c-20261201-160500"
-target: "20261201-152001"
-reason: "the plan changed"
----
+> Note: once a result file is archived, `task` queries for that ID answer `unknown`.
 
-Abandon it.
-```
+-----
 
-| key | required | meaning |
-| --- | --- | --- |
-| `cancel_id` | no | Must match the file name when present. |
-| `target` | **yes** | Task id to abandon, queued or running. |
-| `reason` | no | Why it is no longer wanted; repeated as `Reason: …` in the result body. |
+## Known Limitations
 
-The body is ignored. Write it atomically like any other request (`cancel-<id>.tmp.md`, then
-rename); it is acknowledged within one scan, the same bound a query has. Cancelling is the only
-request that changes what the worker does, which is why it is a channel of its own rather than a
-third query kind — a query stays safe to repeat only as long as answering it never acts.
+- **`full-access` has no directory boundary.** It sets `danger-full-access`; use only when the user explicitly authorizes machine-wide writes.
+- **IDs must be unique per request.** Reusing an already-settled `task_id`, `query_id`, `cancel_id`, or `approval_id` will not re-run the request.
+- **Approval boundaries.** `allow` applies once per call; `reject` does not abort the turn; the plugin retains the most recent 200 settled approval IDs in memory to distinguish `expired` from `unknown`; restarting or stopping the watcher withdraws pending `approval-*.md` files.
+- **Progress is in-memory only.** Visible only while a task is `running`; cleared on restart.
+- **Stopped watcher does not answer.** Requests written while `/inbox off` wait until `/inbox on`.
+- **Creating or resuming cold sessions requires `sessionController`.** Provided by Web / Desktop bundles; stripped profiles without it return `error` on new/cold sessions.
+- **No dedicated status panel UI yet.** Options are editable in the DSH plugin settings page; live status is inspected via `/inbox status` or `dsh-inbox.mjs status`.
 
-### Cancel acknowledgement — written by this plugin
-
-```markdown
----
-cancel_id: "c-20261201-160500"
-target: "20261201-152001"
-ok: "true"
-worst_case_ms: 1150
----
-
-{
-  "outcome": "cancelling_running"
-}
-```
-
-| `outcome` | what happened |
-| --- | --- |
-| `cancelled_queued` | It had not started and never will. `result-<target>.md` already says `error` / `cancelled`. |
-| `cancelling_running` | Its turn was asked to stop. `result-<target>.md` follows through the ordinary result path with `error: "cancelled"`, so wait for that file for the summary. |
-| `already_finished` | A result already existed and was left untouched — overwriting one the upstream may have read would be worse than doing nothing. |
-| `unknown` | Nothing was queued, running, or finished under that id. Dispatch again rather than wait. |
-
-`ok: "false"` means the request itself was refused — unreadable frontmatter, a missing `target`,
-an id that cannot be a file name — and `error` carries the reason. Every request is
-acknowledged, refused or not, because silence leaves the upstream waiting for a file that will
-never appear.
-
-## Routing rules
-
-- **A task that starts a conversation attaches it to a workspace.** The GUI groups
-  conversations by workspace, so a conversation created for `D:\work\api` becomes a session of
-  the workspace registered for that directory — created on demand if it does not exist yet.
-  That is what makes the worker watchable and takeable-over instead of an invisible turn.
-- **A named conversation that is mid-turn is refused immediately.** Two upstream agents
-  steering one conversation would interleave their instructions and neither answer could be
-  attributed, so the result is an `error` saying the session is busy. Dispatch with an empty
-  `session_id` for a separate conversation, or retry after that turn ends.
-- **`cwd` is the sandbox boundary.** A conversation's file policy is bounded by the directory
-  it was created in, so a task can only be routed to a conversation that can write where it
-  was told to work. That is why `cwd` is required and why the plugin never silently retargets
-  a task to a different directory.
-- **Tasks run one at a time**, in arrival order, because one conversation cannot run two turns
-  at once.
-- **A claim is atomic.** The worker renames the task to `task-<id>.md.running`; of any number
-  of workers and processes, exactly one wins. Queries are claimed the same way.
-- **A query never waits behind a task.** It is answered by the same scan that accepts tasks, so
-  an answer arrives within `worst_case_ms` even while a turn runs for minutes.
-- **An answer is eventually written, not best-effort.** The claim is released only after the
-  answer file is on disk, so a write that fails is retried by the next scan, and a query left
-  claimed by a crash is answered on the next start instead of reported as interrupted.
-- **A restart does not silently retry.** A `.running` file with no result becomes an `error`
-  result naming the interruption, because re-running an edit task on a half-applied tree is
-  worse than asking for a fresh attempt.
-- **A cancel never waits behind a task.** It is acted on before the same scan accepts new work,
-  so a cancel cannot arrive and then have the task it names start anyway.
-- **No task has a deadline.** A turn ends when it ends or when a cancel stops it; a plugin-side
-  timer could only guess, and a wrong guess kills a healthy long task. Whether a turn is still
-  worth waiting for is the upstream agent's call, made from the progress a `task` query reports.
-  The bundled client makes that call cheap: its checkpoint (`--checkpoint`, 300 s by default)
-  expires into a progress report and exit code `3`, leaving the task untouched.
-- **A cancelled turn is a normal result.** Stopping a running task aborts its turn, so a cancelled
-  task reports `status: "error"`, `error: "cancelled"` and whatever summary the turn had produced.
-  Files it had already changed are left as they are. The request's `reason`, when it had one, is
-  repeated in the body below a `Reason:` line — the same for a task stopped before it started.
-
-## Configuration
-
-```yaml
-- insert:
-    - id: task-inbox
-      name: 'dsh-task-inbox'
-      config:
-        inboxDir: ''            # absolute; empty means "no directory named"
-        autoWatch: false        # true: watch the default inbox at load
-        archiveAfterHours: 0    # > 0: move spent files to archive/YYYY-MM/ when old
-        maxResultChars: 20000   # model output kept in a result file
-        maxProgressChars: 2000  # characters a task query spends on live progress
-        sweepIntervalMs: 1000   # fallback scan; fs.watch is the fast path
-```
-
-A non-empty `inboxDir` starts the watcher at load. With it empty, `autoWatch: true` or an
-exported `DSH_INBOX_DIR` starts it instead, on the same directory `dsh-inbox.mjs` resolves — one
-variable, both ends of the protocol. Every field is editable at runtime without remounting the
-plugin, except that `autoWatch` is read at load: flipping it mid-run starts nothing, because
-starting and stopping belongs to `/inbox on` and `/inbox off`.
-
-## Archiving
-
-Only the two ends of the inbox can decide when a finished file is spent, so both offer a way, and
-they are independent:
-
-- **The consumer archives what it has read.** `dsh-inbox.mjs` takes `--archive` (or
-  `DSH_INBOX_ARCHIVE=1`) and renames each result, answer, or acknowledgement into
-  `<inboxDir>/archive/` after printing it. This is the better default: the reader is the only one
-  that knows a file was fully consumed, so nothing can be moved out from under it.
-- **The plugin archives by age.** `archiveAfterHours: 24` moves `result-*.md`, `answer-*.md` and
-  `cancel-ack-*.md` that are older than that into `<inboxDir>/archive/YYYY-MM/`, at most once
-  every ten minutes and once at load. It never moves `task-*`, `query-*`, `cancel-*`, a
-  `.running` claim, or a `.tmp` write: an unread request is work not yet done.
-
-The two layouts coexist — the client archives flat, the age sweep buckets by month, and nothing
-reads either — so use whichever you prefer if the difference matters. Archiving has one visible
-consequence: a `task` query for an archived result answers `unknown`, because the query reads the
-result file and the file has moved.
-
-## Known limitations
-
-- **`full-access` is the whole machine, not the working directory.** That mode sets the session's
-  sandbox to `danger-full-access`, so the worker may write anywhere the Harness process can. It is
-  there for tasks the user explicitly approved with that reach; `read-only` and `edit` stay
-  confined to reading and to the session's `cwd` respectively.
-- **Task ids must be unique per dispatch.** A second task with the same id after the first
-  result was archived is ignored until the Harness process restarts. The same holds for query
-  ids: a query that reuses an id whose answer still exists is not answered again, so the answer
-  read is the earlier one.
-- **A cancel id must be unique per request.** A request whose acknowledgement already exists is
-  not acted on again, so a reused id reads the earlier acknowledgement.
-- **Queries are only answered while watching.** There is nothing to answer them from when
-  `/inbox off`, so a query written then waits for the next `/inbox on` — past `worst_case_ms`,
-  which is what that bound exists to tell you.
-- **Progress is memory-only, and only for the turn that is running.** A `task` query sees nothing
-  before the turn starts or after it ends, and a restart starts the sample empty: the events that
-  fed it belong to a process that is gone.
-- **The session controller is required for new or cold conversations.** It ships with the web
-  and desktop bundles. A composition without it can still serve tasks to conversations that
-  are already live; creating or resuming one reports an `error` result instead.
-- **No UI surface yet.** `/inbox status` is the status bar. There is no client half and no
-  settings page.
+-----
 
 ## Development
 
 ```sh
 pnpm install
 pnpm run typecheck
-pnpm test          # node --test, no tsx; avoid enum and parameter properties
-pnpm run build     # writes lib/, which is committed
+pnpm test          # Node 24 native type stripping (node --test); no tsx, no enums or parameter properties
+pnpm run build     # emits lib/, which is committed to the repository
 ```
 
-`lib/` is a committed artifact: rebuilding is part of the change, not a release step.
+-----
+
+*Licensed under MIT. This repository is authorized for listing and display on [DSH Plugin (https://dsh-plugin.org/)](https://dsh-plugin.org/).*

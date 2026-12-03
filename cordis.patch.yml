@@ -23,6 +23,11 @@
         # `archive/YYYY-MM/` once they are this many hours old. 0 disables it;
         # requests, claims and half-written files are never moved.
         archiveAfterHours: 0
+        # Turn permission requests raised by a task this inbox is running into
+        # `approval-<id>.md` for the upstream agent to answer. Requests from any
+        # other conversation still go to the host's own answerers. Set to false
+        # to delegate every request back to the host GUI.
+        forwardApprovals: true
         # Model output kept in the result file; longer output is truncated.
         maxResultChars: 20000
         # Characters a `task` query may spend on the running turn's progress
