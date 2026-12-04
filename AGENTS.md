@@ -29,17 +29,18 @@
 - **取消的分支各有归属。** 在队列里：`queue.remove()` + 立刻发布 `error` / `cancelled` 结果并释放认领；正在跑：`runningAbort.abort(CANCELLED_ABORT)`，结果由 `execute()` 自己写（回执不等回合收敛）；已有结果：**不许覆盖**，回 `already_finished`；已发布但还没被认领：先赢下那次 claim rename 再删掉（赢了它就进不了队列），同样回 `cancelled_queued`；其余一律 `unknown`，不要猜。判断顺序必须是 队列 → 在跑 → 有结果 → 已发布 → unknown，否则"上游重投一个已完成的任务 id"会被当成可取消而覆盖掉旧结果。
 - **取消 id 不能以 `ack-` 开头**，否则它的请求文件名就是别人的回执名；列 `cancel-` 通道时也要把 `cancel-ack-` 滤掉。
 - **取消的 `reason` 必须落进结果正文。** 两条取消路径（排队中被移除、回合被中止）写的都是固定文案，`reason` 非空时追加一行 `Reason: <reason>`，否则上游写了等于没写。运行中的那条靠 `runningCancelReason` 暂存、`execute()` 结算时读取，结算后随 `runningProgress` 一起清空——不清就会串到下一单。
+- **模型提问是转发通道，和审批一样自成一套文件。** `question-<id>.md` 带完整问题批次与 `progress`，回答是 `question-answer-<id>.md`，回执是 `question-ack-<id>.md`；id 保留 `answer-` / `ack-` 前缀。回答在交给宿主前必须用 `validateQuestionAnswers()` 校验（每个问题恰好一次、`selected` 为字符串数组、`custom` 为字符串）；校验失败只写 `ok: "false"` + `outcome: "unknown"` + `error`，**不撤下未决 `question-<id>.md`**，让上游修正后以同一 id 重投。带时限的 `wait.timed` 只在 `userQuestions.attachWait` 可用时挂 claim，并在 delegate 之前释放；上游取消或宿主中止一律抛 duck-typed `UserQuestionError`（`ASK_CANCELLED` / `ASK_ABORTED`），绝不运行时 import `@deepseek-ai/dsh-user-questions`。
 - **进度只采助手文本，且只存在内存里。** `session-port` 把 `assistant/message` 的文本和 `tool/call` 的工具名同步给 `InboxService` 的 `ProgressBuffer`（容量 50），绝不采 reasoning、工具入参或工具输出：要回答的是"方向对不对"，而工具流量既最占篇幅又最不可信。空文本不算活动，否则只会调工具的回合看起来像在说话。
 - **进度的预算是两道，且从最旧的开始淘汰。** 单条 300 字符，总量由 `maxProgressChars`（默认 2000）约束；`omitted_entries` = 窗口内的条数 − 回答带上的条数，调用方据此知道少看了多少。`progress_limit` 超过 20 按 20 算（夹紧而不是拒绝），`progress_window_sec` 为 0 表示不限窗口。
 - **`progress` 只在 `state === "running"` 时出现**，其余状态连字段都不写：已完成的任务有结果可读，省略字段让旧消费方读到的答案一字不差。
 - **进度缓冲属于一次尝试，不属于 worker。** `execute()` 开头新建、`finally` 里连同 `runningCancelReason` 一起清空；留着它就会让下一单的 `task` 查询看到上一单的采样。
 - **每个任务一个 `AbortController`，不要直接传 lifetime。** 端口要靠 abort reason 区分"插件停了"（`plugin-stopped`）和"上游取消了"（`cancelled`），两者对上游的含义相反。也不要图省事用 `AbortSignal.any`：它留不下原因，而且每跑一个任务就在 lifetime 上挂一个监听器。
-- **归档只动成品文件。** 只有 `result-*`、`answer-*`、`cancel-ack-*` 会被按年龄移进 `archive/YYYY-MM/`；`task-*`、`query-*`、`cancel-*`、`.running` 认领、`.tmp` 写入一律不动——没被读过的请求是还没做完的活。`archiveAfterHours` 默认 0（关闭）。
+- **归档只动成品文件。** 只有 `result-*`、`answer-*`、`cancel-ack-*`、`approval-ack-*`、`question-ack-*` 会被按年龄移进 `archive/YYYY-MM/`；`task-*`、`query-*`、`cancel-*`、`approval-*`、`approval-decision-*`、`question-*`、`question-answer-*`、`.running` 认领、`.tmp` 写入一律不动——没被读过的请求是还没做完的活。`archiveAfterHours` 默认 0（关闭）。
 - **归档会让 `task` 查询答 `unknown`**，因为查询读的是结果文件。这是有意的取舍，文档里必须写着。
 
 ## 调度纪律
 
-- **扫描顺序是 cancel → query → task**，并且 `scan()` 有重入守卫：两次并发扫描会把同一条查询答两遍、抢同一个认领。取消排在最前，是为了不出现"取消已经读到了，它指名的任务却还是开跑了"。
+- **扫描顺序是 cancel → approval decision → question answer → query → task**，并且 `scan()` 有重入守卫：两次并发扫描会把同一条查询答两遍、抢同一个认领。取消排在最前，是为了不出现"取消已经读到了，它指名的任务却还是开跑了"。审批决定与提问回答都排在新任务之前，因为它们各自阻塞着一个正在等待的回合。
 - **串行是设计，不是限制。** 一个对话不能同时跑两个回合；队列严格 FIFO 且拒绝重复 id。
 - **忙就拒绝，不排队。** 指名会话 `status === 'running'` 时立刻回 `error`：两个上游往同一会话塞指令会互相插队，回答无法归属。这是用户明确要的语义，不要改成"等它空闲再塞"。
 - **回合归属靠"订阅在投递之前"。** `session/event` 的监听必须在 `prompt()` 之前装上，然后取之后的第一个 `turn/start` 作为本次回合；事后读日志需要一条本插件不拥有的 durable cut。

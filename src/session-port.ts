@@ -36,11 +36,14 @@ import {
   type AbortCause,
   type ApprovalAnswer,
   type ApprovalRequestInfo,
+  type QuestionAnswerResult,
+  type QuestionRequestInfo,
   type RunOptions,
   type RunOutcome,
   type SessionPort,
   type SessionStatus,
 } from './dispatch.ts'
+import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from './question.ts'
 import { NO_COMPACTION_BACKEND_MESSAGE, compactionFor } from './compaction.ts'
 import { liveContextLevel, measureSession, type ContextMeasurement } from './measure.ts'
 import type { TaskMode } from './protocol.ts'
@@ -85,7 +88,64 @@ export interface ApprovalRequestEvent {
   readonly signal?: AbortSignal
 }
 
+/** The agent identity a user-question request carries. */
+interface QuestionRequestAgent {
+  readonly session: { readonly id: string }
+}
+
+/** One user-question request as the host dispatches it over `user-questions/request`. */
+export interface QuestionRequestEvent {
+  /** Questions to display. */
+  readonly questions: readonly AskUserQuestionItem[]
+  /** Agent (and thus conversation) the question belongs to. */
+  readonly agent?: QuestionRequestAgent
+  /** Cancellation lifetime of the pending question. */
+  readonly signal?: AbortSignal
+  /**
+   * Tool call the client card is keyed by.
+   *
+   * `timed: true` marks a foreground wait whose countdown a claim can pause;
+   * the call id is what `attachWait` attaches to.
+   */
+  readonly wait?: { readonly callId: string; readonly timed?: boolean }
+}
+
+/** The answer shape the host's answerer waterfall expects back. */
+export interface QuestionAnswerEvent {
+  /** One item per question id. */
+  readonly answers: AskUserQuestionAnswerItem[]
+}
+
+/**
+ * The one host service method this plugin needs from `ctx.userQuestions`.
+ *
+ * Type-only and optional: the package that owns the service is deliberately not
+ * a dependency, and a composition without it simply leaves the host's own timed
+ * countdown in place. Only the claim stream is declared — this plugin never asks
+ * a question itself, it only answers the ones a task raised.
+ */
+export interface UserQuestionsWaitSurface {
+  /**
+   * Hold one live timed wait so its host deadline pauses while a claim exists.
+   * @param agent - live root agent owning the question.
+   * @param callId - foreground tool call to attach to.
+   * @param signal - cancellation of the claim.
+   * @returns the remaining duration frames; closing the stream releases the claim.
+   */
+  attachWait?(agent: unknown, callId: string, signal: AbortSignal): AsyncIterable<{ readonly remainingMs: number }>
+}
+
 declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /**
+     * User-question answerer service, when the composition mounts one.
+     *
+     * Optional because the host package is not a dependency: a composition
+     * without it still lets forwarded questions through, it just cannot pause
+     * the host's own timed countdown.
+     */
+    userQuestions?: UserQuestionsWaitSurface
+  }
   interface Events {
     /**
      * Ask composed answerers for one permission decision.
@@ -101,6 +161,18 @@ declare module '@deepseek-ai/cordis' {
       req: ApprovalRequestEvent,
       next: () => Promise<ApprovalOutcome>,
     ): Promise<ApprovalOutcome>
+    /**
+     * Ask composed answerers for structured user input.
+     *
+     * Declared for the same reason as `approval/request`: the owning package
+     * (`@deepseek-ai/dsh-user-questions`) is type-only here, and a listener sees
+     * every conversation's questions so it can delegate all but its own task's.
+     */
+    'user-questions/request'(
+      this: unknown,
+      req: QuestionRequestEvent,
+      next: () => Promise<QuestionAnswerEvent>,
+    ): Promise<QuestionAnswerEvent>
   }
 }
 
@@ -247,6 +319,9 @@ async function runTurn(
   // Every approval currently waiting on the orchestrator, so the turn ending
   // can withdraw them instead of leaving a published request file behind.
   const pendingApprovalSignals = new Set<AbortController>()
+  // The same bookkeeping for questions: one controller per forwarded batch,
+  // aborted when the turn ends so no `question-<id>.md` outlives its turn.
+  const pendingQuestionSignals = new Set<AbortController>()
 
   const stopListening = ctx.on('session/event', (session, event: SessionEvent) => {
     if (session.id !== target) return
@@ -297,6 +372,23 @@ async function runTurn(
     return answer === 'delegate' ? await next() : answer
   }, { prepend: true })
 
+  // A question is the same seam for the model's own tool: prepend so this
+  // plugin answers for the conversation it is driving, and delegate every other
+  // conversation untouched. A delegated batch is answered by the host's own
+  // answerers, exactly as if this listener did not exist.
+  const stopQuestions = ctx.on('user-questions/request', async (request, next) => {
+    if (request.agent?.session.id !== target) return await next()
+    const forward = options.onQuestion
+    if (forward === undefined) return await next()
+    const result = await forwardQuestion(ctx, forward, request, pendingQuestionSignals, options.signal)
+    if (result.kind === 'answered') return { answers: [...result.answers] }
+    if (result.kind === 'delegate') return await next()
+    // The host restores a duck-typed error by name and code, so the tool reports
+    // the same failure it would have reported for its own answerers.
+    const aborted = options.signal.aborted || request.signal?.aborted === true
+    throw questionCancelled(aborted ? 'ASK_ABORTED' : 'ASK_CANCELLED', result.reason)
+  }, { prepend: true })
+
   const onAbort = (): void => {
     // The abort reason is the only thing the caller can tell us about why this
     // attempt is over, and the two cases read differently in the result file:
@@ -312,11 +404,16 @@ async function runTurn(
     settled = true
     stopListening()
     stopApprovals()
+    stopQuestions()
     // A turn that ends while a permission is pending leaves nobody to answer:
     // abort the forwarded signal so the forwarder withdraws its file instead of
     // leaving a request the orchestrator would answer too late.
     for (const pending of pendingApprovalSignals) pending.abort()
     pendingApprovalSignals.clear()
+    // A question is the same promise: withdraw it rather than leave a control
+    // file whose task has already stopped waiting.
+    for (const pending of pendingQuestionSignals) pending.abort()
+    pendingQuestionSignals.clear()
     options.signal.removeEventListener('abort', onAbort)
     // The compaction fact belongs to a turn that actually ran, so it is
     // attached here rather than by the caller: an abort during compaction
@@ -363,8 +460,11 @@ async function runTurn(
     settled = true
     stopListening()
     stopApprovals()
+    stopQuestions()
     for (const pending of pendingApprovalSignals) pending.abort()
     pendingApprovalSignals.clear()
+    for (const pending of pendingQuestionSignals) pending.abort()
+    pendingQuestionSignals.clear()
     options.signal.removeEventListener('abort', onAbort)
     throw error
   }
@@ -481,6 +581,143 @@ async function forwardApproval(
     for (const source of sources) source.removeEventListener('abort', onAbort)
     pending.delete(controller)
   }
+}
+
+/**
+ * Ask the orchestrator to answer one structured user question.
+ *
+ * The forwarder gets its own signal, aborted when either the host's request or
+ * the whole attempt gives up. That is what lets the file side clean up: a
+ * pending `question-<id>.md` must disappear both when the upstream cancels the
+ * task and when the host withdraws the question.
+ *
+ * A timed wait is claimed while the question is forwarded: the host's own
+ * countdown pauses as long as the claim stream is open, and the claim is
+ * released in `finally` — before a delegated request reaches the next answerer,
+ * so the GUI never inherits a paused clock it did not create.
+ * @param ctx - plugin context.
+ * @param forward - the plugin's question sink.
+ * @param request - the host's request.
+ * @param pending - controllers of questions still waiting, so a turn ending can
+ *   withdraw them.
+ * @param attemptSignal - cancellation of the whole attempt.
+ * @returns the answer to give the host, `delegate` included.
+ */
+async function forwardQuestion(
+  ctx: Context,
+  forward: (request: QuestionRequestInfo) => Promise<QuestionAnswerResult>,
+  request: QuestionRequestEvent,
+  pending: Set<AbortController>,
+  attemptSignal: AbortSignal,
+): Promise<QuestionAnswerResult> {
+  if (attemptSignal.aborted || request.signal?.aborted === true) return { kind: 'cancelled' }
+
+  const controller = new AbortController()
+  pending.add(controller)
+  const sources = [attemptSignal, ...(request.signal === undefined ? [] : [request.signal])]
+  let resolveStopped: () => void = () => {}
+  const stopped = new Promise<QuestionAnswerResult>((resolve) => {
+    resolveStopped = () => { resolve({ kind: 'cancelled' }) }
+  })
+  const onAbort = (): void => {
+    controller.abort()
+    resolveStopped()
+  }
+  for (const source of sources) source.addEventListener('abort', onAbort, { once: true })
+  if (sources.some(source => source.aborted)) onAbort()
+
+  const claim = holdTimedWait(ctx, request)
+
+  const requestInfo: QuestionRequestInfo = {
+    questions: request.questions,
+    ...(request.wait?.callId === undefined ? {} : { callId: String(request.wait.callId) }),
+    ...(request.wait?.timed === true ? { timed: true } : {}),
+    signal: controller.signal,
+  }
+
+  try {
+    const answer = Promise.resolve()
+      .then(() => forward(requestInfo))
+      // A forwarder that throws must not turn a question into an exception the
+      // host has to contain: fail closed with a cancellation, which the caller
+      // turns into the same UserQuestionError the tool would have reported.
+      .catch((error: unknown): QuestionAnswerResult => ({
+        kind: 'cancelled',
+        reason: `dsh-task-inbox could not answer this question: ${errorMessage(error)}`,
+      }))
+    return await Promise.race([answer, stopped])
+  } finally {
+    for (const source of sources) source.removeEventListener('abort', onAbort)
+    claim?.abort()
+    pending.delete(controller)
+  }
+}
+
+/**
+ * Claim one timed wait so the host's countdown pauses while it is forwarded.
+ *
+ * Best-effort by design: a composition without the service, without
+ * `attachWait`, or with a stream that throws immediately simply keeps the host's
+ * original deadline. Losing the pause costs time, not the question.
+ * @param ctx - plugin context.
+ * @param request - the host's request.
+ * @returns the controller whose abort releases the claim, or `undefined`.
+ */
+function holdTimedWait(ctx: Context, request: QuestionRequestEvent): AbortController | undefined {
+  if (request.wait?.timed !== true || request.agent === undefined) return undefined
+  const service = ctx.get('userQuestions')
+  if (service?.attachWait === undefined) return undefined
+  const claim = new AbortController()
+  try {
+    const stream = service.attachWait(request.agent, String(request.wait.callId), claim.signal)
+    void consumeWait(stream)
+  } catch {
+    return undefined
+  }
+  return claim
+}
+
+/**
+ * Drain one claim stream in the background until it closes.
+ *
+ * Nothing is done with the frames: the host computes the remaining duration for
+ * its own UI, and this plugin only needs the stream to stay open. Every error —
+ * an abort, a closed wait, a transport failure — ends the drain quietly.
+ * @param stream - the value `attachWait` returned.
+ */
+async function consumeWait(stream: unknown): Promise<void> {
+  try {
+    const resolved = await stream
+    if (resolved === null || typeof resolved !== 'object') return
+    const iterable = resolved as AsyncIterable<{ readonly remainingMs: number }>
+    const iterator = iterable[Symbol.asyncIterator]()
+    for (;;) {
+      const step = await iterator.next()
+      if (step.done === true) return
+    }
+  } catch {
+    // A claim that ends is the normal way out; there is nothing to report.
+  }
+}
+
+/**
+ * Build the error the host recognizes as its own cancellations.
+ *
+ * Duck-typed on purpose: importing `@deepseek-ai/dsh-user-questions` for its
+ * class would load a second copy of a package that owns process-level state.
+ * The host's `restoreUserQuestionError` reads exactly these two fields.
+ * @param code - which host failure this answer maps onto.
+ * @param reason - the upstream's own explanation, when it gave one.
+ * @returns the error to throw out of the answerer.
+ */
+function questionCancelled(code: 'ASK_CANCELLED' | 'ASK_ABORTED', reason?: string): Error {
+  const base = code === 'ASK_ABORTED'
+    ? 'ask_user_question was aborted before the user answered'
+    : 'the user cancelled ask_user_question'
+  const message = code === 'ASK_CANCELLED' && reason !== undefined && reason !== ''
+    ? `${base}: ${reason}`
+    : base
+  return Object.assign(new Error(message), { name: 'UserQuestionError', code })
 }
 
 /**

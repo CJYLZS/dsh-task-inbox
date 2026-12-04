@@ -10,9 +10,9 @@ description: >-
 
 # Delegating Work to DeepSeek Harness (`dsh-worker`)
 
-Use `scripts/dsh-inbox.mjs` (relative to this skill's directory) for all worker operations. Never hand-craft protocol files or poll the inbox directory in a loop — the script handles atomic writes, liveness probes, checkpoint progress reporting, permission approvals, cancellation, and zero-token waiting.
+Use `scripts/dsh-inbox.mjs` (relative to this skill's directory) for all worker operations. Never hand-craft protocol files or poll the inbox directory in a loop — the script handles atomic writes, liveness probes, checkpoint progress reporting, permission approvals, user questions, cancellation, and zero-token waiting.
 
-**Core model:** The plugin has **no hard task timeout** and **forwards permission prompts to you** instead of blocking on a human at the DSH window. A task runs until it finishes (`0`/`1`), hits a wait checkpoint (`3`), or asks for permission (`4`) — in both `3` and `4`, the worker is **not** interrupted and you receive current `progress` so you can decide immediately.
+**Core model:** The plugin has **no hard task timeout** and **forwards permission prompts and the model's own questions to you** instead of blocking on a human at the DSH window. A task runs until it finishes (`0`/`1`), hits a wait checkpoint (`3`), asks for permission (`4`), or asks a question (`5`) — in `3`, `4`, and `5`, the worker is **not** interrupted and you receive current `progress` so you can decide immediately.
 
 ## When to Delegate
 
@@ -23,7 +23,7 @@ Use `scripts/dsh-inbox.mjs` (relative to this skill's directory) for all worker 
 
 - **Inbox directory resolution**: `--dir <path>` > `$DSH_INBOX_DIR` > `$DSH_HOME/inbox` > `~/.dsh/inbox`.
 - **Common flags** (supported across commands): `--dir <path>`, `--probe-ms <ms>` (default `2000`), `--archive` (or `DSH_INBOX_ARCHIVE=1`, moves read results/answers/receipts into `<dir>/archive/`), `--json`.
-- **Checkpoint flags** (`dispatch`, `wait`, `approve --wait`, `reject --wait`): `--checkpoint <sec>` (default `300`; `--wait-sec` is an alias, passing both is refused).
+- **Checkpoint flags** (`dispatch`, `wait`, `approve --wait`, `reject --wait`, `answer --wait`): `--checkpoint <sec>` (default `300`; `--wait-sec` is an alias, passing both is refused).
 
 ## Commands
 
@@ -88,7 +88,26 @@ node <skill-dir>/scripts/dsh-inbox.mjs reject <approval-id> --wait --reason "out
 - `--reason <text>`: recorded on the decision.
 - `--timeout <sec>`: receipt wait cap (default `worst_case_ms + 60`).
 
-### 6. Cancel a task
+### 6. Answer a user question or plan review
+
+```sh
+# Single-question shortcuts (auto-resolves question id from the pending request):
+node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --select "Tool only" [--custom "..."] --wait
+node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --skip --wait
+
+# Multi-question batch (required when question_count > 1):
+node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --answers-json '{"answers":[{"id":"scope","selected":["Tool only"]}]}' --wait
+node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --answers-file answers.json --wait
+
+# Withdraw the question (host receives ASK_CANCELLED):
+node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --cancel --reason "plan changed" --wait
+```
+
+- `--select <label>` is repeatable for multi-select; `--skip` sends `selected: []` with no `custom`.
+- Every question ID must be answered once. Invalid batches exit `1` and keep the question pending, so fix and retry the same `<question-id>`.
+- `--wait` resumes waiting for the task result (`0`/`1`/`3`/`4`/`5`); `--timeout <sec>` caps the receipt wait (default `worst_case_ms + 60`).
+
+### 7. Cancel a task
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs cancel <task-id> --reason "off track: editing wrong module"
@@ -96,7 +115,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs cancel <task-id> --reason "off track: edi
 
 Abandons a queued or running task and records `Reason: <text>` in `result-<task-id>.md`. Outcomes: `cancelled_queued`, `cancelling_running`, `already_finished` (result left untouched), or `unknown`. Supports `--timeout <sec>` for ack wait cap.
 
-## Decision Guide: Context Budget, Checkpoints & Approvals
+## Decision Guide: Context Budget, Checkpoints, Approvals & Questions
 
 ### Context budget & compaction (400k best-effort rule)
 Make a **best effort** to keep a worker session's context below **400k tokens** — context beyond ~400k typically carries substantial stale or irrelevant information that degrades agent judgment and reliability.
@@ -128,6 +147,14 @@ When the worker hits a sandbox/permission boundary, `dispatch` / `wait` wake imm
 - **Cancel (`cancel <task-id> --reason "..."`)**: the task itself is off track or repeatedly trying to escape scope.
 - **Ask the user only for genuine risk**: irreversible/destructive actions, credentials/secrets, writes outside the target repository that the user did not authorize, or external side effects.
 
+### On a user question (exit `5`)
+`dispatch` / `wait` wake immediately with `question_id`, the `questions` batch (options, `detail`, `intent` such as `plan-review`), `timed`, and `progress`.
+
+- **Answer directly**: choices or facts already settled by the work order or your context → `answer <id> ... --wait`.
+- **Escalate to the user**: product/scope ambiguity, unstated preferences, or destructive/external side effects → ask the user, then submit their reply with `answer <id> ... --wait`.
+- **Cancel**: mis-scoped question → `answer <id> --cancel --reason "..." --wait` (or `cancel <task-id>` to stop the task).
+- Use `--skip` only for genuinely optional items.
+
 ## Writing a Good Work Order
 
 Include in every task body:
@@ -138,10 +165,11 @@ Include in every task body:
 
 ## Exit Codes
 
-| Code | `dispatch` / `wait` / `approve --wait` / `reject --wait` | `approve` / `reject` (no `--wait`) | `cancel` |
+| Code | `dispatch` / `wait` / `* --wait` | `approve` / `reject` / `answer` (no `--wait`) | `cancel` |
 | --- | --- | --- | --- |
-| `0` | Task `done` | Receipt accepted | Acknowledged |
+| `0` | Task `done` | Accepted | Acknowledged |
 | `1` | Task `error` (on `session-busy`, omit `--session` or wait) | Refused / expired | Refused |
 | `2` | Worker unreachable or CLI usage error | Worker unreachable / CLI error | Not watching / CLI error |
 | `3` | **Checkpoint expired** (still running; `progress` printed) | Receipt timed out | Ack timed out (task may still run) |
-| `4` | **Approval required** (blocked on permission; details + `progress` printed) | — | — |
+| `4` | **Approval required** (permission details + `progress` printed) | — | — |
+| `5` | **Question required** (`ask_user_question` / plan review + `progress` printed) | — | — |

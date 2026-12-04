@@ -25,6 +25,7 @@ const CONFIG: InboxConfig = {
   autoWatch: false,
   archiveAfterHours: 0,
   forwardApprovals: true,
+  forwardQuestions: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
   sweepIntervalMs: 60_000,

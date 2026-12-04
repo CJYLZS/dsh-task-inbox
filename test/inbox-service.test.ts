@@ -13,12 +13,16 @@ import { CANCELLED_ABORT } from '../src/dispatch.ts'
 import type {
   ApprovalAnswer,
   ApprovalRequestInfo,
+  QuestionAnswerResult,
+  QuestionRequestInfo,
   RunOutcome,
   RunOptions,
   SessionPort,
   SessionStatus,
 } from '../src/dispatch.ts'
 import type { ProgressEvent } from '../src/progress.ts'
+import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '../src/question.ts'
+import { formatQuestionAnswer } from '../src/question.ts'
 import type { ContextMeasurement } from '../src/measure.ts'
 import { formatResult, splitFrontmatter } from '../src/protocol.ts'
 
@@ -35,6 +39,7 @@ const CONFIG: InboxConfig = {
   autoWatch: false,
   archiveAfterHours: 0,
   forwardApprovals: true,
+  forwardQuestions: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
@@ -67,6 +72,18 @@ class FakePort implements SessionPort {
   readonly approvalRequests: ApprovalRequestInfo[] = []
   /** The answers the worker gave back, in request order. */
   readonly approvalAnswers: ApprovalAnswer[] = []
+  /** When set, the run asks its question forwarder before it settles. */
+  question:
+    | {
+      readonly questions: readonly AskUserQuestionItem[]
+      readonly callId?: string
+      readonly timed?: boolean
+    }
+    | undefined
+  /** Every question request this fake handed to the worker. */
+  readonly questionRequests: QuestionRequestInfo[] = []
+  /** The answers the worker gave back, in request order. */
+  readonly questionAnswers: QuestionAnswerResult[] = []
   /** What `measure` reports for a finished task; `undefined` means no source. */
   measurement: ContextMeasurement | undefined
   /** What `liveContext` reports while a task runs; `undefined` means no source. */
@@ -120,6 +137,24 @@ class FakePort implements SessionPort {
       this.approvalRequests.push(info)
       try {
         this.approvalAnswers.push(await options.onApproval(info))
+      } finally {
+        options.signal.removeEventListener('abort', stop)
+      }
+    }
+    // The same shape for the model's own question: the run waits until the
+    // worker's forwarder settles the batch.
+    if (this.question !== undefined && options.onQuestion !== undefined) {
+      const questionAbort = new AbortController()
+      const stop = (): void => { questionAbort.abort() }
+      if (options.signal.aborted) stop()
+      else options.signal.addEventListener('abort', stop, { once: true })
+      const info: QuestionRequestInfo = {
+        ...this.question,
+        signal: questionAbort.signal,
+      }
+      this.questionRequests.push(info)
+      try {
+        this.questionAnswers.push(await options.onQuestion(info))
       } finally {
         options.signal.removeEventListener('abort', stop)
       }
@@ -209,12 +244,12 @@ async function waitForFile(path: string, timeoutMs = 3000): Promise<string> {
 
 /**
  * Wait until one condition holds.
- * @param condition - predicate to poll.
+ * @param condition - predicate to poll; it may read the directory asynchronously.
  * @param timeoutMs - how long to wait.
  */
-async function waitUntil(condition: () => boolean, timeoutMs = 3000): Promise<void> {
+async function waitUntil(condition: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs
-  while (!condition()) {
+  while (!await condition()) {
     if (Date.now() > deadline) throw new Error('timed out waiting for a condition')
     await new Promise(resolve => setTimeout(resolve, 20))
   }
@@ -917,6 +952,53 @@ function approvalBody(text: string): {
   return JSON.parse(block.body)
 }
 
+/** List the pending-question files in one inbox. */
+async function pendingQuestions(dir: string): Promise<string[]> {
+  return (await readdir(dir)).filter(name => name.startsWith('question-')
+    && !name.startsWith('question-answer-')
+    && !name.startsWith('question-ack-')
+    && !name.includes('.tmp')
+    && !name.endsWith('.running'))
+}
+
+/** Wait for one pending-question file and return its name. */
+async function waitForPendingQuestion(dir: string): Promise<string> {
+  const deadline = Date.now() + 3000
+  for (;;) {
+    const names = await pendingQuestions(dir)
+    const name = names[0]
+    if (name !== undefined) return name
+    if (Date.now() > deadline) throw new Error('timed out waiting for a pending question')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+/** Read the JSON body of one question request. */
+function questionBody(text: string): {
+  readonly question_id: string
+  readonly task_id: string
+  readonly session_id: string
+  readonly call_id: string | null
+  readonly timed: boolean
+  readonly questions: readonly AskUserQuestionItem[]
+  readonly progress: {
+    readonly tool_calls: number
+    readonly last_tool: string | null
+    readonly recent: readonly { readonly text: string }[]
+  }
+} {
+  const block = splitFrontmatter(text)
+  assert.equal('ok' in block, false, 'question must carry frontmatter')
+  if ('ok' in block) throw new Error(block.error)
+  return JSON.parse(block.body)
+}
+
+/** One answer batch for the two-question request these tests use. */
+const QUESTION_ANSWERS: AskUserQuestionAnswerItem[] = [
+  { id: 'scope', selected: ['Tool only'] },
+  { id: 'notes', selected: [], custom: 'none' },
+]
+
 test('a blocked task publishes an approval with its progress and tool arguments', async () => {
   const dir = await inbox()
   const port = new FakePort()
@@ -1070,6 +1152,282 @@ test('forwardApprovals false delegates to the host and publishes nothing', async
     assert.equal(fieldsOf(result).get('status'), 'done')
     assert.deepEqual(port.approvalAnswers, ['delegate'])
     assert.deepEqual(await pendingApprovals(dir), [])
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a blocked task publishes a question with its batch and progress', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.emits.push(
+    { kind: 'text', at: Date.now(), text: 'I need a scope before touching both packages.' },
+    { kind: 'tool', at: Date.now(), name: 'ask_user_question' },
+  )
+  const questions: AskUserQuestionItem[] = [
+    {
+      id: 'scope',
+      header: 'Scope',
+      question: 'Which scope?',
+      detail: 'The plan touches two packages.',
+      options: [
+        { label: 'Tool only', description: 'Edit one package' },
+        { label: 'Everywhere', description: 'Edit both packages' },
+      ],
+      intent: { kind: 'plan-review', approve: 'Tool only', callId: 'call-9' },
+    },
+    { id: 'notes', header: 'Notes', question: 'Anything else?', multiSelect: true },
+  ]
+  port.question = { questions, callId: 'call-9', timed: true }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-questioned.md'), '---\ncwd: "d:/code/p"\nmode: "edit"\n---\n\nAsk before editing.\n')
+    await waitUntil(() => port.questionRequests.length === 1)
+
+    const name = await waitForPendingQuestion(dir)
+    assert.match(name, /^question-questioned-[0-9a-f]{6}\.md$/u)
+    const source = await readFile(join(dir, name), 'utf8')
+    const fields = fieldsOf(source)
+    assert.equal(fields.get('task_id'), 'questioned')
+    assert.equal(fields.get('session_id'), 'session-new')
+    assert.equal(fields.get('question_count'), '2')
+    assert.equal(fields.get('intent'), 'plan-review')
+    assert.equal(fields.get('call_id'), 'call-9')
+    assert.equal(fields.get('timed'), 'true')
+    const body = questionBody(source)
+    assert.deepEqual(body.questions, questions)
+    assert.equal(body.progress.tool_calls, 1)
+    assert.equal(body.progress.last_tool, 'ask_user_question')
+    assert.deepEqual(body.progress.recent.map(sample => sample.text), [
+      'I need a scope before touching both packages.',
+    ])
+
+    // The blocked turn is visible as such: a task query names the question it
+    // is waiting on instead of looking like a stall.
+    await writeFile(join(dir, 'query-q-question.md'), '---\nkind: "task"\ntarget: "questioned"\n---\n')
+    const answer = bodyOf(await waitForFile(join(dir, 'answer-q-question.md'))) as {
+      readonly progress?: {
+        readonly pending_question?: {
+          readonly question_id: string
+          readonly question_count: number
+          readonly first_question: string
+          readonly intent: string | null
+        }
+      }
+    }
+    const questionId = fields.get('question_id') ?? ''
+    assert.deepEqual(answer.progress?.pending_question, {
+      question_id: questionId,
+      question_count: 2,
+      first_question: 'Which scope?',
+      intent: 'plan-review',
+    })
+
+    await writeFile(
+      join(dir, `question-answer-${questionId}.md`),
+      formatQuestionAnswer({
+        questionId,
+        action: 'answer',
+        taskId: 'questioned',
+        answers: QUESTION_ANSWERS,
+      }),
+    )
+    const ack = await waitForFile(join(dir, `question-ack-${questionId}.md`))
+    const ackFields = fieldsOf(ack)
+    assert.equal(ackFields.get('ok'), 'true')
+    assert.equal(ackFields.get('outcome'), 'answered')
+    assert.equal(ackFields.get('task_id'), 'questioned')
+    assert.deepEqual(await pendingQuestions(dir), [])
+    await waitUntil(() => port.questionAnswers.length === 1)
+    assert.deepEqual(port.questionAnswers[0], { kind: 'answered', answers: QUESTION_ANSWERS })
+
+    held.resolve({ kind: 'settled', text: 'Both packages edited.', reason: { kind: 'completed' } })
+    const result = await waitForFile(join(dir, 'result-questioned.md'))
+    assert.equal(fieldsOf(result).get('status'), 'done')
+  } finally {
+    await service.stop()
+  }
+})
+
+test('an invalid answer is refused without withdrawing the pending question', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.question = {
+    questions: [
+      { id: 'scope', question: 'Which scope?' },
+      { id: 'notes', question: 'Anything else?' },
+    ],
+  }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-retry.md'), '---\ncwd: "d:/code/p"\n---\n\nAsk.\n')
+    await waitUntil(() => port.questionRequests.length === 1)
+    const name = await waitForPendingQuestion(dir)
+    const questionId = fieldsOf(await readFile(join(dir, name), 'utf8')).get('question_id') ?? ''
+
+    // Only one of the two questions is answered: the host would reject this, so
+    // the worker refuses it and keeps the request answerable.
+    await writeFile(
+      join(dir, `question-answer-${questionId}.md`),
+      formatQuestionAnswer({
+        questionId,
+        action: 'answer',
+        taskId: 'retry',
+        answers: [{ id: 'scope', selected: ['Tool only'] }],
+      }),
+    )
+    const refused = await waitForFile(join(dir, `question-ack-${questionId}.md`))
+    const refusedFields = fieldsOf(refused)
+    assert.equal(refusedFields.get('ok'), 'false')
+    assert.equal(refusedFields.get('outcome'), 'unknown')
+    assert.match(refusedFields.get('error') ?? '', /"notes" is not answered/u)
+    assert.deepEqual(await pendingQuestions(dir), [name])
+    assert.equal(port.questionAnswers.length, 0)
+    // The refused file is released, so the same id can be answered again.
+    assert.equal((await readdir(dir)).some(entry => entry.startsWith('question-answer-')), false)
+
+    await writeFile(
+      join(dir, `question-answer-${questionId}.md`),
+      formatQuestionAnswer({
+        questionId,
+        action: 'answer',
+        taskId: 'retry',
+        answers: QUESTION_ANSWERS,
+      }),
+    )
+    await waitUntil(async () => {
+      const text = await readFile(join(dir, `question-ack-${questionId}.md`), 'utf8').catch(() => undefined)
+      return text !== undefined && fieldsOf(text).get('ok') === 'true'
+    })
+    await waitUntil(() => port.questionAnswers.length === 1)
+    assert.deepEqual(port.questionAnswers[0], { kind: 'answered', answers: QUESTION_ANSWERS })
+    assert.deepEqual(await pendingQuestions(dir), [])
+
+    held.resolve({ kind: 'settled', text: 'Asked and answered.', reason: { kind: 'completed' } })
+    await waitForFile(join(dir, 'result-retry.md'))
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a question answer can withdraw the question instead of answering it', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  const held = Promise.withResolvers<RunOutcome>()
+  port.gate = held.promise
+  port.question = { questions: [{ id: 'scope', question: 'Which scope?' }] }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-withdraw.md'), '---\ncwd: "d:/code/p"\n---\n\nAsk.\n')
+    await waitUntil(() => port.questionRequests.length === 1)
+    const name = await waitForPendingQuestion(dir)
+    const questionId = fieldsOf(await readFile(join(dir, name), 'utf8')).get('question_id') ?? ''
+
+    await writeFile(
+      join(dir, `question-answer-${questionId}.md`),
+      formatQuestionAnswer({
+        questionId,
+        action: 'cancel',
+        taskId: 'withdraw',
+        reason: 'the plan changed',
+      }),
+    )
+    const ack = await waitForFile(join(dir, `question-ack-${questionId}.md`))
+    assert.equal(fieldsOf(ack).get('ok'), 'true')
+    assert.equal(fieldsOf(ack).get('outcome'), 'cancelled')
+    await waitUntil(() => port.questionAnswers.length === 1)
+    assert.deepEqual(port.questionAnswers[0], { kind: 'cancelled', reason: 'the plan changed' })
+    assert.deepEqual(await pendingQuestions(dir), [])
+
+    held.resolve({ kind: 'settled', text: 'Carried on without the answer.', reason: { kind: 'completed' } })
+    await waitForFile(join(dir, 'result-withdraw.md'))
+  } finally {
+    await service.stop()
+  }
+})
+
+test('forwardQuestions false delegates to the host and publishes nothing', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  port.question = { questions: [{ id: 'scope', question: 'Which scope?' }] }
+  const settings: InboxConfig = { ...CONFIG, forwardQuestions: false }
+  const service = new InboxService({ port, config: () => settings, logger: { warn: () => {} } })
+  await service.start(dir)
+  try {
+    await writeFile(join(dir, 'task-delegate-question.md'), '---\ncwd: "d:/code/p"\n---\n\nAsk the GUI.\n')
+    const result = await waitForFile(join(dir, 'result-delegate-question.md'))
+    assert.equal(fieldsOf(result).get('status'), 'done')
+    assert.deepEqual(port.questionAnswers, [{ kind: 'delegate' }])
+    assert.deepEqual(await pendingQuestions(dir), [])
+  } finally {
+    await service.stop()
+  }
+})
+
+test('a restart clears a pending question it can no longer honour', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'question-stale-aaaaaa.md'), '---\ntask_id: "stale"\nquestion_count: 1\n---\n\n{"questions":[]}\n')
+  await writeFile(join(dir, 'question-answer-stale-aaaaaa.md'), '---\naction: "cancel"\n---\n')
+  await writeFile(join(dir, 'question-ack-other-bbbbbb.md'), 'earlier receipt')
+  const service = await worker(dir, new FakePort())
+  try {
+    const names = await readdir(dir)
+    assert.equal(names.some(name => name === 'question-stale-aaaaaa.md'), false)
+    // The unapplied answer was acknowledged by the first scan (its question no
+    // longer exists), and an existing receipt is left alone.
+    assert.ok(names.includes('question-ack-stale-aaaaaa.md'))
+    assert.ok(names.includes('question-ack-other-bbbbbb.md'))
+  } finally {
+    await service.stop()
+  }
+})
+
+test('cancelling a task withdraws its pending question', async () => {
+  const dir = await inbox()
+  const port = new FakePort()
+  port.gate = new Promise(() => {})
+  port.question = { questions: [{ id: 'scope', question: 'Which scope?' }] }
+  const service = await worker(dir, port)
+  try {
+    await writeFile(join(dir, 'task-abandon-question.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+    await waitUntil(() => port.questionRequests.length === 1)
+    const name = await waitForPendingQuestion(dir)
+    const questionId = fieldsOf(await readFile(join(dir, name), 'utf8')).get('question_id') ?? ''
+
+    await writeFile(join(dir, 'cancel-c-abandon-question.md'), '---\ntarget: "abandon-question"\nreason: "job changed"\n---\n')
+    await waitForFile(join(dir, 'cancel-ack-c-abandon-question.md'))
+    await waitUntil(() => port.questionAnswers.length === 1)
+    assert.deepEqual(port.questionAnswers[0], {
+      kind: 'cancelled',
+      reason: 'the question was withdrawn before it was answered',
+    })
+    const clearedBy = Date.now() + 3000
+    while ((await pendingQuestions(dir)).length > 0 && Date.now() < clearedBy) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.deepEqual(await pendingQuestions(dir), [])
+
+    // An answer that arrives after the withdrawal still gets a receipt rather
+    // than silence, and it reads as expired because this worker published it.
+    await writeFile(
+      join(dir, `question-answer-${questionId}.md`),
+      formatQuestionAnswer({
+        questionId,
+        action: 'answer',
+        taskId: 'abandon-question',
+        answers: [{ id: 'scope', selected: [] }],
+      }),
+    )
+    const ack = await waitForFile(join(dir, `question-ack-${questionId}.md`))
+    assert.equal(fieldsOf(ack).get('ok'), 'false')
+    assert.equal(fieldsOf(ack).get('outcome'), 'expired')
+
+    const result = await waitForFile(join(dir, 'result-abandon-question.md'))
+    assert.equal(fieldsOf(result).get('error'), 'cancelled')
   } finally {
     await service.stop()
   }

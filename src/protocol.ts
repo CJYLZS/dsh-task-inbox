@@ -50,6 +50,25 @@ export const APPROVAL_DECISION_PREFIX = 'approval-decision-'
 /** Prefix of an approval acknowledgement written by this plugin. */
 export const APPROVAL_ACK_PREFIX = 'approval-ack-'
 
+/** Prefix of a pending user-question request written by this plugin. */
+export const QUESTION_PREFIX = 'question-'
+
+/** Prefix of a question answer written by the upstream agent. */
+export const QUESTION_ANSWER_PREFIX = 'question-answer-'
+
+/** Prefix of a question acknowledgement written by this plugin. */
+export const QUESTION_ACK_PREFIX = 'question-ack-'
+
+/**
+ * Prefixes a question id may not use.
+ *
+ * A question id becomes `question-<id>.md`, so an id starting with `answer-` or
+ * `ack-` would produce exactly the name of an answer or an acknowledgement.
+ * Refusing the id is cheaper than teaching every reader to disambiguate the
+ * three names, and listing the pending channel filters the same fragments out.
+ */
+export const RESERVED_QUESTION_ID_PREFIXES = ['answer-', 'ack-'] as const
+
 /**
  * Prefixes an approval id may not use.
  *
@@ -140,6 +159,21 @@ export function isApprovalId(id: string): boolean {
 }
 
 /**
+ * Test whether one string is usable as a question id.
+ *
+ * A question id names three files — the request, the answer, and the
+ * acknowledgement — so it must be a file id and must not begin with the part of
+ * a name that belongs to the answer or the acknowledgement. The generated form
+ * is `${taskId}-${shortRandomHex}`, which always passes.
+ * @param id - candidate question id, without a prefix or `.md` suffix.
+ * @returns whether the id is usable.
+ */
+export function isQuestionId(id: string): boolean {
+  if (!isFileId(id)) return false
+  return !RESERVED_QUESTION_ID_PREFIXES.some(prefix => id.startsWith(prefix))
+}
+
+/**
  * Build the file name a task arrives under.
  * @param id - task id.
  * @returns the file name inside the inbox directory.
@@ -218,6 +252,33 @@ export function approvalDecisionFileName(id: string): string {
  */
 export function approvalAckFileName(id: string): string {
   return `${APPROVAL_ACK_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a pending question is published under.
+ * @param id - question id.
+ * @returns the file name inside the inbox directory.
+ */
+export function questionFileName(id: string): string {
+  return `${QUESTION_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name an answer to one question arrives under.
+ * @param id - question id.
+ * @returns the file name inside the inbox directory.
+ */
+export function questionAnswerFileName(id: string): string {
+  return `${QUESTION_ANSWER_PREFIX}${id}.md`
+}
+
+/**
+ * Build the file name a question acknowledgement is published under.
+ * @param id - question id.
+ * @returns the file name inside the inbox directory.
+ */
+export function questionAckFileName(id: string): string {
+  return `${QUESTION_ACK_PREFIX}${id}.md`
 }
 
 /**

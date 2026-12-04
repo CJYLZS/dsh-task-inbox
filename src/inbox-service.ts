@@ -35,6 +35,8 @@ import {
   type ApprovalAnswer,
   type ApprovalRequestInfo,
   type DispatchOutcome,
+  type QuestionAnswerResult,
+  type QuestionRequestInfo,
   type SessionPort,
 } from './dispatch.ts'
 import {
@@ -45,6 +47,17 @@ import {
   type ApprovalAck,
   type InboxApprovalRequest,
 } from './approval.ts'
+import {
+  formatQuestionAck,
+  formatQuestionRequest,
+  makeQuestionId,
+  parseQuestionAnswer,
+  validateQuestionAnswers,
+  type AskUserQuestionAnswerItem,
+  type AskUserQuestionItem,
+  type InboxQuestionRequest,
+  type QuestionAck,
+} from './question.ts'
 import {
   formatResult,
   parseResult,
@@ -170,6 +183,8 @@ interface RunningAttempt {
   cancelReason: string | undefined
   /** Approval this attempt is blocked on, while one is pending. */
   pendingApprovalId: string | undefined
+  /** Question this attempt is blocked on, while one is pending. */
+  pendingQuestionId: string | undefined
 }
 
 /**
@@ -190,8 +205,32 @@ interface PendingApproval {
   readonly detach: () => void
 }
 
+/**
+ * One question batch waiting for the orchestrator's answer.
+ *
+ * The entry owns the questions the answer must cover, the promise the host's
+ * turn is blocked on, and the cleanup of the published request file. Every
+ * settle path — an answer, a cancel, the turn ending, the plugin stopping —
+ * goes through {@link InboxService.resolveQuestion} so the file, the progress
+ * summary, and the promise cannot disagree.
+ */
+interface PendingQuestion {
+  readonly questionId: string
+  readonly task: InboxTask
+  readonly attempt: RunningAttempt
+  readonly directory: InboxDirectory
+  /** Questions the answer must cover, kept for validation after the file is read. */
+  readonly questions: readonly AskUserQuestionItem[]
+  readonly settle: (answer: QuestionAnswerResult) => void
+  /** Remove the abort listener the request installed. */
+  readonly detach: () => void
+}
+
 /** How many approval ids this process remembers, so a late decision reads `expired`. */
 const SEEN_APPROVAL_LIMIT = 200
+
+/** How many question ids this process remembers, so a late answer reads `expired`. */
+const SEEN_QUESTION_LIMIT = 200
 
 /**
  * Derive the serial lane key for one task.
@@ -216,6 +255,8 @@ export class InboxService {
   private readonly runningTasks = new Map<string, RunningAttempt>()
   private readonly pendingApprovals = new Map<string, PendingApproval>()
   private readonly seenApprovals = new Set<string>()
+  private readonly pendingQuestions = new Map<string, PendingQuestion>()
+  private readonly seenQuestions = new Set<string>()
   private scanning = false
   private last: LastResult | undefined
   private answeredQueries = 0
@@ -293,6 +334,14 @@ export class InboxService {
     }
     this.pendingApprovals.clear()
     this.seenApprovals.clear()
+    // A question is answered by the same rule: nobody is left to take the
+    // answer, so the published request is withdrawn and the host's turn told
+    // the question can no longer be answered.
+    for (const questionId of [...this.pendingQuestions.keys()]) {
+      await this.resolveQuestion(questionId, { kind: 'cancelled' })
+    }
+    this.pendingQuestions.clear()
+    this.seenQuestions.clear()
     this.directory = undefined
     this.runningTasks.clear()
     this.answeredQueries = 0
@@ -300,14 +349,17 @@ export class InboxService {
   }
 
   /**
-   * Act on every cancel, answer every query, then accept every claimable task.
+   * Act on every cancel, apply every decision and question answer, answer every
+   * query, then accept every claimable task.
    *
    * The order is the order of urgency. A cancel decides what *not* to do, so it
    * runs before this scan can start a task the upstream just abandoned, and
-   * before a query that would report a state about to change. Queries come next
-   * so an answer never waits for a task that arrived in the same scan. A scan
-   * failure is logged rather than thrown: the interval will try again, and a
-   * transient directory error must not take the watcher down with it.
+   * before a query that would report a state about to change. A decision and a
+   * question answer both unblock a turn that is waiting on the orchestrator, so
+   * they come before queries and new work. Queries come next so an answer never
+   * waits for a task that arrived in the same scan. A scan failure is logged
+   * rather than thrown: the interval will try again, and a transient directory
+   * error must not take the watcher down with it.
    */
   async scan(): Promise<void> {
     // Overlapping scans would answer the same query twice and race for the same
@@ -323,6 +375,10 @@ export class InboxService {
       // runs after cancels (never grant a permission to a task already
       // abandoned) and before queries and new work.
       await this.answerApprovalDecisions(directory)
+      // A question answer unblocks a turn just as urgently: the model is
+      // waiting on the same seam, and a question left unanswered looks like a
+      // stall to everyone reading progress.
+      await this.answerQuestionAnswers(directory)
       await this.answerQueries(directory)
       await this.acceptTasks(directory)
       this.maybeArchive()
@@ -621,6 +677,300 @@ export class InboxService {
         worstCaseMs,
       },
       answer: decision.decision === 'allow' ? 'allowed-once' : 'rejected',
+    }
+  }
+
+  /**
+   * Publish one question batch and wait for the orchestrator's answer.
+   *
+   * The request file embeds the task's progress snapshot and the whole batch, so
+   * the orchestrator can answer without spending a `task` query. While it waits
+   * the attempt's progress reports the pending question, which is what keeps a
+   * blocked turn from looking stalled.
+   *
+   * `forwardQuestions: false` delegates every batch to the host's own
+   * answerers; that switch is read here, per request, so a settings edit reaches
+   * a running worker.
+   * @param attempt - the attempt whose turn is blocked.
+   * @param request - the host's request.
+   * @returns the answer to give the host.
+   */
+  private async requestQuestion(attempt: RunningAttempt, request: QuestionRequestInfo): Promise<QuestionAnswerResult> {
+    if (!this.options.config().forwardQuestions) return { kind: 'delegate' }
+    const directory = this.directory
+    if (directory === undefined) return { kind: 'delegate' }
+    if (request.signal.aborted) return { kind: 'cancelled' }
+    if (request.questions.length === 0) {
+      return { kind: 'cancelled', reason: 'dsh-task-inbox was asked to forward an empty question batch' }
+    }
+    const progress = this.snapshotFor(attempt.progress, 10, 0)
+    const questionId = makeQuestionId(attempt.task.id)
+    const first = request.questions[0]
+    const intent = first?.intent?.kind
+    const document: InboxQuestionRequest = {
+      questionId,
+      taskId: attempt.task.id,
+      // The progress buffer knows the session the dispatch created; the task
+      // may have started with an empty `session_id`.
+      sessionId: progress.session_id ?? attempt.task.sessionId,
+      questions: request.questions,
+      ...(request.callId === undefined ? {} : { callId: request.callId }),
+      ...(request.timed === true ? { timed: true } : {}),
+      ...(intent === undefined ? {} : { intent }),
+      progress,
+    }
+    try {
+      await directory.publishQuestion(questionId, formatQuestionRequest(document))
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot publish question ${questionId}: ${describe(error)}`)
+      // Fail closed: the model gets its question withdrawn rather than silence.
+      return { kind: 'cancelled', reason: `the question could not be published: ${describe(error)}` }
+    }
+    this.rememberQuestion(questionId)
+    attempt.pendingQuestionId = questionId
+    attempt.progress.setPendingQuestion({
+      question_id: questionId,
+      question_count: request.questions.length,
+      first_question: first?.question ?? '',
+      intent: intent ?? null,
+    })
+    return await new Promise<QuestionAnswerResult>((resolve) => {
+      let detach: () => void = () => {}
+      const entry: PendingQuestion = {
+        questionId,
+        task: attempt.task,
+        attempt,
+        directory,
+        questions: request.questions,
+        settle: resolve,
+        detach: () => { detach() },
+      }
+      this.pendingQuestions.set(questionId, entry)
+      const onAbort = (): void => {
+        void this.resolveQuestion(questionId, { kind: 'cancelled', reason: 'the question was withdrawn before it was answered' })
+      }
+      request.signal.addEventListener('abort', onAbort, { once: true })
+      detach = () => { request.signal.removeEventListener('abort', onAbort) }
+      if (request.signal.aborted) onAbort()
+    })
+  }
+
+  /**
+   * Settle one pending question exactly once.
+   *
+   * The file is withdrawn, the progress summary cleared, and the blocked promise
+   * resolved in that order, so a `task` query or a client watching the directory
+   * never sees the three disagree. Every path that ends a pending question goes
+   * through here, which is what makes an answer racing a cancel harmless.
+   * @param questionId - question to settle.
+   * @param answer - what to tell the host.
+   */
+  private async resolveQuestion(questionId: string, answer: QuestionAnswerResult): Promise<void> {
+    const entry = this.pendingQuestions.get(questionId)
+    if (entry === undefined) return
+    this.pendingQuestions.delete(questionId)
+    entry.detach()
+    if (entry.attempt.pendingQuestionId === questionId) {
+      entry.attempt.pendingQuestionId = undefined
+      entry.attempt.progress.clearPendingQuestion()
+    }
+    try {
+      await entry.directory.dropQuestion(questionId)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot withdraw question ${questionId}: ${describe(error)}`)
+    }
+    entry.settle(answer)
+  }
+
+  /**
+   * Withdraw every question one attempt still has pending.
+   *
+   * Called when its turn is over: nobody is left to answer, so the request file
+   * must not stay around to be filled in too late.
+   * @param attempt - the attempt that ended.
+   */
+  private async settleAttemptQuestions(attempt: RunningAttempt): Promise<void> {
+    for (const [questionId, entry] of [...this.pendingQuestions]) {
+      if (entry.attempt === attempt) {
+        await this.resolveQuestion(questionId, {
+          kind: 'cancelled',
+          reason: 'the task ended before the question was answered',
+        })
+      }
+    }
+  }
+
+  /**
+   * Remember one published question id, so a late answer reads `expired`
+   * rather than `unknown`.
+   * @param questionId - id this worker generated.
+   */
+  private rememberQuestion(questionId: string): void {
+    this.seenQuestions.add(questionId)
+    if (this.seenQuestions.size <= SEEN_QUESTION_LIMIT) return
+    const oldest = this.seenQuestions.values().next().value
+    if (oldest !== undefined) this.seenQuestions.delete(oldest)
+  }
+
+  /**
+   * Apply every question answer the directory holds.
+   *
+   * Claimed answers come first: a claim file is this worker's own leftover from
+   * an acknowledgement that did not finish. An answer whose question is no
+   * longer pending is still acknowledged — silence would leave the client
+   * waiting for a receipt that is not coming.
+   * @param directory - bound directory.
+   */
+  private async answerQuestionAnswers(directory: InboxDirectory): Promise<void> {
+    let claimed: string[] = []
+    try {
+      claimed = await directory.listClaimedQuestionAnswers()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list claimed question answers: ${describe(error)}`)
+    }
+    for (const id of claimed) await this.answerQuestion(directory, id)
+    let published: string[] = []
+    try {
+      published = await directory.listQuestionAnswers()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list question answers: ${describe(error)}`)
+      return
+    }
+    for (const id of published) {
+      try {
+        if (await this.questionAnswerSettled(directory, id)) continue
+        if (!await directory.claimQuestionAnswer(id)) continue
+      } catch (error: unknown) {
+        this.options.logger.warn(`dsh-task-inbox: cannot take question answer ${id}: ${describe(error)}`)
+        continue
+      }
+      await this.answerQuestion(directory, id)
+    }
+  }
+
+  /**
+   * Test whether one answer file is already reflected in a receipt.
+   *
+   * A refusal deliberately leaves the question pending so a corrected batch can
+   * be resubmitted, so only a resolved question makes its acknowledgement final.
+   * @param directory - bound directory.
+   * @param id - question id.
+   * @returns whether a new answer file should be ignored.
+   */
+  private async questionAnswerSettled(directory: InboxDirectory, id: string): Promise<boolean> {
+    if (this.pendingQuestions.has(id)) return false
+    return await directory.hasQuestionAck(id)
+  }
+
+  /**
+   * Apply one claimed answer, acknowledge it, then release the claim.
+   *
+   * Acknowledgement comes before release for the same reason as every other
+   * channel: a failed write keeps the claim so the next scan retries, while a
+   * silent failure would leave the client blocked.
+   * @param directory - bound directory.
+   * @param id - question id.
+   */
+  private async answerQuestion(directory: InboxDirectory, id: string): Promise<void> {
+    let source: string
+    try {
+      source = await directory.readClaimedQuestionAnswer(id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot read question answer ${id}: ${describe(error)}`)
+      return
+    }
+    try {
+      if (await this.questionAnswerSettled(directory, id)) {
+        await directory.dropQuestionAnswerClaim(id)
+        return
+      }
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot inspect the acknowledgement for ${id}: ${describe(error)}`)
+      return
+    }
+    const { ack, result } = this.questionAnswerFor(id, source)
+    try {
+      await directory.publishQuestionAck(id, formatQuestionAck(ack))
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot publish the acknowledgement for ${id}: ${describe(error)}`)
+      return
+    }
+    // The answer is on disk before the turn resumes: a client that sees its
+    // receipt can trust that the host received the batch.
+    if (result !== undefined) await this.resolveQuestion(id, result)
+    try {
+      await directory.dropQuestionAnswerClaim(id)
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot release the claim for ${id}: ${describe(error)}`)
+    }
+  }
+
+  /**
+   * Build the acknowledgement one answer deserves.
+   *
+   * A malformed batch, a duplicate, and an answer for a question this process
+   * never published all get a receipt; only a valid answer or cancel produces a
+   * result for the blocked turn. An invalid answer is refused *without*
+   * withdrawing the pending request, so the orchestrator can fix it and
+   * resubmit under the same id.
+   * @param id - question id.
+   * @param source - complete answer file contents.
+   * @returns the acknowledgement, plus what to tell the host when it applies.
+   */
+  private questionAnswerFor(
+    id: string,
+    source: string,
+  ): { readonly ack: QuestionAck; readonly result?: QuestionAnswerResult } {
+    const worstCaseMs = answerBoundMs(this.options.config().sweepIntervalMs)
+    const parsed = parseQuestionAnswer(id, source)
+    if (!parsed.ok) {
+      return {
+        ack: { questionId: id, taskId: '', ok: false, outcome: 'unknown', worstCaseMs, error: parsed.error },
+      }
+    }
+    const answer = parsed.answer
+    const pending = this.pendingQuestions.get(id)
+    if (pending === undefined) {
+      const known = this.seenQuestions.has(id)
+      return {
+        ack: {
+          questionId: id,
+          taskId: answer.taskId ?? '',
+          ok: false,
+          outcome: known ? 'expired' : 'unknown',
+          worstCaseMs,
+          error: known
+            ? 'this question is no longer pending: the task finished, was cancelled, or the answer already applied'
+            : 'this worker never published a question with that id',
+        },
+      }
+    }
+    if (answer.action === 'cancel') {
+      return {
+        ack: { questionId: id, taskId: pending.task.id, ok: true, outcome: 'cancelled', worstCaseMs },
+        result: {
+          kind: 'cancelled',
+          ...(answer.reason === undefined ? {} : { reason: answer.reason }),
+        },
+      }
+    }
+    const validation = validateQuestionAnswers(pending.questions, answer.answers ?? [])
+    if (validation !== undefined) {
+      return {
+        ack: {
+          questionId: id,
+          taskId: pending.task.id,
+          ok: false,
+          outcome: 'unknown',
+          worstCaseMs,
+          error: validation,
+        },
+      }
+    }
+    const answers: readonly AskUserQuestionAnswerItem[] = answer.answers ?? []
+    return {
+      ack: { questionId: id, taskId: pending.task.id, ok: true, outcome: 'answered', worstCaseMs },
+      result: { kind: 'answered', answers },
     }
   }
 
@@ -1275,6 +1625,7 @@ export class InboxService {
       progress: new ProgressBuffer(started),
       cancelReason: undefined,
       pendingApprovalId: undefined,
+      pendingQuestionId: undefined,
     }
     this.runningTasks.set(task.id, attempt)
     let outcome: DispatchOutcome
@@ -1283,6 +1634,7 @@ export class InboxService {
         signal: taskAbort.signal,
         onProgress: event => { attempt.progress.record(event) },
         onApproval: request => this.requestApproval(attempt, request),
+        onQuestion: request => this.requestQuestion(attempt, request),
       })
     } catch (error: unknown) {
       const message = describe(error)
@@ -1319,8 +1671,9 @@ export class InboxService {
     } finally {
       // A turn that ended while a permission was pending leaves no one to
       // answer it; withdraw the request rather than leaving a control file the
-      // orchestrator would act on too late.
+      // orchestrator would act on too late. A pending question is the same case.
       await this.settleAttemptApprovals(attempt)
+      await this.settleAttemptQuestions(attempt)
       releaseAbort()
       // Released only once the result is on disk: a `task` query that arrives in
       // this window must see `running`, never `unknown`.
@@ -1390,6 +1743,23 @@ export class InboxService {
         await directory.dropApproval(id)
       } catch (error: unknown) {
         this.options.logger.warn(`dsh-task-inbox: cannot clear stale approval ${id}: ${describe(error)}`)
+      }
+    }
+    // A pending question belongs to the turn that asked. The old process is
+    // gone, so nobody can honour an answer on it; leaving the file would make
+    // the orchestrator answer a question whose task no longer exists.
+    let questions: string[]
+    try {
+      questions = await directory.listQuestions()
+    } catch (error: unknown) {
+      this.options.logger.warn(`dsh-task-inbox: cannot list pending questions: ${describe(error)}`)
+      return
+    }
+    for (const id of questions) {
+      try {
+        await directory.dropQuestion(id)
+      } catch (error: unknown) {
+        this.options.logger.warn(`dsh-task-inbox: cannot clear stale question ${id}: ${describe(error)}`)
       }
     }
   }

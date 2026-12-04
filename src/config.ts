@@ -69,6 +69,16 @@ export interface InboxConfig {
    * answerers, so turning this on never changes how the GUI behaves.
    */
   forwardApprovals: boolean
+  /**
+   * Intercept structured user questions raised by a task this inbox is running.
+   *
+   * When `true`, a task's `user-questions/request` becomes a `question-<id>.md`
+   * file for the upstream agent to answer, instead of blocking on the DSH
+   * window or failing with `NO_PROVIDER`. Requests from any other conversation
+   * always go to the host's own answerers, so turning this on never changes how
+   * the GUI behaves.
+   */
+  forwardQuestions: boolean
   /** Model output kept in a result file; the remainder is cut with a marker. */
   maxResultChars: number
   /** Characters a `task` query may spend on the running task's progress samples. */
@@ -88,6 +98,7 @@ export interface InboxConfigVolatile {
   autoWatch: Volatile<boolean>
   archiveAfterHours: Volatile<number>
   forwardApprovals: Volatile<boolean>
+  forwardQuestions: Volatile<boolean>
   maxResultChars: Volatile<number>
   maxProgressChars: Volatile<number>
   sweepIntervalMs: Volatile<number>
@@ -110,6 +121,7 @@ export function plainConfig(config: InboxConfigInput): InboxConfig {
     autoWatch: config.autoWatch.get(),
     archiveAfterHours: config.archiveAfterHours.get(),
     forwardApprovals: config.forwardApprovals.get(),
+    forwardQuestions: config.forwardQuestions.get(),
     maxResultChars: config.maxResultChars.get(),
     maxProgressChars: config.maxProgressChars.get(),
     sweepIntervalMs: config.sweepIntervalMs.get(),
@@ -154,6 +166,7 @@ export const Config = z.object({
   autoWatch: z.boolean().default(false).volatile(),
   archiveAfterHours: z.natural().default(0).volatile(),
   forwardApprovals: z.boolean().default(true).volatile(),
+  forwardQuestions: z.boolean().default(true).volatile(),
   maxResultChars: z.natural().min(1).default(20000).volatile(),
   maxProgressChars: z.natural().min(1).default(2000).volatile(),
   sweepIntervalMs: z.natural().min(50).default(1000).volatile(),

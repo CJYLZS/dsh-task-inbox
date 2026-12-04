@@ -19,6 +19,9 @@ import {
   sandboxModeFor,
   type ApprovalOutcome,
   type ApprovalRequestEvent,
+  type QuestionAnswerEvent,
+  type QuestionRequestEvent,
+  type UserQuestionsWaitSurface,
 } from '../src/session-port.ts'
 /** One `session.append` call the fake agent recorded. */
 interface Appended {
@@ -78,13 +81,14 @@ function fakeHost(live: boolean): FakeHost {
     agents: { get: () => (live ? agent : undefined) },
     get: (name: string) => (name === 'sessionController' ? controller : undefined),
     on: (name: string, handler: (...args: never[]) => unknown) => {
-      // `runTurn` now registers both the session listener and the approval
-      // waterfall; a fake that stored either in the same slot would feed one
-      // the other's arguments.
+      // `runTurn` registers the session listener, the approval waterfall, and
+      // the question waterfall; a fake that stored them in one slot would feed
+      // one the other's arguments.
       if (name === 'approval/request') {
         approvalListener = handler as unknown as typeof approvalListener
         return () => {}
       }
+      if (name === 'user-questions/request') return () => {}
       listener = handler as unknown as typeof listener
       return () => {}
     },
@@ -151,8 +155,8 @@ test('a session that cannot be resumed fails before the prompt, not after it', a
   assert.deepEqual(host.order, ['resolve'])
 })
 
-/** A host whose approval waterfall a test can drive directly. */
-interface ApprovalHost {
+/** A host whose approval and question waterfalls a test can drive directly. */
+interface ControlHost {
   readonly ctx: Context
   /** Emit one session event to the listener `runTurn` installed. */
   emit(sessionId: string, event: unknown): void
@@ -161,13 +165,19 @@ interface ApprovalHost {
     request: ApprovalRequestEvent,
     next: () => Promise<ApprovalOutcome>,
   ) => Promise<ApprovalOutcome>
+  /** The registered question answerer; available once `run` is called. */
+  readonly answerQuestion: (
+    request: QuestionRequestEvent,
+    next: () => Promise<QuestionAnswerEvent>,
+  ) => Promise<QuestionAnswerEvent>
 }
 
 /**
  * Build a host that admits a prompt and then waits for the test to emit events.
- * @returns the host and its approval answerer.
+ * @param options - the optional `userQuestions` service a timed-wait test drives.
+ * @returns the host and its answerers.
  */
-function approvalHost(): ApprovalHost {
+function approvalHost(options: { readonly userQuestions?: UserQuestionsWaitSurface } = {}): ControlHost {
   const agent = {
     status: 'idle',
     cancel: () => {},
@@ -178,7 +188,10 @@ function approvalHost(): ApprovalHost {
     approvalListener:
       | ((request: ApprovalRequestEvent, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>)
       | undefined
-  } = { sessionListener: undefined, approvalListener: undefined }
+    questionListener:
+      | ((request: QuestionRequestEvent, next: () => Promise<QuestionAnswerEvent>) => Promise<QuestionAnswerEvent>)
+      | undefined
+  } = { sessionListener: undefined, approvalListener: undefined, questionListener: undefined }
   const controller = {
     async prompt(): Promise<void> {},
     async resolveAgent(): Promise<ResolveResult> {
@@ -187,10 +200,16 @@ function approvalHost(): ApprovalHost {
   } as unknown as SessionController
   const ctx = {
     agents: { get: () => agent },
-    get: (name: string) => (name === 'sessionController' ? controller : undefined),
+    get: (name: string) => {
+      if (name === 'sessionController') return controller
+      if (name === 'userQuestions') return options.userQuestions
+      return undefined
+    },
     on: (name: string, handler: (...args: never[]) => unknown) => {
       if (name === 'approval/request') state.approvalListener = handler as unknown as typeof state.approvalListener
-      else state.sessionListener = handler as unknown as typeof state.sessionListener
+      else if (name === 'user-questions/request') {
+        state.questionListener = handler as unknown as typeof state.questionListener
+      } else state.sessionListener = handler as unknown as typeof state.sessionListener
       return () => {}
     },
   } as unknown as Context
@@ -202,6 +221,11 @@ function approvalHost(): ApprovalHost {
     get answer() {
       const handler = state.approvalListener
       if (handler === undefined) throw new Error('approval listener was not registered')
+      return handler
+    },
+    get answerQuestion() {
+      const handler = state.questionListener
+      if (handler === undefined) throw new Error('question listener was not registered')
       return handler
     },
   }
@@ -347,6 +371,205 @@ test('cancelling the attempt settles a pending approval as cancelled', async () 
   attempt.abort('cancelled')
   assert.equal(await pending, 'cancelled')
   assert.equal(forwarded?.aborted, true)
+  await running
+})
+
+/** One structured question as the host would dispatch it. */
+function questionRequest(sessionId: string, overrides: Partial<QuestionRequestEvent> = {}): QuestionRequestEvent {
+  return {
+    agent: { session: { id: sessionId } },
+    questions: [
+      {
+        id: 'scope',
+        header: 'Scope',
+        question: 'Which scope?',
+        options: [{ label: 'Tool only' }, { label: 'Everywhere' }],
+      },
+    ],
+    ...overrides,
+  }
+}
+
+/** A base set of run options for question tests. */
+function questionOptions(onQuestion?: RunOptions['onQuestion']): RunOptions {
+  return {
+    mode: 'edit',
+    signal: new AbortController().signal,
+    onProgress: () => {},
+    ...(onQuestion === undefined ? {} : { onQuestion }),
+  }
+}
+
+/** One answer batch the host could receive. */
+const QUESTION_ANSWER: QuestionAnswerEvent = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
+
+/** One `attachWait` call a test records. */
+interface WaitClaim {
+  readonly agent: unknown
+  readonly callId: string
+  readonly signal: AbortSignal
+}
+
+/**
+ * Build a `userQuestions` stand-in whose claim stays open until it is aborted.
+ * @param claims - collection the calls are recorded in.
+ * @returns the service surface.
+ */
+function waitSurface(claims: WaitClaim[]): UserQuestionsWaitSurface {
+  return {
+    attachWait(agent: unknown, callId: string, signal: AbortSignal): AsyncIterable<{ readonly remainingMs: number }> {
+      claims.push({ agent, callId, signal })
+      return (async function* stream(): AsyncGenerator<{ readonly remainingMs: number }> {
+        yield { remainingMs: 1000 }
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve()
+            return
+          }
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
+        })
+      })()
+    },
+  }
+}
+
+test('a question for another conversation is delegated untouched', async () => {
+  const host = approvalHost()
+  let called = 0
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions(async () => {
+    called += 1
+    return { kind: 'answered', answers: [{ id: 'scope', selected: [] }] }
+  }))
+  const answer = await host.answerQuestion(questionRequest('session-other'), async () => QUESTION_ANSWER)
+  assert.deepEqual(answer, QUESTION_ANSWER)
+  assert.equal(called, 0)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await running
+})
+
+test('a question with no forwarder is delegated to the host answerers', async () => {
+  const host = approvalHost()
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions())
+  let nextCalls = 0
+  const answer = await host.answerQuestion(questionRequest('session-1'), async () => {
+    nextCalls += 1
+    return QUESTION_ANSWER
+  })
+  assert.deepEqual(answer, QUESTION_ANSWER)
+  assert.equal(nextCalls, 1)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await running
+})
+
+test('the forwarder sees the batch and its answer reaches the host', async () => {
+  const host = approvalHost()
+  const seen: { ids: string[]; callId?: string; timed?: boolean }[] = []
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions(async (request) => {
+    seen.push({
+      ids: request.questions.map(question => question.id),
+      ...(request.callId === undefined ? {} : { callId: request.callId }),
+      ...(request.timed === undefined ? {} : { timed: request.timed }),
+    })
+    return { kind: 'answered', answers: QUESTION_ANSWER.answers }
+  }))
+  const answer = await host.answerQuestion(
+    questionRequest('session-1', { wait: { callId: 'call-9', timed: true } }),
+    async () => { throw new Error('the host answerers must not be reached') },
+  )
+  assert.deepEqual(answer, QUESTION_ANSWER)
+  assert.deepEqual(seen, [{ ids: ['scope'], callId: 'call-9', timed: true }])
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await running
+})
+
+test('an orchestrator cancel becomes the host ASK_CANCELLED error', async () => {
+  const host = approvalHost()
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions(
+    async () => ({ kind: 'cancelled', reason: 'the plan changed' }),
+  ))
+  const rejection = await host.answerQuestion(questionRequest('session-1'), async () => QUESTION_ANSWER)
+    .then(() => undefined, (error: unknown) => error)
+  assert.equal((rejection as { name?: string }).name, 'UserQuestionError')
+  assert.equal((rejection as { code?: string }).code, 'ASK_CANCELLED')
+  assert.match((rejection as Error).message, /the plan changed/u)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await running
+})
+
+test('abandoning the attempt becomes the host ASK_ABORTED error', async () => {
+  const host = approvalHost()
+  const attempt = new AbortController()
+  let forwarded: AbortSignal | undefined
+  const running = createSessionPort(host.ctx).run('session-1', 'work', {
+    ...questionOptions(async (request) => {
+      forwarded = request.signal
+      return await new Promise(() => {})
+    }),
+    signal: attempt.signal,
+  })
+  const pending = host.answerQuestion(questionRequest('session-1'), async () => QUESTION_ANSWER)
+  attempt.abort('cancelled')
+  const rejection = await pending.then(() => undefined, (error: unknown) => error)
+  assert.equal(forwarded?.aborted, true)
+  assert.equal((rejection as { code?: string }).code, 'ASK_ABORTED')
+  await running
+})
+
+test('a timed question claims the host wait and releases it once answered', async () => {
+  const claims: WaitClaim[] = []
+  const host = approvalHost({ userQuestions: waitSurface(claims) })
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions(
+    async () => ({ kind: 'answered', answers: QUESTION_ANSWER.answers }),
+  ))
+  const request = questionRequest('session-1', { wait: { callId: 'call-9', timed: true } })
+  const answer = await host.answerQuestion(request, async () => QUESTION_ANSWER)
+  assert.deepEqual(answer, QUESTION_ANSWER)
+  assert.equal(claims.length, 1)
+  assert.equal(claims[0]?.callId, 'call-9')
+  assert.equal(claims[0]?.agent, request.agent)
+  // The claim is released by the time the host receives its answer, so the
+  // countdown this plugin paused never outlives the question.
+  assert.equal(claims[0]?.signal.aborted, true)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await running
+})
+
+test('a delegated timed question releases its claim before the next answerer runs', async () => {
+  const claims: WaitClaim[] = []
+  const host = approvalHost({ userQuestions: waitSurface(claims) })
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions(
+    async () => ({ kind: 'delegate' }),
+  ))
+  let releasedAtNext: boolean | undefined
+  const answer = await host.answerQuestion(
+    questionRequest('session-1', { wait: { callId: 'call-9', timed: true } }),
+    async () => {
+      releasedAtNext = claims[0]?.signal.aborted
+      return QUESTION_ANSWER
+    },
+  )
+  assert.deepEqual(answer, QUESTION_ANSWER)
+  assert.equal(releasedAtNext, true)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await running
+})
+
+test('a blocking question never claims a timed wait', async () => {
+  const claims: WaitClaim[] = []
+  const host = approvalHost({ userQuestions: waitSurface(claims) })
+  const running = createSessionPort(host.ctx).run('session-1', 'work', questionOptions(
+    async () => ({ kind: 'answered', answers: QUESTION_ANSWER.answers }),
+  ))
+  await host.answerQuestion(questionRequest('session-1'), async () => QUESTION_ANSWER)
+  assert.deepEqual(claims, [])
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   await running
 })
 

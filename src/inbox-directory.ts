@@ -22,8 +22,12 @@ import {
   CANCEL_PREFIX,
   CLAIM_SUFFIX,
   QUERY_PREFIX,
+  QUESTION_ACK_PREFIX,
+  QUESTION_ANSWER_PREFIX,
+  QUESTION_PREFIX,
   RESERVED_APPROVAL_ID_PREFIXES,
   RESERVED_CANCEL_ID_PREFIX,
+  RESERVED_QUESTION_ID_PREFIXES,
   RESULT_PREFIX,
   TASK_PREFIX,
   answerFileName,
@@ -34,6 +38,9 @@ import {
   cancelFileName,
   isFileId,
   queryFileName,
+  questionAckFileName,
+  questionAnswerFileName,
+  questionFileName,
   resultFileName,
   taskFileName,
   temporaryFileName,
@@ -140,6 +147,35 @@ export class InboxDirectory {
   }
 
   /**
+   * List the questions this plugin published that nobody has answered yet.
+   *
+   * The answer and acknowledgement names share the `question-` prefix, so their
+   * ids are filtered out: without that, an answer file would be read as a
+   * pending request for a question named `answer-…`.
+   * @returns question ids in directory order.
+   */
+  async listQuestions(): Promise<string[]> {
+    return (await this.publishedIds(QUESTION_PREFIX))
+      .filter(id => !RESERVED_QUESTION_ID_PREFIXES.some(prefix => id.startsWith(prefix)))
+  }
+
+  /**
+   * List the question answers waiting to be applied.
+   * @returns answer ids in directory order.
+   */
+  async listQuestionAnswers(): Promise<string[]> {
+    return this.publishedIds(QUESTION_ANSWER_PREFIX)
+  }
+
+  /**
+   * List the question ids a previous process claimed but never acknowledged.
+   * @returns answer ids whose claim file survives.
+   */
+  async listClaimedQuestionAnswers(): Promise<string[]> {
+    return this.claimedIds(QUESTION_ANSWER_PREFIX)
+  }
+
+  /**
    * List the approval decisions waiting to be applied.
    * @returns decision ids in directory order.
    */
@@ -196,6 +232,15 @@ export class InboxDirectory {
   }
 
   /**
+   * Read one claimed question answer.
+   * @param id - question id.
+   * @returns the file contents.
+   */
+  async readClaimedQuestionAnswer(id: string): Promise<string> {
+    return this.readNamed(claimedName(questionAnswerFileName(id)))
+  }
+
+  /**
    * Test whether a result was already published for one task.
    * @param id - task id.
    * @returns whether `result-<id>.md` exists.
@@ -229,6 +274,15 @@ export class InboxDirectory {
    */
   async hasApprovalAck(id: string): Promise<boolean> {
     return this.hasNamed(approvalAckFileName(id))
+  }
+
+  /**
+   * Test whether an acknowledgement was already published for one question.
+   * @param id - question id.
+   * @returns whether `question-ack-<id>.md` exists.
+   */
+  async hasQuestionAck(id: string): Promise<boolean> {
+    return this.hasNamed(questionAckFileName(id))
   }
 
   /**
@@ -268,6 +322,15 @@ export class InboxDirectory {
    */
   async claimApprovalDecision(id: string): Promise<boolean> {
     return this.claimNamed(approvalDecisionFileName(id))
+  }
+
+  /**
+   * Claim one question answer by renaming it out of its namespace.
+   * @param id - question id.
+   * @returns whether this worker now owns the answer.
+   */
+  async claimQuestionAnswer(id: string): Promise<boolean> {
+    return this.claimNamed(questionAnswerFileName(id))
   }
 
   /**
@@ -331,6 +394,35 @@ export class InboxDirectory {
   }
 
   /**
+   * Publish one pending question atomically.
+   * @param id - question id.
+   * @param contents - complete request file text.
+   */
+  async publishQuestion(id: string, contents: string): Promise<void> {
+    await this.publishNamed(questionFileName(id), contents)
+  }
+
+  /**
+   * Withdraw one pending question.
+   *
+   * Missing is success: an answer may have raced the cancellation, and there is
+   * nothing left to remove either way.
+   * @param id - question id.
+   */
+  async dropQuestion(id: string): Promise<void> {
+    await rm(join(this.dir, questionFileName(id)), { force: true })
+  }
+
+  /**
+   * Publish one question acknowledgement atomically.
+   * @param id - question id.
+   * @param contents - complete acknowledgement file text.
+   */
+  async publishQuestionAck(id: string, contents: string): Promise<void> {
+    await this.publishNamed(questionAckFileName(id), contents)
+  }
+
+  /**
    * Read a published result, when there is one.
    * @param id - task id.
    * @returns the contents, or `undefined` when no result exists.
@@ -378,6 +470,14 @@ export class InboxDirectory {
    */
   async dropApprovalDecisionClaim(id: string): Promise<void> {
     await this.dropClaimNamed(approvalDecisionFileName(id))
+  }
+
+  /**
+   * Remove the claim file left by an interrupted question acknowledgement.
+   * @param id - question id.
+   */
+  async dropQuestionAnswerClaim(id: string): Promise<void> {
+    await this.dropClaimNamed(questionAnswerFileName(id))
   }
 
   /**
@@ -577,10 +677,10 @@ function claimedName(name: string): string {
  */
 function isArchivable(name: string): boolean {
   if (!name.endsWith('.md') || name.includes('.tmp.')) return false
-  // Only finished products move. A pending approval and an unapplied decision
-  // are still live requests, however old they are, so neither prefix appears
-  // here even though both start with `approval-`.
-  const prefix = [RESULT_PREFIX, ANSWER_PREFIX, CANCEL_ACK_PREFIX, APPROVAL_ACK_PREFIX]
+  // Only finished products move. A pending approval, a pending question, and an
+  // unapplied answer or decision are still live requests, however old they are,
+  // so none of those prefixes appears here.
+  const prefix = [RESULT_PREFIX, ANSWER_PREFIX, CANCEL_ACK_PREFIX, APPROVAL_ACK_PREFIX, QUESTION_ACK_PREFIX]
     .find(candidate => name.startsWith(candidate))
   if (prefix === undefined) return false
   return isFileId(name.slice(prefix.length, -3))

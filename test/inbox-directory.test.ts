@@ -230,3 +230,63 @@ test('archiving moves approval receipts but never a pending request or decision'
     'archive',
   ])
 })
+
+test('the pending question scan ignores answers, acknowledgements, and claims', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'question-task-1-aaaaaa.md'), 'x')
+  await writeFile(join(directory.dir, 'question-task-2-bbbbbb.md'), 'x')
+  await writeFile(join(directory.dir, 'question-answer-task-1-aaaaaa.md'), 'x')
+  await writeFile(join(directory.dir, 'question-ack-task-2-bbbbbb.md'), 'x')
+  await writeFile(join(directory.dir, 'question-task-3-cccccc.tmp.md'), 'x')
+  await writeFile(join(directory.dir, 'question-task-4-dddddd.md.running'), 'x')
+  assert.deepEqual(await directory.listQuestions(), ['task-1-aaaaaa', 'task-2-bbbbbb'])
+})
+
+test('a question answer is claimed with the same exclusive rename as a task', async () => {
+  const directory = await inbox()
+  await writeFile(join(directory.dir, 'question-answer-task-1-aaaaaa.md'), 'x')
+  assert.equal(await directory.claimQuestionAnswer('task-1-aaaaaa'), true)
+  assert.equal(await directory.claimQuestionAnswer('task-1-aaaaaa'), false)
+  assert.deepEqual(await readdir(directory.dir), ['question-answer-task-1-aaaaaa.md.running'])
+  assert.deepEqual(await directory.listClaimedQuestionAnswers(), ['task-1-aaaaaa'])
+  assert.equal(await directory.readClaimedQuestionAnswer('task-1-aaaaaa'), 'x')
+  await directory.dropQuestionAnswerClaim('task-1-aaaaaa')
+  assert.deepEqual(await readdir(directory.dir), [])
+})
+
+test('publishing a question and its acknowledgement is atomic under distinct names', async () => {
+  const directory = await inbox()
+  await directory.publishQuestion('task-1-aaaaaa', 'request')
+  assert.equal(await directory.hasQuestionAck('task-1-aaaaaa'), false)
+  assert.deepEqual(await directory.listQuestions(), ['task-1-aaaaaa'])
+  await directory.publishQuestionAck('task-1-aaaaaa', 'ack')
+  assert.equal(await directory.hasQuestionAck('task-1-aaaaaa'), true)
+  assert.deepEqual((await readdir(directory.dir)).sort(), [
+    'question-ack-task-1-aaaaaa.md',
+    'question-task-1-aaaaaa.md',
+  ])
+  await directory.dropQuestion('task-1-aaaaaa')
+  await directory.dropQuestion('task-1-aaaaaa')
+  assert.deepEqual(await readdir(directory.dir), ['question-ack-task-1-aaaaaa.md'])
+})
+
+test('archiving moves question receipts but never a pending request or answer', async () => {
+  const directory = await inbox()
+  const names = [
+    'question-task-1-aaaaaa.md',
+    'question-answer-task-1-aaaaaa.md',
+    'question-ack-task-2-bbbbbb.md',
+  ]
+  for (const name of names) await writeFile(join(directory.dir, name), 'x')
+  const old = new Date(Date.now() - 3 * 3_600_000)
+  for (const name of names) await utimes(join(directory.dir, name), old, old)
+
+  const moved = await directory.archiveExpired(3_600_000)
+
+  assert.deepEqual(moved, ['question-ack-task-2-bbbbbb.md'])
+  assert.deepEqual((await readdir(directory.dir)).sort(), [
+    'archive',
+    'question-answer-task-1-aaaaaa.md',
+    'question-task-1-aaaaaa.md',
+  ])
+})

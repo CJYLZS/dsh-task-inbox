@@ -13,7 +13,7 @@ An upstream orchestrator writes a task file into an inbox directory and waits wi
 - **Protect orchestrator context & budget.** Execution is decoupled over plain files with zero-token waiting; heavy tool traffic stays in Harness while only the distilled summary returns.
 - **Observable & take-over ready.** New sessions attach to the workspace matching the task's `cwd`, making every worker turn visible and interactive in the DSH GUI instead of an opaque background job.
 - **Ready-to-use cross-agent Skill.** Ships with `skills/dsh-worker/` (`SKILL.md` + zero-dependency Node 22+ client `dsh-inbox.mjs`) for Antigravity, Claude Code, Codex, and other skill-enabled agents.
-- **Full asynchronous control plane.** Supports **cross-session concurrency with per-session FIFO queueing**, read-only live progress sampling, timeout-free checkpointing, **permission approval forwarding** (so tasks do not stall waiting for a human at the DSH window), and cancellation with reason.
+- **Full asynchronous control plane.** Supports **cross-session concurrency with per-session FIFO queueing**, read-only live progress sampling, timeout-free checkpointing, **permission approval and user-question forwarding** (so tasks do not stall waiting for a human at the DSH window), and cancellation with reason.
 
 ## Table of Contents
 
@@ -129,6 +129,11 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id> [--limit 5] [--windo
 node skills/dsh-worker/scripts/dsh-inbox.mjs approve <approval-id> --wait
 node skills/dsh-worker/scripts/dsh-inbox.mjs reject <approval-id> --wait --reason "out of scope"
 
+# Answer a forwarded user question / plan review (--wait resumes waiting for the task result)
+node skills/dsh-worker/scripts/dsh-inbox.mjs answer <question-id> --select "Tool only" --wait
+node skills/dsh-worker/scripts/dsh-inbox.mjs answer <question-id> --answers-file answers.json --wait
+node skills/dsh-worker/scripts/dsh-inbox.mjs answer <question-id> --cancel --reason "the plan changed"
+
 # Cancel a queued or running task
 node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "plan changed"
 ```
@@ -137,13 +142,14 @@ Inbox directory resolution matches the plugin: `--dir` > `$DSH_INBOX_DIR` > `$DS
 
 ### Exit Codes
 
-| Code | `dispatch` / `wait` / `approve --wait` / `reject --wait` | `approve` / `reject` (no `--wait`) | `cancel` |
+| Code | `dispatch` / `wait` / `* --wait` | `approve` / `reject` / `answer` (no `--wait`) | `cancel` |
 | --- | --- | --- | --- |
-| `0` | Task finished (`done`) | Decision accepted | Cancel acknowledged |
-| `1` | Task failed (`error`, e.g. `session-busy`) | Decision refused or expired | Cancel refused |
+| `0` | Task finished (`done`) | Accepted | Cancel acknowledged |
+| `1` | Task failed (`error`, e.g. `session-busy`) | Refused or expired | Cancel refused |
 | `2` | Worker not watching or CLI usage error | Worker not watching or CLI error | Worker not watching or CLI error |
-| `3` | **Checkpoint reached** (task still running; live `progress` printed) | Receipt timed out | Ack timed out |
-| `4` | **Approval required** (paused on permission; details + `progress` printed) | — | — |
+| `3` | **Checkpoint reached** (still running; `progress` printed) | Receipt timed out | Ack timed out |
+| `4` | **Approval required** (permission details + `progress` printed) | — | — |
+| `5` | **Question required** (`ask_user_question` / plan review + `progress` printed) | — | — |
 
 -----
 
@@ -163,7 +169,7 @@ Upstream agent                          inbox/                         This plug
    |-- 1. write task-<id>.tmp.md          |                              |
    |-- 2. rename -> task-<id>.md -------> | -- 3. atomic claim (.running)|
    |                                      |                              |-- 4. run turn
-   |   [optional] query/cancel/approval   | <======= live control =====> |
+   |   [optional] query/cancel/approval/question | <=== live control ==> |
    |-- 5. wait (0 tokens)                 | <-- 6. result-<id>.md -------|
    |<-- 7. read concise summary           |                              |
 ```
@@ -173,8 +179,8 @@ Upstream agent                          inbox/                         This plug
 - **Workspace attachment.** New sessions attach to the workspace for `cwd` (creating it if needed) so every worker session appears grouped and controllable in the GUI.
 - **`mode` drives both prompt and sandbox.** `read-only` → `read-only`, `edit` → `workspace-write` (confined to `cwd`), `full-access` → `danger-full-access` (unrestricted machine writes; use only with explicit user approval).
 - **No hard task timeout.** The plugin never kills a healthy long turn on a timer. The client's `--checkpoint` (default `300s`) simply queries progress and exits `3`, leaving the continue-vs-cancel decision to the orchestrator.
-- **Approval forwarding.** When an inbox-dispatched turn hits a permission check, the plugin intercepts `approval/request` **only for that task's session** and forwards it to the upstream via `approval-<id>.md`. Other GUI sessions continue prompting normally.
-- **Scan order & durability.** Each scan processes `cancel → approval decision → query → task`, so control traffic never waits behind long turns. Claims use atomic cross-process `rename`, outputs publish via `.tmp` + rename, and `.running` leftovers after a crash/restart settle as `error` instead of silently re-running an edit task on a half-modified tree.
+- **Approval & question forwarding.** For inbox-dispatched sessions only, the plugin intercepts `approval/request` (`approval-<id>.md`) and `user-questions/request` (`question-<id>.md`, covering `ask_user_question`, `plan-review`, and approval intents) while leaving other GUI sessions untouched. Timed question waits are paused via `userQuestions.attachWait` while the upstream decides.
+- **Scan order & durability.** Each scan processes `cancel → approval decision → question answer → query → task`, so control traffic never waits behind long turns. Claims use atomic cross-process `rename`, outputs publish via `.tmp` + rename, and `.running` leftovers after a crash/restart settle as `error` instead of silently re-running an edit task on a half-modified tree.
 
 -----
 
@@ -182,7 +188,7 @@ Upstream agent                          inbox/                         This plug
 
 All upstream writes must be atomic: write `<prefix>-<id>.tmp.md` first, then rename to `<prefix>-<id>.md` (any filename containing `.tmp.` is ignored).
 
-IDs must start with an ASCII letter or digit, contain no path separators or whitespace, and never end with `.tmp` or `.running`. `cancel_id` must not start with `ack-`; `approval_id` reserves the `decision-` and `ack-` prefixes.
+IDs must start with an ASCII letter or digit, contain no path separators or whitespace, and never end with `.tmp` or `.running`. `cancel_id` must not start with `ack-`; `approval_id` reserves the `decision-` and `ack-` prefixes; `question_id` reserves the `answer-` and `ack-` prefixes.
 
 ### 1. Tasks: `task-<id>.md` → `result-<id>.md`
 
@@ -240,7 +246,7 @@ Answer bodies are always a single JSON object:
 - `kind: "status"` reports watched directory, earliest active `running` task (plus `running_ids` when multiple tasks run concurrently), aggregated `queued` IDs, and `last`.
 - `kind: "task"` reports `state` (`unknown` / `queued` / `running` / `finished`).
   - When `finished`, includes the result fields and body.
-  - When `running`, includes `progress`: `session_id`, `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, `window_sec`, `omitted_entries`, and `recent` (assistant text only, capped at 300 chars/entry; no reasoning or tool payloads). While paused on a permission prompt, `progress` also includes `pending_approval: { approval_id, tool_name, reason }`.
+  - When `running`, includes `progress`: `session_id`, `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, `window_sec`, `omitted_entries`, and `recent` (assistant text only, capped at 300 chars/entry; no reasoning or tool payloads). While paused on a permission prompt, `progress` also includes `pending_approval: { approval_id, tool_name, reason }`; while paused on a question, it includes `pending_question: { question_id, question_count, first_question, intent }`.
 
 Malformed queries still receive an answer (`ok: "false"` + `error`). Silence past `worst_case_ms` means the plugin is not loaded or not watching that directory.
 
@@ -262,6 +268,14 @@ Requires `target` and accepts optional `cancel_id` and `reason`. Answered in the
 
 When `reason` is non-empty, `Reason: <reason>` is appended to the cancelled result body.
 
+### 5. User Questions: `question-<id>.md` → `question-answer-<id>.md` → `question-ack-<id>.md`
+
+When `forwardQuestions: true` (default) and a worker turn raises `user-questions/request`:
+
+1. **Plugin writes `question-<id>.md`** (`<id>` is `<task_id>-<6-hex>`): frontmatter carries `question_id`, `task_id`, `session_id`, `question_count` (plus optional `intent`, `call_id`, `timed: "true"`); JSON body carries the full `questions` array and a `progress` snapshot.
+2. **Upstream writes `question-answer-<id>.md`**: frontmatter requires `action: "answer" | "cancel"` (optional `question_id`, `task_id`, `reason`). For `answer`, the JSON body is `{ "answers": [{ "id", "selected": [...], "custom"?: "..." }] }` with every question ID answered exactly once.
+3. **Plugin writes `question-ack-<id>.md`**: reports `ok` and `outcome` (`answered` / `cancelled` / `expired` / `unknown`). Answers are validated before delivery — an invalid batch returns `ok: "false"` and **keeps `question-<id>.md` pending** so the upstream can fix and resubmit under the same ID. `cancel` withdraws the wait (`ASK_CANCELLED`).
+
 -----
 
 ## Configuration & Archiving
@@ -274,6 +288,7 @@ All options are optional and configurable via the DSH plugin settings page or `c
 | `autoWatch` | `false` | On load only | Start watching the default inbox automatically when the plugin loads. |
 | `archiveAfterHours` | `0` | Immediately | Move spent output files older than N hours into `archive/YYYY-MM/` (`0` disables). |
 | `forwardApprovals` | `true` | Immediately | Forward permission prompts for inbox sessions to upstream; `false` delegates to GUI. |
+| `forwardQuestions` | `true` | Immediately | Forward `ask_user_question` / plan-review / approval-intent requests for inbox sessions to upstream; `false` delegates to GUI. |
 | `maxResultChars` | `20000` | Immediately | Maximum model output characters kept in `result-*.md`. |
 | `maxProgressChars` | `2000` | Immediately | Total character budget for `progress.recent`; oldest entries drop first. |
 | `sweepIntervalMs` | `1000` | On watcher start | Fallback directory scan interval in ms (min `50`); `fs.watch` is the fast path. |
@@ -282,7 +297,7 @@ All options are optional and configurable via the DSH plugin settings page or `c
 
 Two independent options:
 - **Consumer-driven (recommended):** pass `--archive` (or set `DSH_INBOX_ARCHIVE=1`) to `dsh-inbox.mjs` so each read result/answer/receipt is moved into `<inboxDir>/archive/`.
-- **Age-based:** set `archiveAfterHours > 0` to move aged output files (`result-*`, `answer-*`, `cancel-ack-*`, `approval-ack-*`) into `archive/YYYY-MM/`. Pending requests (`task-*`, `query-*`, `cancel-*`, `approval-*`, `approval-decision-*`), `.running` claims, and `.tmp` files are never moved.
+- **Age-based:** set `archiveAfterHours > 0` to move aged output files (`result-*`, `answer-*`, `cancel-ack-*`, `approval-ack-*`, `question-ack-*`) into `archive/YYYY-MM/`. Pending requests (`task-*`, `query-*`, `cancel-*`, `approval-*`, `approval-decision-*`, `question-*`, `question-answer-*`), `.running` claims, and `.tmp` files are never moved.
 
 > Note: once a result file is archived, `task` queries for that ID answer `unknown`.
 
@@ -291,8 +306,8 @@ Two independent options:
 ## Known Limitations
 
 - **`full-access` has no directory boundary.** It sets `danger-full-access`; use only when the user explicitly authorizes machine-wide writes.
-- **IDs must be unique per request.** Reusing an already-settled `task_id`, `query_id`, `cancel_id`, or `approval_id` will not re-run the request.
-- **Approval boundaries.** `allow` applies once per call; `reject` does not abort the turn; the plugin retains the most recent 200 settled approval IDs in memory to distinguish `expired` from `unknown`; restarting or stopping the watcher withdraws pending `approval-*.md` files.
+- **IDs must be unique per request.** Reusing an already-settled `task_id`, `query_id`, `cancel_id`, `approval_id`, or `question_id` will not re-run the request.
+- **Approval & question boundaries.** Approvals grant `allowed-once` (`reject` lets the turn adapt). Both channels keep only the most recent 200 settled IDs in memory to distinguish `expired` from `unknown`, and withdraw pending request files when the watcher stops or restarts. Pausing timed question waits requires the host to mount `userQuestions.attachWait`.
 - **Progress is in-memory only.** Visible only while a task is `running`; cleared on restart.
 - **Stopped watcher does not answer.** Requests written while `/inbox off` wait until `/inbox on`.
 - **Creating or resuming cold sessions requires `sessionController`.** Provided by Web / Desktop bundles; stripped profiles without it return `error` on new/cold sessions.

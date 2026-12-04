@@ -78,6 +78,24 @@ export interface PendingApprovalSummary {
   readonly reason: string | null
 }
 
+/**
+ * The question a running task is currently blocked on.
+ *
+ * Present only while an answer is pending: it tells a `task` query — and the
+ * request file built from the same snapshot — that the turn is not stalled but
+ * waiting for the orchestrator to answer the model's own question.
+ */
+export interface PendingQuestionSummary {
+  /** Question id the answer file must name. */
+  readonly question_id: string
+  /** How many questions the batch carries. */
+  readonly question_count: number
+  /** First question's text, so a status line says what is being asked. */
+  readonly first_question: string
+  /** Presentation intent of the first question, or `null` when it has none. */
+  readonly intent: string | null
+}
+
 /** One sample as an answer reports it. */
 export interface ProgressSample {
   /** Seconds from the start of the task to this sample. */
@@ -112,6 +130,8 @@ export interface ProgressSnapshot {
   readonly recent: readonly ProgressSample[]
   /** Approval the turn is blocked on; omitted when none is pending. */
   readonly pending_approval?: PendingApprovalSummary
+  /** Question the turn is blocked on; omitted when none is pending. */
+  readonly pending_question?: PendingQuestionSummary
   /**
    * Estimated tokens the running session's next request would cost.
    *
@@ -165,6 +185,7 @@ export class ProgressBuffer {
   private lastTool: string | undefined
   private lastActivityAt: number
   private pendingApproval: PendingApprovalSummary | undefined
+  private pendingQuestion: PendingQuestionSummary | undefined
 
   /**
    * @param startedAt - when the task started, in epoch milliseconds.
@@ -241,6 +262,27 @@ export class ProgressBuffer {
   }
 
   /**
+   * Record the question this turn is blocked on.
+   *
+   * Called when the request file is published, so a `task` query answered while
+   * the answer is pending says "waiting for an answer" instead of looking like a
+   * quiet turn. The summary carries the first question only: the request file
+   * already has the whole batch, and a millisecond-scale query must stay small.
+   * @param summary - the pending question.
+   */
+  setPendingQuestion(summary: PendingQuestionSummary): void {
+    this.pendingQuestion = summary
+  }
+
+  /**
+   * Forget the pending question, once an answer, a cancel, or a shutdown
+   * settles it.
+   */
+  clearPendingQuestion(): void {
+    this.pendingQuestion = undefined
+  }
+
+  /**
    * Read the progress block one answer reports.
    *
    * Newest samples win every budget: the window filters first, then the entry
@@ -288,6 +330,7 @@ export class ProgressBuffer {
       omitted_entries: eligible.length - recent.length,
       recent,
       ...(this.pendingApproval === undefined ? {} : { pending_approval: this.pendingApproval }),
+      ...(this.pendingQuestion === undefined ? {} : { pending_question: this.pendingQuestion }),
       ...(tokens === undefined ? {} : { context_tokens: tokens }),
       ...(window === undefined ? {} : { context_window: window }),
       ...(ratio === undefined ? {} : { context_ratio: ratio }),

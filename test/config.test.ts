@@ -16,6 +16,7 @@ const BASE: InboxConfig = {
   autoWatch: false,
   archiveAfterHours: 0,
   forwardApprovals: true,
+  forwardQuestions: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
   sweepIntervalMs: 60_000,
@@ -70,10 +71,11 @@ test('a blank DSH_INBOX_DIR does not start the watcher', () => {
   assert.equal(startupInboxDir(BASE, { DSH_INBOX_DIR: ' ' }), undefined)
 })
 
-test('the plain configuration carries the approval forwarder switch', () => {
+test('the plain configuration carries the approval and question forwarder switches', () => {
   const input = {
     ...BASE,
     forwardApprovals: { get: () => false },
+    forwardQuestions: { get: () => false },
     inboxDir: { get: () => '/srv/tasks' },
     autoWatch: { get: () => false },
     archiveAfterHours: { get: () => 0 },
@@ -82,4 +84,5 @@ test('the plain configuration carries the approval forwarder switch', () => {
     sweepIntervalMs: { get: () => 1000 },
   } as unknown as InboxConfigInput
   assert.equal(plainConfig(input).forwardApprovals, false)
+  assert.equal(plainConfig(input).forwardQuestions, false)
 })

@@ -19,6 +19,7 @@ import type { TurnEndReason } from '@deepseek-ai/dsh-session'
 import type { ContextMeasurement } from './measure.ts'
 import type { InboxTask, ResultStatus, TaskMode } from './protocol.ts'
 import type { ProgressEvent } from './progress.ts'
+import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from './question.ts'
 
 /** Whether a live conversation is inside a turn. */
 export type SessionStatus = 'idle' | 'running'
@@ -88,6 +89,40 @@ export interface ApprovalRequestInfo {
  */
 export type ApprovalAnswer = 'allowed-once' | 'rejected' | 'cancelled' | 'delegate'
 
+/**
+ * One structured question a running task is blocked on.
+ *
+ * The host raises the question; this plugin decides whether the orchestrator
+ * answers it or the host's own answerers do. The batch is the host's own shape,
+ * passed through unchanged so the answer it produces means what the model asked.
+ */
+export interface QuestionRequestInfo {
+  /** Every question in the batch, in ask order. */
+  readonly questions: readonly AskUserQuestionItem[]
+  /** Exact host tool call, when the host supplied one. */
+  readonly callId?: string
+  /** Whether the host's own foreground wait is timed and needs a claim. */
+  readonly timed?: boolean
+  /**
+   * Cancellation of this pending question, carrying both the host request's own
+   * signal and the attempt's. It aborts when either side gives up, which is how
+   * the forwarder knows to withdraw the published request file.
+   */
+  readonly signal: AbortSignal
+}
+
+/**
+ * What a question forwarder decided about one request.
+ *
+ * `delegate` means "not mine": the host's next answerer gets the request, which
+ * is how a deployment with `forwardQuestions: false` keeps the DSH window in
+ * charge. The other two are the host's own closed outcomes.
+ */
+export type QuestionAnswerResult =
+  | { readonly kind: 'answered'; readonly answers: readonly AskUserQuestionAnswerItem[] }
+  | { readonly kind: 'cancelled'; readonly reason?: string }
+  | { readonly kind: 'delegate' }
+
 /** What one attempt at running a task produced. */
 export interface RunOptions {
   /**
@@ -127,6 +162,14 @@ export interface RunOptions {
    * a request from any other conversation never reaches it.
    */
   readonly onApproval?: (request: ApprovalRequestInfo) => Promise<ApprovalAnswer>
+  /**
+   * Answer structured user questions raised by this turn, or delegate them.
+   *
+   * Absent means the host answers every question itself. As with approvals the
+   * port only calls it for the conversation being run, so a question from any
+   * other conversation never reaches it.
+   */
+  readonly onQuestion?: (request: QuestionRequestInfo) => Promise<QuestionAnswerResult>
 }
 
 /** How one prompted turn ended. */
@@ -279,6 +322,7 @@ export function composePrompt(task: InboxTask): string {
  * @param options.signal - cancellation for this attempt.
  * @param options.onProgress - sink for live progress facts.
  * @param options.onApproval - sink for permission requests raised by the turn.
+ * @param options.onQuestion - sink for user questions raised by the turn.
  * @returns the terminal state to publish.
  * @throws when the host refuses to create the session or admit the prompt; the
  *   caller turns that into an `error` result.
@@ -290,6 +334,7 @@ export async function dispatchTask(
     readonly signal: AbortSignal
     readonly onProgress: (event: ProgressEvent) => void
     readonly onApproval?: (request: ApprovalRequestInfo) => Promise<ApprovalAnswer>
+    readonly onQuestion?: (request: QuestionRequestInfo) => Promise<QuestionAnswerResult>
   },
 ): Promise<DispatchOutcome> {
   let sessionId = task.sessionId
@@ -321,6 +366,7 @@ export async function dispatchTask(
     compact: task.compact,
     onProgress: options.onProgress,
     ...(options.onApproval === undefined ? {} : { onApproval: options.onApproval }),
+    ...(options.onQuestion === undefined ? {} : { onQuestion: options.onQuestion }),
   })
   return interpret(sessionId, outcome)
 }

@@ -14,7 +14,7 @@
 - **保护主控上下文与额度。** 执行与编排通过文件解耦，等待过程 0 token；重度工具流量留在 Harness 会话中，只把结论和变更摘要带回主对话。
 - **可视化、可随时接管。** 新建会话自动归入任务目录对应的工作区，不再是看不见的黑盒后台；你可以实时查看 Worker 的思考与工具调用，随时切入接管。
 - **开箱即用的跨 Agent Skill。** 仓库内置 `skills/dsh-worker/`（含 `SKILL.md` 与零依赖 Node 22+ 客户端 `dsh-inbox.mjs`），复制或软链即可让 Antigravity、Claude Code、Codex 直接派单。
-- **完备的异步控制面。** 支持**跨会话并发 + 单会话排队**、只读实时进度采样、无硬超时的检查点巡检、**权限审批转发**（沙箱弹窗自动转给上游 Agent 决策，无需人守在 DSH 窗口前），以及带原因取消。
+- **完备的异步控制面。** 支持**跨会话并发 + 单会话排队**、只读实时进度采样、无硬超时的检查点巡检、**权限审批与模型提问转发**（沙箱弹窗或 `ask_user_question` 自动转给上游 Agent 决策，无需人守在 DSH 窗口前），以及带原因取消。
 
 ## 目录
 
@@ -133,6 +133,11 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs task <task-id> [--limit 5] [--windo
 node skills/dsh-worker/scripts/dsh-inbox.mjs approve <approval-id> --wait
 node skills/dsh-worker/scripts/dsh-inbox.mjs reject <approval-id> --wait --reason "超出任务范围"
 
+# 回答 Worker 转发上来的模型提问 / 计划评审（--wait 表示答复后立刻继续等结果）
+node skills/dsh-worker/scripts/dsh-inbox.mjs answer <question-id> --select "仅工具包" --wait
+node skills/dsh-worker/scripts/dsh-inbox.mjs answer <question-id> --answers-file answers.json --wait
+node skills/dsh-worker/scripts/dsh-inbox.mjs answer <question-id> --cancel --reason "计划已变更"
+
 # 取消排队中或正在运行的任务
 node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求变更"
 ```
@@ -141,13 +146,14 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求�
 
 ### 退出码速查
 
-| 退出码 | `dispatch` / `wait` / `approve --wait` / `reject --wait` | `approve` / `reject`（无 `--wait`） | `cancel` |
+| 退出码 | `dispatch` / `wait` / `* --wait` | `approve` / `reject` / `answer`（无 `--wait`） | `cancel` |
 | --- | --- | --- | --- |
-| `0` | 任务完成（`done`） | 审批决定已接受 | 取消已确认 |
-| `1` | 任务失败（`error`，如 `session-busy`） | 决定被拒绝或已过期 | 取消请求被拒绝 |
+| `0` | 任务完成（`done`） | 已接受 | 取消已确认 |
+| `1` | 任务失败（`error`，如 `session-busy`） | 被拒绝或已过期 | 取消请求被拒绝 |
 | `2` | Worker 未监听或参数错误 | Worker 未监听或参数错误 | Worker 未监听或参数错误 |
-| `3` | **检查点到期**（任务仍在跑，已打印实时 `progress`） | 等待回执超时 | 等待回执超时 |
-| `4` | **需要权限审批**（任务暂停等待决策，已打印详情与 `progress`） | — | — |
+| `3` | **检查点到期**（仍在运行，已打印 `progress`） | 等待回执超时 | 等待回执超时 |
+| `4` | **需要权限审批**（已打印详情与 `progress`） | — | — |
+| `5` | **需要回答问题**（`ask_user_question` / 计划评审，已打印题目与 `progress`） | — | — |
 
 -----
 
@@ -169,7 +175,7 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求�
    |-- 1. 写 task-<id>.tmp.md             |                              |
    |-- 2. rename -> task-<id>.md -------> | -- 3. 原子认领 (.running) --> |
    |                                      |                              |-- 4. 执行回合
-   |   [可选] query / cancel / approval   | <======== 即时交互 =========> |
+   | [可选] query/cancel/approval/question | <======== 即时交互 =========> |
    |-- 5. 挂起等待（0 token）             | <-- 6. result-<id>.md -------|
    |<-- 7. 读取精简摘要                   |                              |
 ```
@@ -179,8 +185,8 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求�
 - **工作区自动挂载。** 新建会话会挂载到任务 `cwd` 对应的工作区（不存在则自动创建），确保会话在 GUI 中可见、可接管。
 - **`mode` 同时约束提示词与沙箱。** `read-only` → `read-only`（只读）、`edit` → `workspace-write`（仅限 `cwd` 内写）、`full-access` → `danger-full-access`（整机无目录边界，仅在用户明确授权时使用）。
 - **无硬超时，以检查点代替盲杀。** 插件不设任何按时间强制中断的定时器。客户端 `--checkpoint`（默认 300 秒）到期时只做一次 `task` 查询、打印进度并以退出码 `3` 返回，由上游 Agent 决定继续 `wait` 还是 `cancel`。
-- **权限审批转发。** 当收件箱派出的任务触发工具权限审批时，插件会拦截**该任务所在会话**的审批请求，写出 `approval-<id>.md` 交给上游决策，而不会把无关会话的审批拦截走（其他 GUI 会话照常弹窗）。
-- **扫描优先级与可靠性。** 单次扫描严格按 `cancel → approval decision → query → task` 顺序处理，查询与取消不排在耗时任务后面；认领靠跨进程原子 `rename`，结果/回答/回执全部先写 `.tmp` 再原子重命名；进程重启后残留的 `.running` 任务会结算为 `error` 而不会在半改完的工作树上偷偷重跑。
+- **审批与提问转发。** 插件仅拦截**本插件任务会话**的 `approval/request`（写出 `approval-<id>.md`）与 `user-questions/request`（写出 `question-<id>.md`，覆盖 `ask_user_question`、计划评审与审批式意图），其他 GUI 会话不受影响。带前台时限的提问在等待上游决策期间会自动通过 `userQuestions.attachWait` 暂停倒计时。
+- **扫描优先级与可靠性。** 单次扫描严格按 `cancel → approval decision → question answer → query → task` 顺序处理，查询与取消不排在耗时任务后面；认领靠跨进程原子 `rename`，结果/回答/回执全部先写 `.tmp` 再原子重命名；进程重启后残留的 `.running` 任务会结算为 `error` 而不会在半改完的工作树上偷偷重跑。
 
 -----
 
@@ -189,7 +195,7 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求�
 
 所有上游写入都应遵循原子发布原则：先写 `<prefix>-<id>.tmp.md`，再重命名为 `<prefix>-<id>.md`（插件忽略任何包含 `.tmp.` 的文件名）。
 
-ID 必须以字母或数字开头，不得包含路径分隔符或空白，不得以 `.tmp` / `.running` 结尾；此外 `cancel_id` 不能以 `ack-` 开头，`approval_id` 保留 `decision-` / `ack-` 前缀。
+ID 必须以字母或数字开头，不得包含路径分隔符或空白，不得以 `.tmp` / `.running` 结尾；此外 `cancel_id` 不能以 `ack-` 开头，`approval_id` 保留 `decision-` / `ack-` 前缀，`question_id` 保留 `answer-` / `ack-` 前缀。
 
 ### 1. 任务通道：`task-<id>.md` → `result-<id>.md`
 
@@ -247,7 +253,7 @@ duration_sec: 42
 - `kind: "status"` 返回监听目录、最早仍在跑的 `running`（多任务并发时额外带 `running_ids`）、各队列汇总的 `queued` 及 `last`。
 - `kind: "task"` 返回 `state`（`unknown` / `queued` / `running` / `finished`）。
   - `finished` 时附带结果字段与正文。
-  - `running` 时附带 `progress`：`session_id`、`elapsed_sec`、`last_activity_sec_ago`、`tool_calls`、`last_tool`、`window_sec`、`omitted_entries`、`recent`（仅采助手文本，每条最多 300 字符，不采推理或工具输出）；若任务正阻塞在权限审批上，还会包含 `pending_approval: { approval_id, tool_name, reason }`。
+  - `running` 时附带 `progress`：`session_id`、`elapsed_sec`、`last_activity_sec_ago`、`tool_calls`、`last_tool`、`window_sec`、`omitted_entries`、`recent`（仅采助手文本，每条最多 300 字符，不采推理或工具输出）；若任务正阻塞在权限审批上，还会包含 `pending_approval: { approval_id, tool_name, reason }`；若阻塞在模型提问上，则包含 `pending_question: { question_id, question_count, first_question, intent }`。
 
 读不懂的查询也会写回答（`ok: "false"` + `error`）；超过 `worst_case_ms` 未见回答文件说明插件未加载或未监听该目录。
 
@@ -269,6 +275,14 @@ duration_sec: 42
 
 若请求带了 `reason`，取消结果正文会追加一行 `Reason: <reason>`。
 
+### 5. 模型提问通道：`question-<id>.md` → `question-answer-<id>.md` → `question-ack-<id>.md`
+
+当 `forwardQuestions: true`（默认）且任务触发 `user-questions/request` 时：
+
+1. **插件写出 `question-<id>.md`**（`<id>` 形如 `<task_id>-<6位hex>`）：frontmatter 含 `question_id`、`task_id`、`session_id`、`question_count`（及可选 `intent`、`call_id`、`timed: "true"`）；正文 JSON 含完整 `questions` 数组与 `progress` 快照。
+2. **上游写出 `question-answer-<id>.md`**：frontmatter 必填 `action: "answer" | "cancel"`（可选 `question_id`、`task_id`、`reason`）。`answer` 时正文为 `{ "answers": [{ "id", "selected": [...], "custom"?: "..." }] }`，每个问题 ID 必须恰好回答一次。
+3. **插件写出 `question-ack-<id>.md`**：回执 `ok` 与 `outcome`（`answered` / `cancelled` / `expired` / `unknown`）。回答先经校验再交给宿主——非法批次返回 `ok: "false"` 并**保留未决 `question-<id>.md`**，允许上游修正后以同一 ID 重答；`cancel` 以 `ASK_CANCELLED` 撤销提问。
+
 -----
 
 <a id="配置与归档"></a>
@@ -282,6 +296,7 @@ duration_sec: 42
 | `autoWatch` | `false` | 仅加载时 | 为 `true` 时插件加载即自动监听默认收件箱。 |
 | `archiveAfterHours` | `0` | 即时生效 | `> 0` 时按年龄将过期成品文件移入 `archive/YYYY-MM/`；`0` 关闭。 |
 | `forwardApprovals` | `true` | 即时生效 | 拦截本插件任务会话的权限审批并转发给上游；`false` 则交回宿主 GUI。 |
+| `forwardQuestions` | `true` | 即时生效 | 拦截本插件任务会话的 `ask_user_question` / 计划评审 / 审批式意图并转发给上游；`false` 则交回宿主 GUI。 |
 | `maxResultChars` | `20000` | 即时生效 | 结果文件保留的模型输出字符上限，超出后截断。 |
 | `maxProgressChars` | `2000` | 即时生效 | `task` 查询进度采样 `recent` 的总字符预算，超限淘汰最早条目。 |
 | `sweepIntervalMs` | `1000` | 启动 watcher 时 | 兜底目录扫描间隔（毫秒，最小 `50`）；`fs.watch` 为快路径。 |
@@ -290,7 +305,7 @@ duration_sec: 42
 
 提供两种互不依赖的清理方式：
 - **消费方归档（推荐）**：`dsh-inbox.mjs` 支持 `--archive`（或 `DSH_INBOX_ARCHIVE=1`），读完结果/回答/回执后立刻移入 `<inboxDir>/archive/`。
-- **插件按年龄归档**：开启 `archiveAfterHours` 后，插件会定期将过期的成品文件（`result-*`、`answer-*`、`cancel-ack-*`、`approval-ack-*`）移入 `archive/YYYY-MM/`。待处理的请求（`task-*`、`query-*`、`cancel-*`、`approval-*`、`approval-decision-*`）、`.running` 认领与 `.tmp` 文件永不被归档。
+- **插件按年龄归档**：开启 `archiveAfterHours` 后，插件会定期将过期的成品文件（`result-*`、`answer-*`、`cancel-ack-*`、`approval-ack-*`、`question-ack-*`）移入 `archive/YYYY-MM/`。待处理的请求（`task-*`、`query-*`、`cancel-*`、`approval-*`、`approval-decision-*`、`question-*`、`question-answer-*`）、`.running` 认领与 `.tmp` 文件永不被归档。
 
 > 注意：结果文件被归档后，针对该任务 id 的 `task` 查询会返回 `unknown`。
 
@@ -300,10 +315,10 @@ duration_sec: 42
 ## 已知限制
 
 - **`full-access` 没有目录边界。** 该模式将沙箱设为 `danger-full-access`，仅在用户明确允许整机写权限时使用。
-- **请求 ID 必须全局唯一。** 复用已有结果/回答/回执的 `task_id`、`query_id`、`cancel_id` 或 `approval_id` 不会重新触发执行。
-- **审批语义边界。** `allow` 仅对单次调用生效；`reject` 不会中止整个任务；插件在内存中仅保留最近 200 个已结审批 id 用于区分 `expired` 与 `unknown`；重启或停止监听时会撤下所有未决 `approval-*.md`。
+- **请求 ID 必须全局唯一。** 复用已有结果/回答/回执的 `task_id`、`query_id`、`cancel_id`、`approval_id` 或 `question_id` 不会重新触发执行。
+- **审批与提问语义边界。** 审批的 `allow` 仅对单次调用生效（`reject` 允许回合继续调整）。两条通道在内存中均只保留最近 200 个已结 ID 用于区分 `expired` 与 `unknown`，停止监听或重启时会撤下所有未决请求文件；带时限提问的倒计时暂停依赖宿主挂载 `userQuestions.attachWait`。
 - **进度仅存在于内存。** 仅在任务 `running` 期间可见；进程重启后历史进度清零。
-- **未监听时不响应请求。** `/inbox off` 期间写入的查询、取消或审批决定不会被处理，直到重新 `/inbox on`。
+- **未监听时不响应请求。** `/inbox off` 期间写入的各类控制请求不会被处理，直到重新 `/inbox on`。
 - **新建/恢复会话依赖 `sessionController`。** 随 Web / Desktop bundle 提供；缺少该服务的精简组成下，新建或恢复冷会话会返回 `error`。
 - **暂无独立状态面板 UI。** 参数可通过 DSH 插件设置页配置，运行状态通过 `/inbox status` 或上游 `status` 命令查看。
 

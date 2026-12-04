@@ -47,7 +47,11 @@ export {
   APPROVAL_DECISION_PREFIX,
   APPROVAL_PREFIX,
   ARCHIVE_DIR_NAME,
+  QUESTION_ACK_PREFIX,
+  QUESTION_ANSWER_PREFIX,
+  QUESTION_PREFIX,
   RESERVED_APPROVAL_ID_PREFIXES,
+  RESERVED_QUESTION_ID_PREFIXES,
   answerFileName,
   approvalAckFileName,
   approvalDecisionFileName,
@@ -57,9 +61,13 @@ export {
   formatResult,
   isApprovalId,
   isFileId,
+  isQuestionId,
   parseResult,
   parseTask,
   queryFileName,
+  questionAckFileName,
+  questionAnswerFileName,
+  questionFileName,
   resultFileName,
   taskFileName,
 } from './protocol.ts'
@@ -114,6 +122,31 @@ export type {
   InboxApprovalDecision,
   InboxApprovalRequest,
 } from './approval.ts'
+export {
+  QUESTION_ACK_OUTCOMES,
+  QUESTION_ACTIONS,
+  formatQuestionAck,
+  formatQuestionAnswer,
+  formatQuestionRequest,
+  makeQuestionId,
+  parseQuestionAnswer,
+  parseQuestionRequest,
+  validateQuestionAnswers,
+} from './question.ts'
+export type {
+  AskUserQuestionAnswerItem,
+  AskUserQuestionIntent,
+  AskUserQuestionItem,
+  AskUserQuestionOption,
+  InboxQuestionAnswer,
+  InboxQuestionRequest,
+  QuestionAck,
+  QuestionAckOutcome,
+  QuestionAction,
+  QuestionAnswerItem,
+  QuestionAnswerParseResult,
+  QuestionRequestParseResult,
+} from './question.ts'
 export type {
   InboxAnswer,
   InboxQuery,
@@ -132,11 +165,18 @@ export {
   PROGRESS_MAX_LIMIT,
   ProgressBuffer,
 } from './progress.ts'
-export type { PendingApprovalSummary, ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
+export type { PendingApprovalSummary, PendingQuestionSummary, ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
 export { answerBoundMs } from './inbox-service.ts'
 export type { InboxStatus } from './inbox-service.ts'
 export { COMPACT_WITHOUT_SESSION, composePrompt, dispatchTask } from './dispatch.ts'
-export type { ApprovalAnswer, ApprovalRequestInfo, DispatchOutcome, SessionPort } from './dispatch.ts'
+export type {
+  ApprovalAnswer,
+  ApprovalRequestInfo,
+  DispatchOutcome,
+  QuestionAnswerResult,
+  QuestionRequestInfo,
+  SessionPort,
+} from './dispatch.ts'
 
 /** Plugin identity in cordis diagnostics. */
 export const name = 'task-inbox'

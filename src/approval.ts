@@ -367,7 +367,7 @@ function displayReasonText(value: unknown): string | undefined {
  * @param value - value from a parsed JSON body.
  * @returns the snapshot, or `undefined` when the value is not one.
  */
-function parseProgress(value: unknown): ProgressSnapshot | undefined {
+export function parseProgress(value: unknown): ProgressSnapshot | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
   const sessionId = record.session_id
@@ -391,6 +391,7 @@ function parseProgress(value: unknown): ProgressSnapshot | undefined {
     recent.push({ at_sec: entry.at_sec, text: entry.text })
   }
   const pending = parsePendingApproval(record.pending_approval)
+  const pendingQuestion = parsePendingQuestion(record.pending_question)
   const contextTokens = optionalNumber(record.context_tokens)
   const contextWindow = optionalNumber(record.context_window)
   const contextRatioValue = optionalNumber(record.context_ratio)
@@ -404,6 +405,7 @@ function parseProgress(value: unknown): ProgressSnapshot | undefined {
     omitted_entries: omittedEntries,
     recent,
     ...(pending === undefined ? {} : { pending_approval: pending }),
+    ...(pendingQuestion === undefined ? {} : { pending_question: pendingQuestion }),
     ...(contextTokens === undefined ? {} : { context_tokens: contextTokens }),
     ...(contextWindow === undefined ? {} : { context_window: contextWindow }),
     ...(contextRatioValue === undefined ? {} : { context_ratio: contextRatioValue }),
@@ -439,6 +441,34 @@ function parsePendingApproval(
   if (typeof approvalId !== 'string' || typeof toolName !== 'string') return undefined
   if (reason !== null && typeof reason !== 'string') return undefined
   return { approval_id: approvalId, tool_name: toolName, reason }
+}
+
+/**
+ * Read the optional pending-question summary out of a progress block.
+ *
+ * Like the approval summary this is decoration on the snapshot: a malformed one
+ * is omitted rather than used to refuse the request that carried it.
+ * @param value - value from a parsed progress object.
+ * @returns the summary, or `undefined` when absent or malformed.
+ */
+function parsePendingQuestion(
+  value: unknown,
+): ProgressSnapshot['pending_question'] {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  const questionId = record.question_id
+  const questionCount = record.question_count
+  const firstQuestion = record.first_question
+  const intent = record.intent
+  if (typeof questionId !== 'string' || !isFiniteNumber(questionCount)) return undefined
+  if (typeof firstQuestion !== 'string') return undefined
+  if (intent !== null && typeof intent !== 'string') return undefined
+  return {
+    question_id: questionId,
+    question_count: questionCount,
+    first_question: firstQuestion,
+    intent,
+  }
 }
 
 /**

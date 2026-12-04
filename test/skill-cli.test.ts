@@ -30,6 +30,7 @@ const FAST_CONFIG: InboxConfig = {
   // result is the only thing that moves it.
   archiveAfterHours: 0,
   forwardApprovals: true,
+  forwardQuestions: true,
   maxResultChars: 4000,
   maxProgressChars: 2000,
   sweepIntervalMs: 80,
@@ -161,6 +162,17 @@ interface ApprovalDecisionRequest {
   readonly reason: string
 }
 
+/** One `question-answer-<id>.md` the fake worker picked up. */
+interface QuestionAnswerRequest {
+  readonly name: string
+  readonly content: string
+  readonly questionId: string
+  readonly action: string
+  readonly taskId: string
+  readonly reason: string
+  readonly answers: readonly unknown[]
+}
+
 /**
  * A worker-side stand-in that answers the CLI from the inbox directory only.
  *
@@ -174,6 +186,8 @@ interface FakeWorker {
   readonly queries: QueryRequest[]
   /** Approval decisions seen so far, in arrival order. */
   readonly decisions: ApprovalDecisionRequest[]
+  /** Question answers seen so far, in arrival order. */
+  readonly questionAnswers: QuestionAnswerRequest[]
   /** Whether a task file is answered with a finished result (default `true`). */
   answerTasks: boolean
   /** Called when a task file appears, before `answerTasks` decides its reply. */
@@ -187,6 +201,11 @@ interface FakeWorker {
    * and `null` leaves it unacknowledged on purpose.
    */
   onDecision?: (request: ApprovalDecisionRequest) => string | null | undefined
+  /**
+   * Build the receipt for one question answer. `undefined` uses the built-in
+   * receipt, and `null` leaves it unacknowledged on purpose.
+   */
+  onQuestionAnswer?: (request: QuestionAnswerRequest) => string | null | undefined
   stop(): Promise<void>
 }
 
@@ -215,6 +234,15 @@ function readQuoted(content: string, key: string): string {
   assert.notEqual(raw, undefined, `frontmatter is missing ${key}`)
   assert.match(raw ?? '', /^".*"$/u, `${key} must be a JSON string literal, got ${raw}`)
   return JSON.parse(raw ?? '""') as string
+}
+
+/** Read the body below a leading frontmatter fence. */
+function readBody(content: string): string {
+  if (!content.startsWith('---\n')) return content.trim()
+  const end = content.indexOf('\n---', 4)
+  if (end === -1) return content.trim()
+  const after = content.slice(end + 4)
+  return after.startsWith('\n') ? after.slice(1).trim() : after.trim()
 }
 
 /** Build the acknowledgement document a worker writes for one cancel request. */
@@ -339,10 +367,73 @@ function approvalAck(options: {
   ].join('\n')
 }
 
+/**
+ * Build one pending-question file, as the plugin writes it.
+ *
+ * The body is the payload the CLI parses; the frontmatter repeats the identity
+ * so a test can read either side.
+ */
+function questionRequestContent(options: {
+  readonly questionId: string
+  readonly taskId: string
+  readonly timed?: boolean
+  readonly callId?: string
+  readonly intent?: string
+  readonly questions: readonly Record<string, unknown>[]
+  readonly progress?: Record<string, unknown>
+}): string {
+  const body = {
+    question_id: options.questionId,
+    task_id: options.taskId,
+    session_id: 'session-fake-1',
+    call_id: options.callId ?? null,
+    timed: options.timed === true,
+    questions: options.questions,
+    progress: options.progress ?? null,
+  }
+  return [
+    '---',
+    `question_id: ${JSON.stringify(options.questionId)}`,
+    `task_id: ${JSON.stringify(options.taskId)}`,
+    'session_id: "session-fake-1"',
+    `question_count: ${String(options.questions.length)}`,
+    ...(options.intent === undefined ? [] : [`intent: ${JSON.stringify(options.intent)}`]),
+    ...(options.callId === undefined ? [] : [`call_id: ${JSON.stringify(options.callId)}`]),
+    ...(options.timed === true ? ['timed: "true"'] : []),
+    '---',
+    '',
+    JSON.stringify(body, null, 2),
+    '',
+  ].join('\n')
+}
+
+/** Build one question receipt, as the plugin writes it. */
+function questionAck(options: {
+  readonly questionId: string
+  readonly taskId: string
+  readonly ok: boolean
+  readonly outcome: string
+  readonly error?: string
+  readonly worstCaseMs?: number
+}): string {
+  return [
+    '---',
+    `question_id: ${JSON.stringify(options.questionId)}`,
+    `task_id: ${JSON.stringify(options.taskId)}`,
+    `ok: ${JSON.stringify(options.ok ? 'true' : 'false')}`,
+    `outcome: ${JSON.stringify(options.outcome)}`,
+    `worst_case_ms: ${String(options.worstCaseMs ?? 200)}`,
+    ...(options.error === undefined ? [] : [`error: ${JSON.stringify(options.error)}`]),
+    '---',
+    '',
+  ].join('\n')
+}
+
 async function startFakeWorker(dir: string): Promise<FakeWorker> {
   const requests: CancelRequest[] = []
   const queries: QueryRequest[] = []
   const decisions: ApprovalDecisionRequest[] = []
+  const questionAnswers: QuestionAnswerRequest[] = []
   const handled = new Set<string>()
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -351,6 +442,7 @@ async function startFakeWorker(dir: string): Promise<FakeWorker> {
     requests,
     queries,
     decisions,
+    questionAnswers,
     answerTasks: true,
     async stop() {
       stopped = true
@@ -414,6 +506,29 @@ async function startFakeWorker(dir: string): Promise<FakeWorker> {
     }
   }
 
+  const readQuestionAnswer = async (name: string): Promise<QuestionAnswerRequest> => {
+    const content = await readFile(join(dir, name), 'utf8')
+    const body = readBody(content)
+    let answers: readonly unknown[] = []
+    if (body !== '') {
+      try {
+        const payload = JSON.parse(body) as { answers?: unknown }
+        if (Array.isArray(payload.answers)) answers = payload.answers
+      } catch {
+        // A malformed body is the test's own business; the shape is still read.
+      }
+    }
+    return {
+      name,
+      content,
+      questionId: readQuoted(content, 'question_id'),
+      action: readQuoted(content, 'action'),
+      taskId: readField(content, 'task_id') === undefined ? '' : readQuoted(content, 'task_id'),
+      reason: readField(content, 'reason') === undefined ? '' : readQuoted(content, 'reason'),
+      answers,
+    }
+  }
+
   const readQuery = async (name: string): Promise<QueryRequest> => {
     const content = await readFile(join(dir, name), 'utf8')
     return {
@@ -436,7 +551,7 @@ async function startFakeWorker(dir: string): Promise<FakeWorker> {
     for (const name of names) {
       if (handled.has(name) || !name.endsWith('.md')) continue
       if (name.includes('.tmp') || name.endsWith('.running')) continue
-      if (name.startsWith('cancel-ack-') || name.startsWith('approval-ack-')) continue
+      if (name.startsWith('cancel-ack-') || name.startsWith('approval-ack-') || name.startsWith('question-ack-')) continue
       if (name.startsWith('approval-decision-')) {
         handled.add(name)
         const request = await readDecision(name)
@@ -452,9 +567,24 @@ async function startFakeWorker(dir: string): Promise<FakeWorker> {
         await publish(dir, `approval-ack-${request.approvalId}.md`, ack)
         continue
       }
-      // A pending approval is the plugin's own file; this fake worker has
-      // nothing to do with it.
-      if (name.startsWith('approval-')) continue
+      if (name.startsWith('question-answer-')) {
+        handled.add(name)
+        const request = await readQuestionAnswer(name)
+        questionAnswers.push(request)
+        const custom = worker.onQuestionAnswer?.(request)
+        if (custom === null) continue
+        const ack = custom ?? questionAck({
+          questionId: request.questionId,
+          taskId: request.taskId,
+          ok: true,
+          outcome: request.action === 'cancel' ? 'cancelled' : 'answered',
+        })
+        await publish(dir, `question-ack-${request.questionId}.md`, ack)
+        continue
+      }
+      // A pending approval or question is the plugin's own file; this fake
+      // worker has nothing to do with it.
+      if (name.startsWith('approval-') || name.startsWith('question-')) continue
       handled.add(name)
       if (name.startsWith('query-')) {
         const request = await readQuery(name)
@@ -1548,6 +1678,279 @@ test('approve refuses a reserved approval id before probing or writing anything'
   assert.equal(res.code, 2)
   assert.match(res.stderr, /valid <approval-id>/u)
   assert.equal(await countFiles(dir, 'approval-decision-'), 0)
+})
+
+test('dispatch wakes on a pending question with its progress and exits 5', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.answerTasks = false
+  worker.onTask = async (taskId) => {
+    await publish(dir, `question-${taskId}-abcdef.md`, questionRequestContent({
+      questionId: `${taskId}-abcdef`,
+      taskId,
+      timed: true,
+      callId: 'call-9',
+      intent: 'plan-review',
+      questions: [
+        {
+          id: 'scope',
+          header: 'Scope',
+          question: 'Which scope?',
+          detail: 'The plan touches two packages.',
+          options: [
+            { label: 'Tool only', description: 'Edit one package' },
+            { label: 'Everywhere', description: 'Edit both packages' },
+          ],
+          intent: { kind: 'plan-review', approve: 'Tool only' },
+        },
+        { id: 'notes', header: 'Notes', question: 'Anything else?', multiSelect: true },
+      ],
+      progress: approvalProgress(),
+    }))
+  }
+  try {
+    const res = await runCli([
+      'dispatch',
+      '--dir', dir,
+      '--cwd', dir,
+      '--task-id', 'ask-e2e',
+      '--body', 'Ask before editing.',
+      '--checkpoint', '5',
+    ])
+    assert.equal(res.code, 5, res.stderr)
+    assert.match(res.stdout, /question required: ask-e2e-abcdef/u)
+    assert.match(res.stdout, /task_id: ask-e2e/u)
+    assert.match(res.stdout, /timed: true/u)
+    assert.match(res.stdout, /question_count: 2/u)
+    assert.match(res.stdout, /call_id: call-9/u)
+    assert.match(res.stdout, /intent: plan-review/u)
+    assert.match(res.stdout, /\[scope\]/u)
+    assert.match(res.stdout, /header: Scope/u)
+    assert.match(res.stdout, /question: Which scope\?/u)
+    assert.match(res.stdout, /detail:/u)
+    assert.match(res.stdout, /- Tool only — Edit one package/u)
+    assert.match(res.stdout, /multi_select: true/u)
+    assert.match(res.stdout, /progress: 12s elapsed, last sign of life 3s ago/u)
+    assert.match(res.stdout, /Applying the migration\./u)
+    assert.match(res.stdout, /answer ask-e2e-abcdef --select "<label>" --wait --checkpoint 5/u)
+    assert.match(res.stdout, /answer ask-e2e-abcdef --answers-file answers\.json/u)
+    assert.match(res.stdout, /answer ask-e2e-abcdef --cancel --reason/u)
+    assert.match(res.stdout, /cancel ask-e2e --reason/u)
+    assert.equal(await countFiles(dir, 'question-answer-'), 0)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('wait reports a pending question as JSON with the whole batch and exits 5', async () => {
+  const dir = await makeInbox()
+  await publish(dir, 'question-wait-question-abcdef.md', questionRequestContent({
+    questionId: 'wait-question-abcdef',
+    taskId: 'wait-question',
+    questions: [{ id: 'scope', question: 'Which scope?', options: [{ label: 'Tool only' }] }],
+    progress: approvalProgress(),
+  }))
+
+  const res = await runCli(['wait', 'wait-question', '--dir', dir, '--json'])
+  assert.equal(res.code, 5, res.stderr)
+  const parsed = JSON.parse(res.stdout) as {
+    ok: boolean
+    questionRequired: boolean
+    stage: string
+    taskId: string
+    questionId: string
+    timed: boolean
+    questions: { id: string; question: string; options: { label: string }[] }[]
+    progress: { tool_calls: number; recent: { text: string }[] }
+  }
+  assert.equal(parsed.ok, false)
+  assert.equal(parsed.questionRequired, true)
+  assert.equal(parsed.stage, 'question')
+  assert.equal(parsed.taskId, 'wait-question')
+  assert.equal(parsed.questionId, 'wait-question-abcdef')
+  assert.equal(parsed.timed, false)
+  assert.equal(parsed.questions[0]?.id, 'scope')
+  assert.equal(parsed.questions[0]?.question, 'Which scope?')
+  assert.equal(parsed.questions[0]?.options[0]?.label, 'Tool only')
+  assert.equal(parsed.progress.tool_calls, 4)
+  assert.deepEqual(parsed.progress.recent.map(sample => sample.text), ['Applying the migration.'])
+})
+
+test('answer --select applies the answer and --wait resumes waiting for the task', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'question-resume-1-abcdef.md', questionRequestContent({
+    questionId: 'resume-1-abcdef',
+    taskId: 'resume-1',
+    questions: [{ id: 'scope', question: 'Which scope?', options: [{ label: 'Tool only' }] }],
+  }))
+  worker.onQuestionAnswer = (request) => {
+    setTimeout(() => {
+      void publish(dir, 'result-resume-1.md', resultContent('resume-1', 'done', 'Edited the tool package.'))
+    }, 80)
+    return questionAck({
+      questionId: request.questionId,
+      taskId: request.taskId,
+      ok: true,
+      outcome: 'answered',
+    })
+  }
+  try {
+    const res = await runCli([
+      'answer', 'resume-1-abcdef',
+      '--dir', dir,
+      '--select', 'Tool only',
+      '--wait',
+      '--checkpoint', '5',
+      '--json',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    const parsed = JSON.parse(res.stdout) as { status: string; body: string; taskId: string }
+    assert.equal(parsed.status, 'done')
+    assert.equal(parsed.taskId, 'resume-1')
+    assert.equal(parsed.body, 'Edited the tool package.')
+
+    assert.equal(worker.questionAnswers.length, 1)
+    const request = worker.questionAnswers[0]
+    assert.ok(request)
+    assert.equal(request.questionId, 'resume-1-abcdef')
+    assert.equal(request.action, 'answer')
+    assert.equal(request.taskId, 'resume-1')
+    assert.deepEqual(request.answers, [{ id: 'scope', selected: ['Tool only'] }])
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('answer --answers-json accepts a bare array and a wrapped batch', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'question-batch-1-abcdef.md', questionRequestContent({
+    questionId: 'batch-1-abcdef',
+    taskId: 'batch-1',
+    questions: [
+      { id: 'scope', question: 'Which scope?' },
+      { id: 'notes', question: 'Anything else?' },
+    ],
+  }))
+  try {
+    const res = await runCli([
+      'answer', 'batch-1-abcdef',
+      '--dir', dir,
+      '--answers-json', JSON.stringify([
+        { id: 'scope', selected: ['Tool only'] },
+        { id: 'notes', selected: [], custom: 'none' },
+      ]),
+      '--json',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    const parsed = JSON.parse(res.stdout) as { ok: boolean; outcome: string; taskId: string }
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.outcome, 'answered')
+    assert.equal(parsed.taskId, 'batch-1')
+    assert.deepEqual(worker.questionAnswers[0]?.answers, [
+      { id: 'scope', selected: ['Tool only'] },
+      { id: 'notes', selected: [], custom: 'none' },
+    ])
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('answer --skip sends an empty selection and --cancel withdraws the question', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'question-skip-1-abcdef.md', questionRequestContent({
+    questionId: 'skip-1-abcdef',
+    taskId: 'skip-1',
+    questions: [{ id: 'scope', question: 'Which scope?' }],
+  }))
+  await publish(dir, 'question-cancel-1-abcdef.md', questionRequestContent({
+    questionId: 'cancel-1-abcdef',
+    taskId: 'cancel-1',
+    questions: [{ id: 'scope', question: 'Which scope?' }],
+  }))
+  try {
+    const skipped = await runCli(['answer', 'skip-1-abcdef', '--dir', dir, '--skip', '--json'])
+    assert.equal(skipped.code, 0, skipped.stderr)
+    assert.deepEqual(worker.questionAnswers[0]?.answers, [{ id: 'scope', selected: [] }])
+    assert.equal(worker.questionAnswers[0]?.action, 'answer')
+
+    const cancelled = await runCli([
+      'answer', 'cancel-1-abcdef',
+      '--dir', dir,
+      '--cancel',
+      '--reason', 'the plan changed',
+      '--json',
+    ])
+    assert.equal(cancelled.code, 0, cancelled.stderr)
+    const parsed = JSON.parse(cancelled.stdout) as { ok: boolean; outcome: string; action: string }
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.outcome, 'cancelled')
+    assert.equal(parsed.action, 'cancel')
+    assert.equal(worker.questionAnswers[1]?.action, 'cancel')
+    assert.equal(worker.questionAnswers[1]?.reason, 'the plan changed')
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('answer refuses single-question flags for a multi-question request without writing anything', async () => {
+  const dir = await makeInbox()
+  await publish(dir, 'question-many-1-abcdef.md', questionRequestContent({
+    questionId: 'many-1-abcdef',
+    taskId: 'many-1',
+    questions: [
+      { id: 'scope', question: 'Which scope?' },
+      { id: 'notes', question: 'Anything else?' },
+    ],
+  }))
+
+  const res = await runCli(['answer', 'many-1-abcdef', '--dir', dir, '--select', 'Tool only'])
+  assert.equal(res.code, 2)
+  assert.match(res.stderr, /exactly one question/u)
+  assert.equal(await countFiles(dir, 'question-answer-'), 0)
+})
+
+test('answer refuses a reserved question id before probing or writing anything', async () => {
+  const dir = await makeInbox()
+  const res = await runCli(['answer', 'answer-foo', '--dir', dir, '--probe-ms', '150'])
+  assert.equal(res.code, 2)
+  assert.match(res.stderr, /valid <question-id>/u)
+  assert.equal(await countFiles(dir, 'question-answer-'), 0)
+})
+
+test('a refused answer exits 1 and says the question is still pending', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  await publish(dir, 'question-refused-1-abcdef.md', questionRequestContent({
+    questionId: 'refused-1-abcdef',
+    taskId: 'refused-1',
+    questions: [
+      { id: 'scope', question: 'Which scope?' },
+      { id: 'notes', question: 'Anything else?' },
+    ],
+  }))
+  worker.onQuestionAnswer = request => questionAck({
+    questionId: request.questionId,
+    taskId: request.taskId,
+    ok: false,
+    outcome: 'unknown',
+    error: 'question "notes" is not answered; every question needs exactly one item',
+  })
+  try {
+    const res = await runCli([
+      'answer', 'refused-1-abcdef',
+      '--dir', dir,
+      '--answers-json', JSON.stringify([{ id: 'scope', selected: [] }]),
+    ])
+    assert.equal(res.code, 1, res.stderr)
+    assert.match(res.stdout, /outcome: unknown/u)
+    assert.match(res.stderr, /question "notes" is not answered/u)
+    assert.match(res.stderr, /still pending/u)
+  } finally {
+    await worker.stop()
+  }
 })
 
 test('the task query writes its progress parameters verbatim and refuses a zero limit', async () => {
