@@ -25,6 +25,28 @@ import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from './question.
 export type SessionStatus = 'idle' | 'running'
 
 /**
+ * One live conversation, summarized for a listing.
+ *
+ * Every measurement field is optional and absent means "not readable": a
+ * deployment with no meter lists its conversations without pretending they are
+ * empty, and a caller that receives `undefined` omits the field.
+ */
+export interface SessionSummary {
+  /** Conversation identity. */
+  readonly session_id: string
+  /** Whether it is inside a turn. */
+  readonly state: SessionStatus
+  /** Absolute working directory the conversation was created in, when recorded. */
+  readonly cwd?: string
+  /** Estimated tokens its next request would cost. */
+  readonly context_tokens?: number
+  /** Upper bound of the routed model's context window. */
+  readonly context_window?: number
+  /** How full that window is, as a three-decimal fraction. */
+  readonly context_ratio?: number
+}
+
+/**
  * Why an attempt was abandoned before its turn ended.
  *
  * The two are separate outcomes, not one: a plugin that stops leaves work the
@@ -235,6 +257,18 @@ export interface SessionPort {
    * @returns the measurement, or `undefined` when the session is not live.
    */
   liveContext?(sessionId: string): ContextMeasurement | undefined
+
+  /**
+   * List the conversations this process holds live, without waking any.
+   *
+   * Optional because a fake port in a test need not enumerate anything and a
+   * deployment without an agent registry has nothing to list. Callers treat a
+   * missing implementation as an empty list, so a lost listing is not a lost
+   * task. Only live agents are enumerated: a cold conversation must not be
+   * resumed just to appear in a listing.
+   * @returns one summary per live conversation, in registration order.
+   */
+  listSessions?(): readonly SessionSummary[]
 }
 
 /** One finished attempt, ready to be written as a result file. */

@@ -42,10 +42,11 @@ import {
   type RunOutcome,
   type SessionPort,
   type SessionStatus,
+  type SessionSummary,
 } from './dispatch.ts'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from './question.ts'
 import { NO_COMPACTION_BACKEND_MESSAGE, compactionFor } from './compaction.ts'
-import { liveContextLevel, measureSession, type ContextMeasurement } from './measure.ts'
+import { contextRatio, liveContextLevel, measureSession, type ContextMeasurement } from './measure.ts'
 import type { TaskMode } from './protocol.ts'
 import { PROGRESS_TOOL_HINT_CHARS, type StreamPhase } from './progress.ts'
 import { joinParagraphs, truncateText } from './text.ts'
@@ -462,6 +463,28 @@ export function createSessionPort(ctx: Context): SessionPort {
     },
     liveContext(sessionId: string): ContextMeasurement | undefined {
       return liveContextLevel(ctx, sessionId)
+    },
+    listSessions(): readonly SessionSummary[] {
+      // Only live agents are enumerated: `list()` never resumes a cold
+      // conversation, which is what keeps a listing from waking the whole
+      // profile just to describe it. The measurement is the synchronous meter
+      // read, so one listing cannot cost a projection round trip per session.
+      return ctx.agents.list().map((agent) => {
+        const sessionId = agent.session.id
+        const measurement = liveContextLevel(ctx, sessionId)
+        const tokens = measurement?.contextTokens
+        const window = measurement?.contextWindow
+        const ratio = contextRatio(tokens, window)
+        const cwd = agent.session.header.cwd
+        return {
+          session_id: sessionId,
+          state: agent.status,
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(tokens === undefined ? {} : { context_tokens: tokens }),
+          ...(window === undefined ? {} : { context_window: window }),
+          ...(ratio === undefined ? {} : { context_ratio: ratio }),
+        }
+      })
     },
   }
 }

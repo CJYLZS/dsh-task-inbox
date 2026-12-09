@@ -831,6 +831,51 @@ test('the port answers a measurement through the query service and the live mete
   assert.equal(disposed, 1)
 })
 
+test('the port lists live conversations in registration order with their context levels', () => {
+  const agents = [
+    { status: 'running', session: { id: 'session-1', header: { cwd: 'd:/code/a' } } },
+    { status: 'idle', session: { id: 'session-2', header: {} } },
+  ]
+  const ctx = {
+    agents: {
+      get: (id: string) => agents.find(agent => agent.session.id === id),
+      list: () => agents,
+    },
+    get: (name: string) => (name === 'tokenMeter'
+      ? {
+        measure: (session: { readonly id: string }) => ({
+          totalTokens: session.id === 'session-1' ? 1000 : 200,
+        }),
+        contextPressure: () => ({ contextWindow: 4000 }),
+      }
+      : undefined),
+  } as unknown as Context
+  const port = createSessionPort(ctx)
+  assert.deepEqual(port.listSessions?.(), [
+    {
+      session_id: 'session-1',
+      state: 'running',
+      cwd: 'd:/code/a',
+      context_tokens: 1000,
+      context_window: 4000,
+      context_ratio: 0.25,
+    },
+    { session_id: 'session-2', state: 'idle', context_tokens: 200, context_window: 4000, context_ratio: 0.05 },
+  ])
+})
+
+test('the port lists live conversations without numbers when no meter is mounted', () => {
+  const ctx = {
+    agents: {
+      get: () => undefined,
+      list: () => [{ status: 'idle', session: { id: 'session-1', header: { cwd: '/work' } } }],
+    },
+    get: () => undefined,
+  } as unknown as Context
+  const port = createSessionPort(ctx)
+  assert.deepEqual(port.listSessions?.(), [{ session_id: 'session-1', state: 'idle', cwd: '/work' }])
+})
+
 /**
  * Build one process-local assistant-stream payload.
  * @param frame - frame body the loop publishes.

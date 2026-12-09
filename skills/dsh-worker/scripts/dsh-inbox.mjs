@@ -1,25 +1,55 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency CLI client for the dsh-task-inbox file protocol.
+ * Zero-dependency CLI client for the dsh-task-inbox local HTTP + SSE API.
  *
  * Lets an upstream orchestration agent (Antigravity, Claude Code, Codex, etc.)
- * probe the worker, dispatch tasks atomically, wait for results with zero
- * model-turn polling, query task status, and ask the worker to abandon a task
- * whose result nobody wants any more.
+ * probe the worker, dispatch tasks, block on a task's event stream with zero
+ * model-turn polling, answer permission requests and user questions, and ask
+ * the worker to abandon a task whose result nobody wants any more.
  *
- * Requires Node.js >= 22.
+ * The rendezvous is a discovery file (`server.json`) written by the plugin: it
+ * names the loopback URL and the Bearer token every `/v1/*` request must carry.
+ * Nothing here reads or writes protocol files, and nothing here polls in a
+ * loop: a task's lifecycle arrives as Server-Sent Events.
+ *
+ * Requires Node.js >= 22 (native `fetch`, no external dependencies).
  */
 
-import { randomBytes } from 'node:crypto'
-import { watch } from 'node:fs'
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
-const FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+/** Exit code: the requested work succeeded. */
+const EXIT_OK = 0
+/** Exit code: the task finished with `status: error`, or a control request was refused. */
+const EXIT_TASK_ERROR = 1
+/** Exit code: the worker is unreachable, or the command line itself is wrong. */
+const EXIT_UNREACHABLE = 2
+/** Exit code: the checkpoint expired while the task is still running. */
+const EXIT_CHECKPOINT = 3
+/** Exit code: the task is blocked on a permission approval. */
+const EXIT_APPROVAL = 4
+/** Exit code: the task is blocked on a user question. */
+const EXIT_QUESTION = 5
+
+/** Discovery file name inside an inbox directory. */
+const ENDPOINT_FILE_NAME = 'server.json'
+
+/** Task modes the worker accepts. */
 const TASK_MODES = new Set(['read-only', 'edit', 'full-access'])
-const DEFAULT_PROBE_MS = 2000
+
+/** Cancel outcomes the worker can report. */
+const CANCEL_OUTCOMES = new Set([
+  'cancelled_queued',
+  'cancelling_running',
+  'already_finished',
+  'unknown',
+])
+
+/** Task id shape the worker accepts; validated before a request is sent. */
+const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+
 /**
  * Seconds one blocking wait covers before it reports a checkpoint.
  *
@@ -29,608 +59,138 @@ const DEFAULT_PROBE_MS = 2000
  * itself is never interrupted by this number.
  */
 const DEFAULT_CHECKPOINT_SEC = 300
-/** Grace added to the worker's own answer bound when waiting for a cancel ack. */
-const DEFAULT_CANCEL_ACK_GRACE_SEC = 60
-/** Grace added to the worker's own answer bound when waiting for an approval ack. */
-const DEFAULT_APPROVAL_ACK_GRACE_SEC = 60
-/** Grace added to the worker's own answer bound when waiting for a question ack. */
-const DEFAULT_QUESTION_ACK_GRACE_SEC = 60
-const POLL_INTERVAL_MS = 250
-/** Approval ids may not begin with these: the names belong to other files. */
-const RESERVED_APPROVAL_ID_PREFIXES = ['decision-', 'ack-']
-/** Question ids may not begin with these: the names belong to other files. */
-const RESERVED_QUESTION_ID_PREFIXES = ['answer-', 'ack-']
-const APPROVAL_OUTCOMES = new Set(['allowed', 'rejected', 'expired', 'unknown'])
-const QUESTION_OUTCOMES = new Set(['answered', 'cancelled', 'expired', 'unknown'])
-const RENAME_RETRY_DELAYS_MS = [20, 60, 120]
-const CANCEL_OUTCOMES = new Set([
-  'cancelled_queued',
-  'cancelling_running',
-  'already_finished',
-  'unknown',
-])
 
-function defaultInboxDir(env = process.env) {
-  const explicit = env.DSH_INBOX_DIR?.trim()
-  if (explicit) return explicit
-  const dshHome = env.DSH_HOME?.trim()
-  const home = dshHome || join(homedir(), '.dsh')
-  return join(home, 'inbox')
-}
+/** The only addresses this client will talk to. */
+const LOOPBACK_URL = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?(?:\/.*)?$/u
 
-function isFileId(id) {
-  return typeof id === 'string'
-    && FILE_ID_PATTERN.test(id)
-    && !id.endsWith('.tmp')
-    && !id.endsWith('.running')
+/** Separator between two SSE frames, whatever line ending produced it. */
+const FRAME_BOUNDARY = /\r\n\r\n|\n\n|\r\r/u
+
+/** Options every command accepts, whatever else it needs. */
+const COMMON_OPTIONS = {
+  endpoint: { type: 'string' },
+  dir: { type: 'string' },
+  // Accepted as a harmless no-op: the directory protocol is gone, but an
+  // existing command line that still passes it must keep working.
+  archive: { type: 'boolean', default: false },
+  // The HTTP server answers immediately, so the probe budget has nothing to
+  // wait for; the flag stays accepted for the same reason.
+  'probe-ms': { type: 'string' },
+  json: { type: 'boolean', default: false },
 }
 
 /**
- * Test whether one string can name an approval and its two companion files.
- * @param {string} id - candidate approval id.
- * @returns {boolean} true when the id is usable.
- */
-function isApprovalId(id) {
-  return isFileId(id) && !RESERVED_APPROVAL_ID_PREFIXES.some(prefix => id.startsWith(prefix))
-}
-
-/**
- * Read the approval id out of a pending-approval file name.
+ * A failure that carries the exit code this CLI must return.
  *
- * `approval-decision-*` and `approval-ack-*` share the pending prefix, so they
- * are excluded before the id is taken. That is what keeps a decision from being
- * mistaken for a request for an approval named `decision-…`.
- * @param {string} name - directory entry name.
- * @returns {string | undefined} the approval id, or undefined when the name is
- *   not a pending approval.
+ * `stage` is what `--json` reports, so a parser can tell "the worker never
+ * answered" from "the task failed" without reading the message.
  */
-function approvalIdFromName(name) {
-  if (!name.startsWith('approval-') || !name.endsWith('.md')) return undefined
-  if (name.startsWith('approval-decision-') || name.startsWith('approval-ack-')) return undefined
-  if (name.includes('.tmp') || name.endsWith('.running')) return undefined
-  const id = name.slice('approval-'.length, -'.md'.length)
-  return isApprovalId(id) ? id : undefined
-}
-
-/**
- * Test whether one string can name a question and its two companion files.
- * @param {string} id - candidate question id.
- * @returns {boolean} true when the id is usable.
- */
-function isQuestionId(id) {
-  return isFileId(id) && !RESERVED_QUESTION_ID_PREFIXES.some(prefix => id.startsWith(prefix))
-}
-
-/**
- * Read the question id out of a pending-question file name.
- *
- * `question-answer-*` and `question-ack-*` share the pending prefix, so they are
- * excluded before the id is taken. That is what keeps an answer from being
- * mistaken for a question named `answer-…`.
- * @param {string} name - directory entry name.
- * @returns {string | undefined} the question id, or undefined when the name is
- *   not a pending question.
- */
-function questionIdFromName(name) {
-  if (!name.startsWith('question-') || !name.endsWith('.md')) return undefined
-  if (name.startsWith('question-answer-') || name.startsWith('question-ack-')) return undefined
-  if (name.includes('.tmp') || name.endsWith('.running')) return undefined
-  const id = name.slice('question-'.length, -'.md'.length)
-  return isQuestionId(id) ? id : undefined
-}
-
-function makeId(prefix = '') {
-  const now = new Date()
-  const pad = (n, len = 2) => String(n).padStart(len, '0')
-  const stamp = [
-    now.getFullYear(),
-    pad(now.getMonth() + 1),
-    pad(now.getDate()),
-    '-',
-    pad(now.getHours()),
-    pad(now.getMinutes()),
-    pad(now.getSeconds()),
-  ].join('')
-  const rand = randomBytes(3).toString('hex')
-  return prefix ? `${prefix}-${stamp}-${rand}` : `${stamp}-${rand}`
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-function isTransientRenameError(error) {
-  const code = error && typeof error === 'object' ? error.code : undefined
-  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
-}
-
-function isNotFoundError(error) {
-  return Boolean(error && typeof error === 'object' && error.code === 'ENOENT')
-}
-
-/**
- * Rename one path, retrying the transient Windows failures.
- *
- * Antivirus scanners and the search indexer hold a target open for a few
- * milliseconds after it appears, which turns a publish into EPERM/EBUSY. Every
- * publish in this CLI goes through here so a move has the same tolerance.
- * @param {string} from - existing path.
- * @param {string} to - destination path.
- * @returns {Promise<void>} resolves once the rename succeeded.
- */
-async function renameWithRetry(from, to) {
-  let lastError
-  for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt += 1) {
-    try {
-      await rename(from, to)
-      return
-    } catch (error) {
-      lastError = error
-      if (!isTransientRenameError(error) || attempt === RENAME_RETRY_DELAYS_MS.length) {
-        throw lastError
-      }
-      await sleep(RENAME_RETRY_DELAYS_MS[attempt])
-    }
+class CliError extends Error {
+  /**
+   * @param {number} exitCode - process exit code.
+   * @param {string} message - what the user should fix.
+   * @param {{stage?: string}} [options] - extra JSON document fields.
+   */
+  constructor(exitCode, message, options = {}) {
+    super(message)
+    this.name = 'CliError'
+    this.exitCode = exitCode
+    this.stage = options.stage ?? 'error'
   }
-  throw lastError
 }
 
-async function atomicWrite(dir, finalName, content) {
-  await mkdir(dir, { recursive: true })
-  const tmpName = finalName.endsWith('.md')
-    ? `${finalName.slice(0, -3)}.tmp.md`
-    : `${finalName}.tmp`
-  const tmpPath = join(dir, tmpName)
-  const finalPath = join(dir, finalName)
-  await writeFile(tmpPath, content, 'utf8')
+/**
+ * Render a thrown value without trusting its string coercion.
+ * @param {unknown} error - thrown value.
+ * @returns {string} a message safe to print.
+ */
+function describe(error) {
+  if (error instanceof Error) return error.message
   try {
-    await renameWithRetry(tmpPath, finalPath)
-  } catch (error) {
-    await unlink(tmpPath).catch(() => {})
-    throw error
-  }
-  return finalPath
-}
-
-/**
- * Move a file this CLI has finished reading into `<dir>/archive/`.
- *
- * Only the consumer knows the file was read to the end, so the consumer cleans
- * up; the plugin additionally archives by age for consumers that forget. A
- * missing source is not an error: the worker, or another consumer, already moved
- * it.
- * @param {string} dir - inbox directory.
- * @param {string} fileName - file to move, without any directory part.
- * @returns {Promise<void>} resolves once the file moved or proved absent.
- */
-async function archiveFile(dir, fileName) {
-  const archiveDir = join(dir, 'archive')
-  try {
-    await mkdir(archiveDir, { recursive: true })
-    await renameWithRetry(join(dir, fileName), join(archiveDir, fileName))
-  } catch (error) {
-    if (isNotFoundError(error)) return
-    throw error
-  }
-}
-
-/**
- * Decide whether files read by this run are archived.
- *
- * The flag exists because the same inbox may be shared with a consumer that
- * wants to re-read a result; `DSH_INBOX_ARCHIVE=1` exists so an operator can set
- * the behaviour once instead of on every call.
- * @param {{archive?: boolean}} values - parsed command options.
- * @param {NodeJS.ProcessEnv} env - environment to read `DSH_INBOX_ARCHIVE` from.
- * @returns {boolean} true when `--archive` is set or `DSH_INBOX_ARCHIVE` is `1`.
- */
-function shouldArchive(values, env = process.env) {
-  return values.archive === true || env.DSH_INBOX_ARCHIVE?.trim() === '1'
-}
-
-function parseScalar(raw) {
-  const trimmed = raw.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (typeof parsed === 'string') return parsed
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1).replaceAll("''", "'")
-  }
-  return trimmed
-}
-
-function parseFrontmatter(source) {
-  const normalized = source.replace(/\r\n/g, '\n').replace(/^\uFEFF/, '')
-  if (!normalized.startsWith('---\n')) {
-    return { fields: new Map(), body: normalized.trim() }
-  }
-  const end = normalized.indexOf('\n---', 4)
-  if (end === -1) {
-    return { fields: new Map(), body: normalized.trim() }
-  }
-  const header = normalized.slice(4, end)
-  const afterFence = normalized.slice(end + 4)
-  const body = afterFence.startsWith('\n') ? afterFence.slice(1).trim() : afterFence.trim()
-  const fields = new Map()
-  for (const line of header.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const sep = trimmed.indexOf(':')
-    if (sep === -1) continue
-    const key = trimmed.slice(0, sep).trim()
-    const value = parseScalar(trimmed.slice(sep + 1))
-    fields.set(key, value)
-  }
-  return { fields, body }
-}
-
-async function tryReadFile(path) {
-  try {
-    return await readFile(path, 'utf8')
-  } catch (error) {
-    if (error && typeof error === 'object' && error.code === 'ENOENT') return undefined
-    if (isTransientRenameError(error)) return undefined
-    throw error
-  }
-}
-
-async function waitForFile(dir, fileName, timeoutMs) {
-  const targetPath = join(dir, fileName)
-  const immediate = await tryReadFile(targetPath)
-  if (immediate !== undefined) return immediate
-
-  return await new Promise((resolve, reject) => {
-    let settled = false
-    let watcher
-    let pollTimer
-    let deadlineTimer
-
-    const finish = (fn, value) => {
-      if (settled) return
-      settled = true
-      if (watcher) watcher.close()
-      if (pollTimer) clearInterval(pollTimer)
-      if (deadlineTimer) clearTimeout(deadlineTimer)
-      fn(value)
-    }
-
-    const check = async () => {
-      try {
-        const content = await tryReadFile(targetPath)
-        if (content !== undefined) finish(resolve, content)
-      } catch (error) {
-        finish(reject, error)
-      }
-    }
-
-    try {
-      watcher = watch(dir, (_event, changed) => {
-        if (!changed || changed === fileName) void check()
-      })
-      watcher.on('error', () => {
-        // Fallback polling continues even if fs.watch errors.
-      })
-    } catch {
-      // Directory may not support fs.watch; fallback polling handles it.
-    }
-
-    pollTimer = setInterval(() => { void check() }, POLL_INTERVAL_MS)
-    deadlineTimer = setTimeout(() => { finish(resolve, undefined) }, timeoutMs)
-    void check()
-  })
-}
-
-/**
- * Read one pending-approval file into the shape the commands print.
- *
- * The body is this plugin's JSON payload; the frontmatter repeats the identity
- * for a shell reader. A hand-edited file may omit either, so both are treated
- * as optional and the file name supplies the id.
- * @param {string} raw - complete approval file contents.
- * @param {string} fallbackId - id taken from the file name.
- * @returns {object} the approval, with the embedded progress when present.
- */
-function parseApprovalFile(raw, fallbackId) {
-  const { fields, body } = parseFrontmatter(raw)
-  let payload = {}
-  try {
-    const parsed = body ? JSON.parse(body) : {}
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed
+    return String(error)
   } catch {
-    // A prose body is not fatal: the frontmatter still names the approval.
-  }
-  const text = value => (typeof value === 'string' && value !== '' ? value : undefined)
-  const approvalId = text(fields.get('approval_id')) ?? text(payload.approval_id) ?? fallbackId
-  const callId = text(fields.get('call_id')) ?? text(payload.call_id)
-  const reason = text(fields.get('reason')) ?? text(payload.reason)
-  const displayReason = text(payload.display_reason)
-  const toolArguments = typeof payload.tool_arguments === 'string' ? payload.tool_arguments : undefined
-  const progress = payload.progress && typeof payload.progress === 'object' && !Array.isArray(payload.progress)
-    ? payload.progress
-    : undefined
-  return {
-    approvalId,
-    taskId: text(fields.get('task_id')) ?? text(payload.task_id) ?? '',
-    sessionId: text(fields.get('session_id')) ?? text(payload.session_id) ?? '',
-    toolName: text(fields.get('tool_name')) ?? text(payload.tool_name) ?? '',
-    ...(callId === undefined ? {} : { callId }),
-    ...(reason === undefined ? {} : { reason }),
-    ...(displayReason === undefined ? {} : { displayReason }),
-    ...(toolArguments === undefined ? {} : { toolArguments }),
-    ...(progress === undefined ? {} : { progress }),
+    return '<unrenderable thrown value>'
   }
 }
 
 /**
- * Find the pending approval one task is blocked on, if there is one.
+ * Read the checkpoint length out of the parsed options.
  *
- * The generated id is `${taskId}-${shortRandomHex}`, so matching the task-id
- * prefix is exact and can never pick up another task's request. A bare
- * `approval-<taskId>.md` is accepted too, for a hand-written request.
- * @param {string} dir - inbox directory.
- * @param {string} taskId - task to look for.
- * @returns {Promise<{approvalId: string, raw: string, approval: object} | undefined>}
- *   the pending approval, or undefined.
+ * `--wait-sec` is the pre-checkpoint spelling of the same option, kept so an
+ * existing command line keeps working; accepting both at once would make the
+ * effective value depend on argument order, so it is refused instead.
+ * @param {Record<string, string | undefined>} values - parsed command options.
+ * @returns {number} checkpoint length in seconds.
  */
-async function readPendingApproval(dir, taskId) {
-  let names
-  try {
-    names = await readdir(dir)
-  } catch {
-    return undefined
+function parseCheckpointSec(values) {
+  const primary = values.checkpoint
+  const alias = values['wait-sec']
+  if (primary !== undefined && alias !== undefined) {
+    throw new CliError(EXIT_UNREACHABLE, '--checkpoint and --wait-sec are the same option; pass only one of them')
   }
-  // A decision or receipt means this approval is already answered. The plugin
-  // withdraws the request when it applies a decision, but a client that wakes in
-  // that window must not report the same question twice and loop.
-  const decided = new Set()
-  for (const name of names) {
-    if (name.includes('.tmp') || name.endsWith('.running') || !name.endsWith('.md')) continue
-    if (name.startsWith('approval-decision-')) decided.add(name.slice('approval-decision-'.length, -3))
-    else if (name.startsWith('approval-ack-')) decided.add(name.slice('approval-ack-'.length, -3))
-  }
-  const candidates = names
-    .filter((name) => {
-      const id = approvalIdFromName(name)
-      if (id === undefined || decided.has(id)) return false
-      return id === taskId || id.startsWith(`${taskId}-`)
-    })
-    .sort()
-  const name = candidates[0]
-  if (name === undefined) return undefined
-  const approvalId = approvalIdFromName(name)
-  if (approvalId === undefined) return undefined
-  const raw = await tryReadFile(join(dir, name))
-  if (raw === undefined) return undefined
-  return { approvalId, raw, approval: parseApprovalFile(raw, approvalId) }
+  if (primary !== undefined) return parsePositiveNumber(primary, '--checkpoint')
+  if (alias !== undefined) return parsePositiveNumber(alias, '--wait-sec')
+  return DEFAULT_CHECKPOINT_SEC
 }
 
 /**
- * Read one pending-question file into the shape the commands print.
- *
- * The body is this plugin's JSON payload and carries the questions themselves;
- * the frontmatter repeats the identity for a shell reader. A hand-edited file may
- * omit either, so both are treated as optional and the file name supplies the id.
- * @param {string} raw - complete question file contents.
- * @param {string} fallbackId - id taken from the file name.
- * @returns {object} the question, with the embedded progress when present.
+ * Parse one strictly positive finite number.
+ * @param {string} raw - flag value.
+ * @param {string} flagName - name used in the failure message.
+ * @returns {number} the number.
  */
-function parseQuestionFile(raw, fallbackId) {
-  const { fields, body } = parseFrontmatter(raw)
-  let payload = {}
-  try {
-    const parsed = body ? JSON.parse(body) : {}
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed
-  } catch {
-    // A prose body is not fatal: the frontmatter still names the question.
+function parsePositiveNumber(raw, flagName) {
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new CliError(EXIT_UNREACHABLE, `${flagName} must be a positive number, got ${JSON.stringify(raw)}`)
   }
-  const text = value => (typeof value === 'string' && value !== '' ? value : undefined)
-  const questionId = text(fields.get('question_id')) ?? text(payload.question_id) ?? fallbackId
-  const callId = text(fields.get('call_id')) ?? text(payload.call_id)
-  const intent = text(fields.get('intent'))
-  const questions = Array.isArray(payload.questions)
-    ? payload.questions.filter(question => question && typeof question === 'object' && !Array.isArray(question))
-    : []
-  const progress = payload.progress && typeof payload.progress === 'object' && !Array.isArray(payload.progress)
-    ? payload.progress
-    : undefined
-  return {
-    questionId,
-    taskId: text(fields.get('task_id')) ?? text(payload.task_id) ?? '',
-    sessionId: text(fields.get('session_id')) ?? text(payload.session_id) ?? '',
-    timed: payload.timed === true || fields.get('timed') === 'true',
-    questions,
-    ...(callId === undefined ? {} : { callId }),
-    ...(intent === undefined ? {} : { intent }),
-    ...(progress === undefined ? {} : { progress }),
-  }
+  return num
 }
 
 /**
- * Find the pending question one task is blocked on, if there is one.
- *
- * The generated id is `${taskId}-${shortRandomHex}`, so matching the task-id
- * prefix is exact and can never pick up another task's request. A question whose
- * answer file is already in flight, or whose receipt accepted an answer, is
- * skipped: reporting it again would make a waiting client loop on a question it
- * has already answered. A refused receipt keeps the question pending on purpose,
- * so it is still reported and can be answered again.
- * @param {string} dir - inbox directory.
- * @param {string} taskId - task to look for.
- * @returns {Promise<{questionId: string, raw: string, question: object} | undefined>}
- *   the pending question, or undefined.
+ * Parse one strictly positive integer.
+ * @param {string} raw - flag value.
+ * @param {string} flagName - name used in the failure message.
+ * @returns {number} the integer.
  */
-async function readPendingQuestion(dir, taskId) {
-  let names
-  try {
-    names = await readdir(dir)
-  } catch {
-    return undefined
+function parsePositiveInt(raw, flagName) {
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new CliError(EXIT_UNREACHABLE, `${flagName} must be a positive integer, got ${JSON.stringify(raw)}`)
   }
-  const answering = new Set()
-  const settled = new Set()
-  for (const name of names) {
-    if (name.includes('.tmp')) continue
-    if (name.startsWith('question-answer-')) {
-      // Both the published file and its in-flight claim mean an answer is on
-      // its way, so reporting the question again would loop a waiting client.
-      const rest = name.slice('question-answer-'.length)
-      if (rest.endsWith('.md.running')) answering.add(rest.slice(0, -'.md.running'.length))
-      else if (rest.endsWith('.md')) answering.add(rest.slice(0, -3))
-    } else if (name.startsWith('question-ack-') && name.endsWith('.md')) {
-      const raw = await tryReadFile(join(dir, name))
-      if (raw === undefined) continue
-      const { fields } = parseFrontmatter(raw)
-      if (fields.get('ok') === 'true') settled.add(name.slice('question-ack-'.length, -3))
-    }
-  }
-  const candidates = names
-    .filter((name) => {
-      const id = questionIdFromName(name)
-      if (id === undefined || answering.has(id) || settled.has(id)) return false
-      return id === taskId || id.startsWith(`${taskId}-`)
-    })
-    .sort()
-  const name = candidates[0]
-  if (name === undefined) return undefined
-  const questionId = questionIdFromName(name)
-  if (questionId === undefined) return undefined
-  const raw = await tryReadFile(join(dir, name))
-  if (raw === undefined) return undefined
-  return { questionId, raw, question: parseQuestionFile(raw, questionId) }
+  return num
 }
 
 /**
- * Wait for the result, a pending approval, or a pending question of one task.
- *
- * All three files end the wait, but they mean different things: a result is the
- * end of the task, while an approval or a question is a control request that
- * blocks it. Watching the directory rather than polling alone is what makes the
- * wake-up immediate; the interval remains the fallback for a platform that drops
- * events.
- * @param {string} dir - inbox directory.
- * @param {string} taskId - task being waited on.
- * @param {number} timeoutMs - how long to block before reporting a checkpoint.
- * @returns {Promise<object | undefined>} `{kind: 'result'|'approval'|'question', ...}`,
- *   or undefined when the deadline expires first.
+ * Parse one non-negative integer.
+ * @param {string} raw - flag value.
+ * @param {string} flagName - name used in the failure message.
+ * @returns {number} the integer.
  */
-async function waitForTaskEvent(dir, taskId, timeoutMs) {
-  const resultName = `result-${taskId}.md`
-  const immediate = await tryReadFile(join(dir, resultName))
-  if (immediate !== undefined) return { kind: 'result', raw: immediate }
-  const pending = await readPendingApproval(dir, taskId)
-  if (pending !== undefined) return { kind: 'approval', ...pending }
-  const question = await readPendingQuestion(dir, taskId)
-  if (question !== undefined) return { kind: 'question', ...question }
-
-  return await new Promise((resolve, reject) => {
-    let settled = false
-    let watcher
-    let pollTimer
-    let deadlineTimer
-
-    const finish = (fn, value) => {
-      if (settled) return
-      settled = true
-      if (watcher) watcher.close()
-      if (pollTimer) clearInterval(pollTimer)
-      if (deadlineTimer) clearTimeout(deadlineTimer)
-      fn(value)
-    }
-
-    const check = async () => {
-      try {
-        const raw = await tryReadFile(join(dir, resultName))
-        if (raw !== undefined) {
-          finish(resolve, { kind: 'result', raw })
-          return
-        }
-        const approval = await readPendingApproval(dir, taskId)
-        if (approval !== undefined) {
-          finish(resolve, { kind: 'approval', ...approval })
-          return
-        }
-        const question = await readPendingQuestion(dir, taskId)
-        if (question !== undefined) finish(resolve, { kind: 'question', ...question })
-      } catch (error) {
-        finish(reject, error)
-      }
-    }
-
-    try {
-      watcher = watch(dir, (_event, changed) => {
-        if (!changed || changed === resultName) {
-          void check()
-          return
-        }
-        if (changed.startsWith('approval-') || changed.startsWith('question-')) void check()
-      })
-      watcher.on('error', () => {
-        // Fallback polling continues even if fs.watch errors.
-      })
-    } catch {
-      // Directory may not support fs.watch; fallback polling handles it.
-    }
-
-    pollTimer = setInterval(() => { void check() }, POLL_INTERVAL_MS)
-    deadlineTimer = setTimeout(() => { finish(resolve, undefined) }, timeoutMs)
-    void check()
-  })
+function parseNonNegativeInt(raw, flagName) {
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num < 0) {
+    throw new CliError(EXIT_UNREACHABLE, `${flagName} must be a whole number of 0 or more, got ${JSON.stringify(raw)}`)
+  }
+  return num
 }
 
-async function runQuery(dir, kind, target, waitMs, options = {}) {
-  const queryId = makeId('q')
-  const lines = [
-    '---',
-    `query_id: ${JSON.stringify(queryId)}`,
-    `kind: ${JSON.stringify(kind)}`,
-    ...(target ? [`target: ${JSON.stringify(target)}`] : []),
-    ...(options.progressLimit === undefined ? [] : [`progress_limit: ${options.progressLimit}`]),
-    ...(options.progressWindowSec === undefined ? [] : [`progress_window_sec: ${options.progressWindowSec}`]),
-    '---',
-    '',
-  ]
-  await atomicWrite(dir, `query-${queryId}.md`, lines.join('\n'))
-  const raw = await waitForFile(dir, `answer-${queryId}.md`, waitMs)
-  if (raw === undefined) {
-    return {
-      ok: false,
-      timedOut: true,
-      queryId,
-      error: `No answer from dsh-task-inbox within ${waitMs} ms in ${dir}. Is DeepSeek Harness running with /inbox on ${dir}?`,
-    }
-  }
-  const { fields, body } = parseFrontmatter(raw)
-  let payload = null
-  try {
-    payload = body ? JSON.parse(body) : null
-  } catch {
-    payload = { raw: body }
-  }
-  const ok = fields.get('ok') === 'true'
-  const worstCaseMs = Number(fields.get('worst_case_ms') ?? '0')
-  const error = fields.get('error') || (payload && typeof payload === 'object' ? payload.error : undefined)
-  // The answer is fully read at this point, and a consumer that saw the whole
-  // file is the only one that knows it may be cleaned up. A failed archive must
-  // not discard an answer that was read successfully, so only a missing file is
-  // ignored; a real failure is still reported by the command.
-  if (options.archive) await archiveFile(dir, `answer-${queryId}.md`)
-  return {
-    ok,
-    timedOut: false,
-    queryId,
-    kind: fields.get('kind') ?? kind,
-    target: fields.get('target') ?? target ?? '',
-    worstCaseMs: Number.isFinite(worstCaseMs) ? worstCaseMs : 0,
-    payload,
-    ...(error ? { error } : {}),
-  }
+/**
+ * Test whether one string can name a task.
+ * @param {string} id - candidate task id.
+ * @returns {boolean} true when the worker would accept it.
+ */
+function isTaskId(id) {
+  return TASK_ID_PATTERN.test(id) && !id.endsWith('.tmp') && !id.endsWith('.running')
 }
 
+/**
+ * Read task instructions from stdin.
+ *
+ * A terminal means nobody piped anything in, and blocking on it would hang the
+ * command; only a non-terminal stdin is read.
+ * @returns {Promise<string>} the text, or an empty string.
+ */
 async function readStdin() {
   if (process.stdin.isTTY) return ''
   const chunks = []
@@ -640,112 +200,503 @@ async function readStdin() {
   return chunks.join('')
 }
 
-function parsePositiveNumber(raw, flagName) {
-  const num = Number(raw)
-  if (!Number.isFinite(num) || num <= 0) {
-    throw new Error(`${flagName} must be a positive number, got ${JSON.stringify(raw)}`)
-  }
-  return num
-}
-
-function parsePositiveInt(raw, flagName) {
-  const num = Number(raw)
-  if (!Number.isInteger(num) || num <= 0) {
-    throw new Error(`${flagName} must be a positive integer, got ${JSON.stringify(raw)}`)
-  }
-  return num
-}
-
-function parseNonNegativeInt(raw, flagName) {
-  const num = Number(raw)
-  if (!Number.isInteger(num) || num < 0) {
-    throw new Error(`${flagName} must be a whole number of 0 or more, got ${JSON.stringify(raw)}`)
-  }
-  return num
-}
-
-function formatStatusText(res) {
-  const p = res.payload ?? {}
-  const running = Array.isArray(p.running_ids) && p.running_ids.length > 0
-    ? p.running_ids.join(', ')
-    : (p.running ?? '(idle)')
-  const lines = [
-    `watching: true`,
-    `dir: ${p.dir ?? ''}`,
-    `running: ${running}`,
-    `queued: ${Array.isArray(p.queued) && p.queued.length > 0 ? p.queued.join(', ') : '(none)'}`,
-    `last: ${p.last ? `${p.last.id} (${p.last.status})` : '(none)'}`,
-    `worst_case_ms: ${res.worstCaseMs}`,
-  ]
-  return lines.join('\n')
+/**
+ * Test whether a command line asks for JSON output.
+ *
+ * Used before parsing, because a discovery or usage failure must still produce
+ * exactly one machine-readable document when `--json` was given.
+ * @param {readonly string[]} argv - arguments after the subcommand.
+ * @returns {boolean} whether `--json` appears.
+ */
+function wantsJson(argv) {
+  return argv.some(argument => argument === '--json' || argument.startsWith('--json='))
 }
 
 /**
- * Render one session query answer.
+ * Read the default discovery file path, in the order the plugin documents.
  *
- * The context block is printed only when the worker could read it, so the shape
- * says "no number" instead of inventing a zero for a conversation whose
- * occupancy no mounted service can answer.
- * @param {object} res - answer returned by {@link runQuery}.
- * @returns {string} printable text.
+ * The order has to match `defaultEndpointFile()` in `src/config.ts`: an
+ * operator exports one variable and both sides resolve the same file.
+ * @param {NodeJS.ProcessEnv} [env] - environment to read.
+ * @returns {string} the discovery file path.
  */
-function formatSessionText(res) {
-  const p = res.payload ?? {}
-  const lines = [
-    `session_id: ${p.session_id ?? res.target}`,
-    `status: ${p.status ?? 'unknown'}`,
-  ]
-  if (p.context_tokens !== undefined) lines.push(`context_tokens: ${p.context_tokens}`)
-  if (p.context_window !== undefined) lines.push(`context_window: ${p.context_window}`)
-  if (p.context_ratio !== undefined) lines.push(`context_ratio: ${p.context_ratio}`)
-  lines.push(`worst_case_ms: ${res.worstCaseMs}`)
-  return lines.join('\n')
+function defaultEndpointFile(env = process.env) {
+  const named = env.DSH_INBOX_ENDPOINT?.trim()
+  if (named !== undefined && named !== '') return named
+  const inbox = env.DSH_INBOX_DIR?.trim()
+  if (inbox !== undefined && inbox !== '') return join(inbox, ENDPOINT_FILE_NAME)
+  const home = env.DSH_HOME?.trim()
+  return join(home !== undefined && home !== '' ? home : join(homedir(), '.dsh'), 'inbox', ENDPOINT_FILE_NAME)
 }
 
-function formatTaskQueryText(res) {
-  const p = res.payload ?? {}
-  const lines = [
-    `task_id: ${res.target}`,
-    `state: ${p.state ?? 'unknown'}`,
-  ]
-  if (p.result) {
-    lines.push(`status: ${p.result.status}`)
-    lines.push(`session_id: ${p.result.session_id}`)
-    lines.push(`cwd: ${p.result.cwd}`)
-    lines.push(`duration_sec: ${p.result.duration_sec}`)
-    if (p.result.error) lines.push(`error: ${p.result.error}`)
-    lines.push(...formatContextLines(p.result))
-    if (p.result.compacted !== undefined) lines.push(`compacted: ${p.result.compacted}`)
+/**
+ * Resolve the discovery file for one invocation.
+ *
+ * `--endpoint` is the most specific spelling and wins over everything, then the
+ * environment variable, then `--dir`, and only then the defaults.
+ * @param {{endpoint?: string, dir?: string}} values - parsed command options.
+ * @param {NodeJS.ProcessEnv} [env] - environment to read.
+ * @returns {{path: string, source: string}} the file and how it was chosen.
+ */
+function resolveEndpointPath(values, env = process.env) {
+  const explicit = values.endpoint?.trim()
+  if (explicit !== undefined && explicit !== '') {
+    return { path: resolve(explicit), source: '--endpoint' }
   }
-  if (p.body) {
-    lines.push('', p.body)
+  const named = env.DSH_INBOX_ENDPOINT?.trim()
+  if (named !== undefined && named !== '') return { path: named, source: 'DSH_INBOX_ENDPOINT' }
+  const dir = values.dir?.trim()
+  if (dir !== undefined && dir !== '') {
+    return { path: join(dir, ENDPOINT_FILE_NAME), source: '--dir' }
   }
-  if (p.progress) {
-    lines.push('', ...formatProgressLines(p.progress))
+  return { path: defaultEndpointFile(env), source: 'default' }
+}
+
+/**
+ * Read and validate one discovery document.
+ * @param {string} path - discovery file path.
+ * @param {string} source - how the path was chosen, for the failure message.
+ * @returns {Promise<{path: string, url: string, token: string, pid?: number, startedAt?: string}>}
+ *   the connection facts.
+ * @throws {CliError} with exit code 2 when the file is missing, corrupt, or unusable.
+ */
+async function readEndpoint(path, source) {
+  let text
+  try {
+    text = await readFile(path, 'utf8')
+  } catch (error) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `cannot read the inbox discovery file ${path} (resolved from ${source}): ${describe(error)}.`
+        + ' Start the server with `/inbox on`, or export DSH_INBOX_ENDPOINT.',
+      { stage: 'unreachable' },
+    )
   }
-  return lines.join('\n')
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `${path} is not a JSON document; the inbox server may have been interrupted while writing it.`
+        + ' Delete it and run `/inbox on` again.',
+      { stage: 'unreachable' },
+    )
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `${path} must contain a JSON object with "url" and "token", got ${JSON.stringify(parsed)}.`,
+      { stage: 'unreachable' },
+    )
+  }
+  const url = typeof parsed.url === 'string' ? parsed.url.trim().replace(/\/+$/u, '') : ''
+  const token = typeof parsed.token === 'string' ? parsed.token.trim() : ''
+  if (url === '' || token === '' || !LOOPBACK_URL.test(url)) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `${path} does not name a usable loopback server: "url" must be http://127.0.0.1:<port>`
+        + ` and "token" must be a non-empty string. Run \`/inbox status\` and start the server again.`,
+      { stage: 'unreachable' },
+    )
+  }
+  return {
+    path,
+    url,
+    token,
+    ...(typeof parsed.pid === 'number' ? { pid: parsed.pid } : {}),
+    ...(typeof parsed.startedAt === 'string' ? { startedAt: parsed.startedAt } : {}),
+  }
+}
+
+/**
+ * Read the failure message out of one HTTP response.
+ * @param {{payload?: unknown, text?: string}} response - response to read.
+ * @param {string} fallback - message when the body carries none.
+ * @returns {string} the message to print.
+ */
+function failureMessage(response, fallback) {
+  const payload = response.payload
+  if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    if (typeof payload.error === 'string' && payload.error !== '') return payload.error
+    if (typeof payload.code === 'string' && payload.code !== '') {
+      return `${payload.code}${typeof payload.error === 'string' ? `: ${payload.error}` : ''}`
+    }
+  }
+  const text = typeof response.text === 'string' ? response.text.trim() : ''
+  if (text !== '') return text
+  return fallback
+}
+
+/** One authenticated client for one running inbox server. */
+class InboxClient {
+  /**
+   * @param {{path: string, url: string, token: string, pid?: number, startedAt?: string}} endpoint
+   *   connection facts read from the discovery file.
+   */
+  constructor(endpoint) {
+    this.endpoint = endpoint
+  }
+
+  /** @returns {string} the server base URL. */
+  get url() {
+    return this.endpoint.url
+  }
+
+  /**
+   * Send one request and decode its JSON body.
+   *
+   * A refused connection and a rejected token both mean "this client cannot
+   * talk to that worker" and exit 2; only a real HTTP answer is returned.
+   * @param {string} method - HTTP method.
+   * @param {string} path - path and query, starting with `/v1/`.
+   * @param {unknown} [body] - JSON body to send, when the method takes one.
+   * @param {{signal?: AbortSignal}} [options] - request cancellation.
+   * @returns {Promise<{status: number, ok: boolean, payload?: unknown, text: string}>} the answer.
+   * @throws {CliError} with exit code 2 when the server cannot be reached.
+   */
+  async request(method, path, body, options = {}) {
+    const target = new URL(path, this.url)
+    const headers = {
+      Authorization: `Bearer ${this.endpoint.token}`,
+      Accept: 'application/json',
+    }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    let response
+    try {
+      response = await fetch(target, {
+        method,
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `cannot reach the dsh-task-inbox server at ${this.url}: ${describe(error)}.`
+          + ` The discovery file ${this.endpoint.path} may be stale; check \`/inbox status\`.`,
+        { stage: 'unreachable' },
+      )
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `the inbox server at ${this.url} rejected this client's token (HTTP ${response.status}).`
+          + ` Re-read ${this.endpoint.path}, or start the server again.`,
+        { stage: 'unreachable' },
+      )
+    }
+    let text = ''
+    try {
+      text = await response.text()
+    } catch (error) {
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `the inbox server at ${this.url} closed the connection before answering: ${describe(error)}.`,
+        { stage: 'unreachable' },
+      )
+    }
+    let payload
+    if (text.trim() !== '') {
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        payload = undefined
+      }
+    }
+    return { status: response.status, ok: response.ok, payload, text }
+  }
+
+  /**
+   * Send one GET request.
+   * @param {string} path - path and query.
+   * @param {{signal?: AbortSignal}} [options] - cancellation.
+   * @returns {Promise<{status: number, ok: boolean, payload?: unknown, text: string}>} the answer.
+   */
+  async get(path, options) {
+    return await this.request('GET', path, undefined, options)
+  }
+
+  /**
+   * Send one JSON POST request.
+   * @param {string} path - path.
+   * @param {unknown} body - JSON body.
+   * @returns {Promise<{status: number, ok: boolean, payload?: unknown, text: string}>} the answer.
+   */
+  async post(path, body) {
+    return await this.request('POST', path, body)
+  }
+}
+
+/**
+ * Resolve the discovery file and build a client.
+ * @param {{endpoint?: string, dir?: string}} values - parsed command options.
+ * @returns {Promise<InboxClient>} the client.
+ * @throws {CliError} with exit code 2 when there is nothing to talk to.
+ */
+async function connect(values) {
+  const resolved = resolveEndpointPath(values)
+  const endpoint = await readEndpoint(resolved.path, resolved.source)
+  return new InboxClient(endpoint)
+}
+
+/**
+ * Open one task's Server-Sent Events stream.
+ * @param {InboxClient} client - server to talk to.
+ * @param {string} taskId - task to watch.
+ * @param {AbortSignal} signal - cancellation, including the checkpoint timer.
+ * @returns {Promise<Response>} the streaming response.
+ */
+async function openEventStream(client, taskId, signal) {
+  const target = new URL(`/v1/tasks/${encodeURIComponent(taskId)}/events`, client.url)
+  let response
+  try {
+    response = await fetch(target, {
+      headers: {
+        Authorization: `Bearer ${client.endpoint.token}`,
+        Accept: 'text/event-stream',
+      },
+      signal,
+    })
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `cannot reach the dsh-task-inbox server at ${client.url}: ${describe(error)}.`
+        + ` The discovery file ${client.endpoint.path} may be stale; check \`/inbox status\`.`,
+      { stage: 'unreachable' },
+    )
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `the inbox server at ${client.url} rejected this client's token (HTTP ${response.status}).`
+        + ` Re-read ${client.endpoint.path}, or start the server again.`,
+      { stage: 'unreachable' },
+    )
+  }
+  if (!response.ok) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `the worker refused the event stream for task ${taskId}:`
+        + ` ${failureMessage({ payload: undefined, text: await response.text() }, `HTTP ${response.status}`)}`,
+      { stage: 'unreachable' },
+    )
+  }
+  return response
+}
+
+/**
+ * Parse one SSE frame.
+ *
+ * Comments (`: ping`) and frames without `data` are heartbeat artefacts and are
+ * ignored. The event name is a fallback only: the server puts `type` inside the
+ * JSON body so a frame split across chunks still identifies itself.
+ * @param {string} frame - complete frame text.
+ * @returns {Record<string, unknown> | undefined} the decoded event, when it carries one.
+ */
+function parseSseFrame(frame) {
+  let eventName = ''
+  const data = []
+  for (const line of frame.split(/\r\n|\n|\r/u)) {
+    if (line === '' || line.startsWith(':')) continue
+    const colon = line.indexOf(':')
+    const field = colon === -1 ? line : line.slice(0, colon)
+    let value = colon === -1 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    if (field === 'event') eventName = value
+    else if (field === 'data') data.push(value)
+  }
+  if (data.length === 0) return undefined
+  let parsed
+  try {
+    parsed = JSON.parse(data.join('\n'))
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const type = typeof parsed.type === 'string' && parsed.type !== '' ? parsed.type : eventName
+  if (type === '') return undefined
+  return { ...parsed, type }
+}
+
+/**
+ * Find the next complete frame boundary in a chunk buffer.
+ * @param {string} buffer - decoded text received so far.
+ * @returns {{index: number, length: number} | undefined} the boundary, when one is present.
+ */
+function findFrameBoundary(buffer) {
+  const match = FRAME_BOUNDARY.exec(buffer)
+  return match === null ? undefined : { index: match.index, length: match[0].length }
+}
+
+/**
+ * Decode one SSE stream into event objects.
+ *
+ * Handles chunked frames (a frame may arrive in pieces), `\r\n`, `\r`, and `\n`
+ * line endings, and comment-only heartbeat frames.
+ * @param {Response} response - streaming response.
+ * @returns {AsyncGenerator<Record<string, unknown>>} the events, in arrival order.
+ */
+async function* readSseEvents(response) {
+  const body = response.body
+  if (body === null) return
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      for (;;) {
+        const boundary = findFrameBoundary(buffer)
+        if (boundary === undefined) break
+        const frame = buffer.slice(0, boundary.index)
+        buffer = buffer.slice(boundary.index + boundary.length)
+        const event = parseSseFrame(frame)
+        if (event !== undefined) yield event
+      }
+    }
+    buffer += decoder.decode()
+    for (;;) {
+      const boundary = findFrameBoundary(buffer)
+      if (boundary === undefined) break
+      const frame = buffer.slice(0, boundary.index)
+      buffer = buffer.slice(boundary.index + boundary.length)
+      const event = parseSseFrame(frame)
+      if (event !== undefined) yield event
+    }
+    const tail = parseSseFrame(buffer)
+    if (tail !== undefined) yield tail
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {
+      // The stream was already closed by the server or the abort.
+    }
+  }
+}
+
+/**
+ * Ask the worker how a task is doing after a checkpoint expired.
+ *
+ * The question is deliberately read-only and never cancels anything: the
+ * orchestrator decides what happens next. A task that finished inside the
+ * window is reported as a normal result, because making the caller wait another
+ * checkpoint for a result that already exists would be wasteful.
+ * @param {InboxClient} client - server to ask.
+ * @param {string} taskId - task to read.
+ * @param {number} checkpointSec - window that was just watched.
+ * @param {object | undefined} lastProgress - newest progress seen on the stream.
+ * @returns {Promise<object>} one wait outcome.
+ */
+async function checkpointOutcome(client, taskId, checkpointSec, lastProgress) {
+  const query = `/v1/tasks/${encodeURIComponent(taskId)}?limit=5&window_sec=${String(Math.ceil(checkpointSec))}`
+  let view
+  try {
+    const response = await client.get(query)
+    if (!response.ok) {
+      if (lastProgress !== undefined) return { kind: 'checkpoint', state: 'running', progress: lastProgress, checkpointSec }
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `the worker answered HTTP ${response.status} for ${taskId}: ${failureMessage(response, 'no reason given')}`,
+        { stage: 'unreachable' },
+      )
+    }
+    view = response.payload
+  } catch (error) {
+    if (error instanceof CliError) {
+      if (lastProgress === undefined) throw error
+      return { kind: 'checkpoint', state: 'running', progress: lastProgress, checkpointSec }
+    }
+    if (lastProgress === undefined) throw error
+    return { kind: 'checkpoint', state: 'running', progress: lastProgress, checkpointSec }
+  }
+  const payload = view !== null && typeof view === 'object' ? view : {}
+  const state = typeof payload.state === 'string' ? payload.state : 'unknown'
+  if (state === 'finished') return { kind: 'finished', result: payload.result }
+  if (state === 'unknown') return { kind: 'unknown', taskId }
+  return {
+    kind: 'checkpoint',
+    state,
+    progress: payload.progress ?? lastProgress,
+    checkpointSec,
+  }
+}
+
+/**
+ * Follow one task's event stream until it finishes, blocks, or the checkpoint expires.
+ *
+ * The checkpoint timer aborts the stream locally and then reads the task once;
+ * the task keeps running throughout. A stream that closes without any of those
+ * outcomes means the worker went away, which is reported as unreachable rather
+ * than as a silent hang.
+ * @param {InboxClient} client - server to watch.
+ * @param {string} taskId - task to watch.
+ * @param {number} checkpointSec - seconds to block before reporting progress.
+ * @returns {Promise<object>} the wait outcome.
+ */
+async function waitForTask(client, taskId, checkpointSec) {
+  const controller = new AbortController()
+  let checkpointFired = false
+  let lastProgress
+  const timer = setTimeout(() => {
+    checkpointFired = true
+    controller.abort()
+  }, Math.round(checkpointSec * 1000))
+  timer.unref?.()
+  try {
+    const response = await openEventStream(client, taskId, controller.signal)
+    for await (const event of readSseEvents(response)) {
+      if (event.type === 'progress') {
+        if (event.progress !== undefined) lastProgress = event.progress
+        continue
+      }
+      if (event.type === 'snapshot') {
+        if (event.progress !== undefined && event.progress !== null) lastProgress = event.progress
+        if (event.state === 'unknown') return { kind: 'unknown', taskId }
+        if (event.state === 'finished') return { kind: 'finished', result: event.result }
+        if (event.pendingApproval !== undefined) return { kind: 'approval', approval: event.pendingApproval }
+        if (event.pendingQuestion !== undefined) return { kind: 'question', question: event.pendingQuestion }
+        continue
+      }
+      if (event.type === 'approval_required') return { kind: 'approval', approval: event.approval }
+      if (event.type === 'question_required') return { kind: 'question', question: event.question }
+      if (event.type === 'finished') return { kind: 'finished', result: event.result }
+    }
+    if (checkpointFired) return await checkpointOutcome(client, taskId, checkpointSec, lastProgress)
+    return { kind: 'disconnected', taskId }
+  } catch (error) {
+    if (checkpointFired || (error instanceof Error && error.name === 'AbortError')) {
+      return await checkpointOutcome(client, taskId, checkpointSec, lastProgress)
+    }
+    // A stream the worker tore down (or a socket the OS reset) is a lost
+    // connection, not a task outcome: report it as one so the caller can wait
+    // again instead of reading a bogus result.
+    if (error instanceof CliError) throw error
+    return { kind: 'disconnected', taskId, error: describe(error) }
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
 }
 
 /**
  * Render the context block of a result or a progress snapshot.
  *
- * One spelling for every surface — the result file, the `task` answer, the
- * checkpoint report, and the approval request all print the same three lines —
- * so an orchestrator that reads one already knows how to read the rest. The
- * plugin's protocol fields are snake_case and this CLI's flattened result is
- * camelCase, so the printer accepts either spelling rather than making a caller
- * translate.
+ * One spelling for every surface — the result, the `task` answer, the
+ * checkpoint report, and the request reports all print the same three lines —
+ * so an orchestrator that reads one already knows how to read the rest.
  * @param {object} source - result or progress object.
  * @returns {string[]} the lines that have a value.
  */
 function formatContextLines(source) {
-  const tokens = source.context_tokens ?? source.contextTokens
-  const window = source.context_window ?? source.contextWindow
-  const ratio = source.context_ratio ?? source.contextRatio
   const lines = []
-  if (tokens !== undefined) lines.push(`context_tokens: ${tokens}`)
-  if (window !== undefined) lines.push(`context_window: ${window}`)
-  if (ratio !== undefined) lines.push(`context_ratio: ${ratio}`)
+  if (source.context_tokens !== undefined) lines.push(`context_tokens: ${source.context_tokens}`)
+  if (source.context_window !== undefined) lines.push(`context_window: ${source.context_window}`)
+  if (source.context_ratio !== undefined) lines.push(`context_ratio: ${source.context_ratio}`)
   return lines
 }
 
@@ -759,41 +710,12 @@ function numberValue(value) {
 }
 
 /**
- * Read an optional numeric frontmatter field.
- *
- * An absent field and an empty one mean the same thing here — no measurement —
- * so neither is read as `0`, which would claim a conversation is empty.
- * @param {Map<string, string>} fields - parsed frontmatter.
- * @param {string} key - field name.
- * @returns {number | undefined} the number, or undefined.
- */
-function readNumberField(fields, key) {
-  const raw = fields.get(key)
-  if (raw === undefined || raw.trim() === '') return undefined
-  return numberValue(Number(raw))
-}
-
-/**
- * Compute how full a context window is, when both figures are known.
- * @param {number | undefined} tokens - next-request estimate.
- * @param {number | undefined} window - context-window capacity.
- * @returns {number | undefined} a three-decimal fraction, or undefined.
- */
-function contextRatio(tokens, window) {
-  if (tokens === undefined || window === undefined || window <= 0) return undefined
-  return Math.round((tokens / window) * 1000) / 1000
-}
-
-/**
  * Render the stream telemetry of a running turn.
  *
  * One line answers "is it still generating, and how much": the phase names what
  * the model call is doing, `last_chunk` says whether tokens are still arriving,
- * and the token counts show whether reasoning is running away. An older plugin
- * reports no `phase` at all and simply gets no line; a snapshot that carries
- * `phase` but no chunk timestamp prints `none`, which is the honest reading of
- * "no streamed chunk has been observed".
- * @param {object} progress - progress snapshot from the plugin.
+ * and the token counts show whether reasoning is running away.
+ * @param {object} progress - progress snapshot from the worker.
  * @returns {string[]} one line when a phase is reported, otherwise none.
  */
 function formatStreamLines(progress) {
@@ -809,20 +731,6 @@ function formatStreamLines(progress) {
   const outputTokens = numberValue(progress.turn_output_tokens)
   if (outputTokens !== undefined) parts.push(`output_tokens: ${outputTokens}`)
   return [parts.join(', ')]
-}
-
-/**
- * Render the recent-tool trail of a running turn.
- *
- * Present only when the plugin reported calls: an older plugin omits the field
- * and gets no line rather than an empty one.
- * @param {object} progress - progress snapshot from the plugin.
- * @returns {string[]} one line when there is a chain to print, otherwise none.
- */
-function formatRecentToolsLines(progress) {
-  if (!Array.isArray(progress.recent_tools) || progress.recent_tools.length === 0) return []
-  const chain = formatToolTrail(progress.recent_tools)
-  return chain === '' ? [] : [`recent_tools: ${chain}`]
 }
 
 /**
@@ -843,8 +751,7 @@ function formatToolLabel(tool) {
  *
  * `read(a.py) -> edit(a.py) -> pwsh(python -m unittest) x3` is the shape an
  * orchestrator needs: distinct steps read as progress, while the same label
- * repeated reads as a retry loop worth cancelling. A malformed entry is dropped
- * so one bad field cannot hide the rest of the trail.
+ * repeated reads as a retry loop worth cancelling.
  * @param {readonly unknown[]} tools - `recent_tools` from a progress snapshot.
  * @returns {string} the chain, or an empty string when nothing is renderable.
  */
@@ -854,11 +761,8 @@ function formatToolTrail(tools) {
     const label = formatToolLabel(tool)
     if (label === '') continue
     const previous = runs[runs.length - 1]
-    if (previous !== undefined && previous.label === label) {
-      previous.count += 1
-    } else {
-      runs.push({ label, count: 1 })
-    }
+    if (previous !== undefined && previous.label === label) previous.count += 1
+    else runs.push({ label, count: 1 })
   }
   return runs.map(run => (run.count > 1 ? `${run.label} x${run.count}` : run.label)).join(' -> ')
 }
@@ -866,9 +770,9 @@ function formatToolTrail(tools) {
 /**
  * Render one progress block as the lines every command prints.
  *
- * Shared by `task`, checkpoint reports, and approval requests so the same facts
+ * Shared by `task`, checkpoint reports, and request reports so the same facts
  * read the same way wherever an orchestrator meets them.
- * @param {object} progress - progress snapshot from the plugin.
+ * @param {object} progress - progress snapshot from the worker.
  * @returns {string[]} printable lines, starting with the `progress:` summary.
  */
 function formatProgressLines(progress) {
@@ -877,14 +781,24 @@ function formatProgressLines(progress) {
     `session_id: ${progress.session_id ?? '(not created yet)'}`,
     `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
     ...formatStreamLines(progress),
-    ...formatRecentToolsLines(progress),
+  ]
+  if (Array.isArray(progress.recent_tools) && progress.recent_tools.length > 0) {
+    const chain = formatToolTrail(progress.recent_tools)
+    if (chain !== '') lines.push(`recent_tools: ${chain}`)
+  }
+  lines.push(
     `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
     `omitted_entries: ${progress.omitted_entries}`,
     ...formatContextLines(progress),
-  ]
+  )
   if (progress.pending_approval) {
     const pending = progress.pending_approval
     lines.push(`pending_approval: ${pending.approval_id} (${pending.tool_name}${pending.reason ? `: ${pending.reason}` : ''})`)
+  }
+  if (progress.pending_question) {
+    const pending = progress.pending_question
+    lines.push(`pending_question: ${pending.question_id}`
+      + ` (${pending.question_count} question(s): ${pending.first_question})`)
   }
   const recent = Array.isArray(progress.recent) ? progress.recent : []
   if (recent.length === 0) {
@@ -896,283 +810,112 @@ function formatProgressLines(progress) {
   return lines
 }
 
-function formatResultText(parsed) {
-  const lines = [
-    `task_id: ${parsed.taskId}`,
-    `status: ${parsed.status}`,
-    `session_id: ${parsed.sessionId}`,
-    `cwd: ${parsed.cwd}`,
-    `duration_sec: ${parsed.durationSec}`,
-    ...(parsed.error ? [`error: ${parsed.error}`] : []),
-    ...formatContextLines(parsed),
-    ...(parsed.compacted === undefined ? [] : [`compacted: ${parsed.compacted}`]),
+/**
+ * Render one finished result as the lines `dispatch` and `wait` print.
+ * @param {object} result - finished result from the worker.
+ * @param {string} fallbackTaskId - task id to print when the result omits it.
+ * @returns {string} printable text.
+ */
+function formatResultText(result, fallbackTaskId) {
+  return [
+    `task_id: ${result.taskId ?? result.task_id ?? fallbackTaskId}`,
+    `status: ${result.status ?? 'error'}`,
+    `session_id: ${result.session_id ?? ''}`,
+    `cwd: ${result.cwd ?? ''}`,
+    `duration_sec: ${result.duration_sec ?? 0}`,
+    ...(result.error ? [`error: ${result.error}`] : []),
+    ...formatContextLines(result),
+    ...(result.compacted === undefined ? [] : [`compacted: ${result.compacted}`]),
     '',
-    parsed.body,
-  ]
+    result.body ?? '',
+  ].join('\n')
+}
+
+/**
+ * Render the status document a `status` command reads.
+ * @param {object} payload - `GET /v1/status` body.
+ * @param {string} fallbackEndpoint - discovery file to print when the body omits it.
+ * @returns {string} printable text.
+ */
+function formatStatusText(payload, fallbackEndpoint) {
+  const runningIds = Array.isArray(payload.runningIds) ? payload.runningIds : []
+  const queuedIds = Array.isArray(payload.queuedIds) ? payload.queuedIds : []
+  const stats = payload.stats !== null && typeof payload.stats === 'object' ? payload.stats : {}
+  const running = runningIds.length > 0 ? runningIds.join(', ') : (payload.running ?? '(idle)')
+  return [
+    'watching: true',
+    `endpoint: ${payload.endpointFile || fallbackEndpoint}`,
+    `url: ${payload.url ?? ''}`,
+    `pid: ${payload.pid ?? ''}`,
+    `started_at: ${payload.startedAt ?? ''}`,
+    `running: ${running}`,
+    `queued: ${queuedIds.length > 0 ? queuedIds.join(', ') : '(none)'}`,
+    `last: ${payload.last ? `${payload.last.id} (${payload.last.status})` : '(none)'}`,
+    `stats: ${stats.submitted ?? 0} submitted, ${stats.finished ?? 0} finished,`
+      + ` ${stats.cancelled ?? 0} cancelled`,
+  ].join('\n')
+}
+
+/**
+ * Render one session view.
+ * @param {object} view - `GET /v1/sessions/:id` body.
+ * @param {string} fallbackId - id to print when the body omits it.
+ * @returns {string} printable text.
+ */
+function formatSessionText(view, fallbackId) {
+  return [
+    `session_id: ${view.session_id ?? fallbackId}`,
+    `state: ${view.state ?? 'unknown'}`,
+    ...formatContextLines(view),
+  ].join('\n')
+}
+
+/**
+ * Render the live-session listing.
+ * @param {readonly object[]} sessions - one summary per live conversation.
+ * @returns {string} printable text.
+ */
+function formatSessionsText(sessions) {
+  if (sessions.length === 0) return 'sessions: (none)'
+  const lines = [`sessions: ${sessions.length}`]
+  for (const session of sessions) {
+    lines.push(
+      '',
+      `session_id: ${session.session_id ?? '(unknown)'}`,
+      `state: ${session.state ?? 'unknown'}`,
+      ...(session.cwd === undefined ? [] : [`cwd: ${session.cwd}`]),
+      ...formatContextLines(session),
+    )
+  }
   return lines.join('\n')
 }
 
 /**
- * Read the checkpoint length out of the parsed options.
- *
- * `--wait-sec` is the pre-checkpoint spelling of the same option, kept so an
- * existing command line keeps working; accepting both at once would make the
- * effective value depend on argument order, so it is refused instead.
- * @param {Record<string, string | undefined>} values - parsed command options.
- * @returns {number} checkpoint length in seconds.
+ * Render the answer of one `task` query.
+ * @param {string} taskId - task the query named.
+ * @param {object} view - `GET /v1/tasks/:id` body.
+ * @returns {string} printable text.
  */
-function parseCheckpointSec(values) {
-  const primary = values.checkpoint
-  const alias = values['wait-sec']
-  if (primary !== undefined && alias !== undefined) {
-    throw new Error('--checkpoint and --wait-sec are the same option; pass only one of them')
+function formatTaskQueryText(taskId, view) {
+  const lines = [`task_id: ${taskId}`, `state: ${view.state ?? 'unknown'}`]
+  const result = view.result
+  if (result !== undefined && result !== null) {
+    lines.push(
+      `status: ${result.status ?? 'error'}`,
+      `session_id: ${result.session_id ?? ''}`,
+      `cwd: ${result.cwd ?? ''}`,
+      `duration_sec: ${result.duration_sec ?? 0}`,
+      ...(result.error ? [`error: ${result.error}`] : []),
+      ...formatContextLines(result),
+      ...(result.compacted === undefined ? [] : [`compacted: ${result.compacted}`]),
+      ...(typeof result.body === 'string' && result.body !== '' ? ['', result.body] : []),
+    )
+    return lines.join('\n')
   }
-  if (primary !== undefined) return parsePositiveNumber(primary, '--checkpoint')
-  if (alias !== undefined) return parsePositiveNumber(alias, '--wait-sec')
-  return DEFAULT_CHECKPOINT_SEC
-}
-
-/**
- * Read a result file into the shape the commands print.
- * @param {string} raw - complete result file contents.
- * @param {{taskId: string, cwd: string}} fallback - values for a field the file omits.
- * @returns {object} the printed result.
- */
-function parseResultFile(raw, fallback) {
-  const { fields, body } = parseFrontmatter(raw)
-  const contextTokens = readNumberField(fields, 'context_tokens')
-  const contextWindow = readNumberField(fields, 'context_window')
-  const storedRatio = readNumberField(fields, 'context_ratio')
-  const ratio = storedRatio ?? contextRatio(contextTokens, contextWindow)
-  const compacted = fields.get('compacted')
-  return {
-    taskId: fields.get('task_id') ?? fallback.taskId,
-    status: fields.get('status') ?? 'error',
-    sessionId: fields.get('session_id') ?? '',
-    cwd: fields.get('cwd') ?? fallback.cwd,
-    durationSec: Number(fields.get('duration_sec') ?? '0'),
-    ...(fields.get('error') ? { error: fields.get('error') } : {}),
-    ...(contextTokens === undefined ? {} : { contextTokens }),
-    ...(contextWindow === undefined ? {} : { contextWindow }),
-    ...(ratio === undefined ? {} : { contextRatio: ratio }),
-    ...(compacted === 'true' ? { compacted: true } : compacted === 'false' ? { compacted: false } : {}),
-    body,
+  if (view.progress !== undefined && view.progress !== null) {
+    lines.push('', ...formatProgressLines(view.progress))
   }
-}
-
-/**
- * Read a finished task out of a `task` query answer.
- *
- * Used when the result file cannot be read back — it was archived, or the
- * worker published it between this CLI's deadline and its query — because the
- * answer already carries the same fields and body.
- * @param {object} check - answer returned by {@link runQuery}.
- * @param {string} taskId - task the answer reports on.
- * @param {string} fallbackCwd - directory when the answer carries none.
- * @returns {object} the printed result.
- */
-function resultFromQuery(check, taskId, fallbackCwd) {
-  const payload = check.payload ?? {}
-  const result = payload.result ?? {}
-  const contextTokens = numberValue(result.context_tokens)
-  const contextWindow = numberValue(result.context_window)
-  const ratio = numberValue(result.context_ratio) ?? contextRatio(contextTokens, contextWindow)
-  return {
-    taskId,
-    status: result.status ?? 'error',
-    sessionId: result.session_id ?? '',
-    cwd: result.cwd ?? fallbackCwd,
-    durationSec: Number(result.duration_sec ?? 0),
-    ...(result.error ? { error: result.error } : {}),
-    ...(contextTokens === undefined ? {} : { contextTokens }),
-    ...(contextWindow === undefined ? {} : { contextWindow }),
-    ...(ratio === undefined ? {} : { contextRatio: ratio }),
-    ...(typeof result.compacted === 'boolean' ? { compacted: result.compacted } : {}),
-    body: payload.body ?? '',
-  }
-}
-
-/**
- * Print one task result and archive it when asked.
- * @param {string} dir - inbox directory.
- * @param {string} taskId - task the result answers.
- * @param {object} parsed - result to print.
- * @param {boolean} archive - move the result file into `<dir>/archive/` once read.
- * @param {boolean} json - emit JSON instead of text.
- * @returns {Promise<number>} exit code: 0 for `done`, 1 for `error`.
- */
-async function emitResult(dir, taskId, parsed, archive, json) {
-  if (json) {
-    console.log(JSON.stringify(parsed, null, 2))
-  } else {
-    console.log(formatResultText(parsed))
-  }
-  // The result has been printed in full, so this consumer is the side that
-  // knows it may be cleaned up. A result that only came from the query answer
-  // has no file any more; archiving an absent file is a no-op.
-  if (archive) await archiveFile(dir, `result-${taskId}.md`)
-  return parsed.status === 'done' ? 0 : 1
-}
-
-/**
- * Wait one checkpoint for a result, then ask the worker how the task is doing.
- *
- * The wait is deliberately not a deadline for the task: when it expires the
- * task keeps running and this function returns the newest progress instead of
- * cancelling anything. The caller decides what to do with it.
- * @param {string} dir - inbox directory.
- * @param {string} taskId - task to wait for.
- * @param {number} checkpointSec - how long to block before asking for progress.
- * @param {number} probeMs - answer wait budget for the query.
- * @param {boolean} archive - move the answer into `<dir>/archive/` once read.
- * @returns {Promise<object>} one of `result`, `finished`, `checkpoint`,
- *   `approval`, `question`, `error`.
- */
-async function awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive) {
-  const wait = await waitForTaskEvent(dir, taskId, Math.round(checkpointSec * 1000))
-  if (wait !== undefined && wait.kind === 'result') return { kind: 'result', raw: wait.raw }
-  // A pending permission ends the wait immediately: the task cannot finish
-  // until it is answered, and making the orchestrator sit out a checkpoint to
-  // learn that would waste the whole point of the channel.
-  if (wait !== undefined && wait.kind === 'approval') {
-    return { kind: 'approval', approval: wait.approval, approvalId: wait.approvalId, raw: wait.raw }
-  }
-  // A pending question is the same kind of block: `ask_user_question`, a plan
-  // review, or an approval intent is waiting for a decision only the
-  // orchestrator can make.
-  if (wait !== undefined && wait.kind === 'question') {
-    return { kind: 'question', question: wait.question, questionId: wait.questionId, raw: wait.raw }
-  }
-
-  // The checkpoint expired: the task is still going. One `task` query answers
-  // what happened in the window we just waited through, and costs no model turn.
-  const check = await runQuery(dir, 'task', taskId, probeMs, {
-    archive,
-    progressLimit: 10,
-    progressWindowSec: Math.ceil(checkpointSec),
-  })
-  const state = check.ok && check.payload ? check.payload.state : 'unreachable'
-
-  if (check.ok && state === 'finished') {
-    // Finished inside the race between the wait deadline and this query: the
-    // result file may not be written yet (or was already archived), so fall back
-    // to the fields and body the answer itself carries.
-    const late = await tryReadFile(join(dir, `result-${taskId}.md`))
-    return { kind: 'finished', check, raw: late }
-  }
-  if (check.ok && (state === 'running' || state === 'queued')) {
-    return { kind: 'checkpoint', check }
-  }
-  return {
-    kind: 'error',
-    check,
-    state,
-    error: check.ok
-      ? `dsh-task-inbox reports state ${JSON.stringify(state)} for task ${taskId} in ${dir};`
-        + ' its result was never published, so the dispatch may have been lost.'
-      : check.error ?? `No answer from dsh-task-inbox for task ${taskId} in ${dir}.`,
-  }
-}
-
-/**
- * Print a checkpoint report and return its exit code.
- *
- * The task was not touched. Everything here exists so the orchestrator can
- * judge the progress itself: elapsed time, time since the last sign of life,
- * how many tools ran, and the recent assistant text.
- * @param {object} check - answer returned by {@link runQuery}.
- * @param {{dir: string, taskId: string, checkpointSec: number, json: boolean}} context - command context.
- * @returns {number} always 3, the checkpoint exit code.
- */
-function reportCheckpoint(check, context) {
-  const { dir, taskId, checkpointSec, json } = context
-  const payload = check.payload ?? {}
-  const state = payload.state ?? 'unknown'
-  if (json) {
-    console.log(JSON.stringify({
-      ok: false,
-      checkpoint: true,
-      stage: 'checkpoint',
-      taskId,
-      dir,
-      checkpointSec,
-      state,
-      progress: payload.progress ?? null,
-      queryId: check.queryId,
-      target: check.target,
-      worstCaseMs: check.worstCaseMs,
-    }, null, 2))
-    return 3
-  }
-  console.log([
-    `checkpoint: waited ${checkpointSec}s for result-${taskId}.md; the task is still ${state}.`,
-    'It was NOT interrupted. This report is the progress of the window just watched.',
-    '',
-    formatTaskQueryText(check),
-    '',
-    'next:',
-    `  dsh-inbox.mjs wait ${taskId} --checkpoint ${checkpointSec}    # keep waiting, task untouched`,
-    `  dsh-inbox.mjs cancel ${taskId} --reason "..."                 # stop it if this progress is wrong`,
-  ].join('\n'))
-  return 3
-}
-
-/**
- * Print one pending approval and return its exit code.
- *
- * The request already carries the running task's progress, so this report needs
- * no extra query: the orchestrator sees what the turn was doing, which tool is
- * asking, and the arguments that triggered the question. The next commands are
- * printed verbatim so a human or a model can act without looking up the CLI.
- * @param {object} outcome - the approval wait outcome.
- * @param {object} context - command context.
- * @returns {number} always 4, the approval exit code.
- */
-function reportApproval(outcome, context) {
-  const { taskId, checkpointSec, json } = context
-  const approval = outcome.approval
-  const approvalId = approval.approvalId || outcome.approvalId
-  const progress = approval.progress ?? null
-  if (json) {
-    console.log(JSON.stringify({
-      ok: false,
-      approvalRequired: true,
-      stage: 'approval',
-      taskId: approval.taskId || taskId,
-      approvalId,
-      approval,
-      progress,
-    }, null, 2))
-    return 4
-  }
-  const lines = [
-    `approval required: ${approvalId}`,
-    `task_id: ${approval.taskId || taskId}`,
-    `session_id: ${approval.sessionId || '(unknown)'}`,
-    `tool_name: ${approval.toolName || '(unknown)'}`,
-  ]
-  if (approval.callId) lines.push(`call_id: ${approval.callId}`)
-  if (approval.reason) lines.push(`reason: ${approval.reason}`)
-  if (approval.displayReason && approval.displayReason !== approval.reason) {
-    lines.push(`display_reason: ${approval.displayReason}`)
-  }
-  if (approval.toolArguments !== undefined) {
-    lines.push('tool_arguments:', approval.toolArguments)
-  }
-  if (progress) {
-    lines.push('', ...formatProgressLines(progress))
-  } else {
-    lines.push('', 'progress: (not reported)')
-  }
-  lines.push(
-    '',
-    'next:',
-    `  dsh-inbox.mjs approve ${approvalId} --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs reject ${approvalId} --wait --checkpoint ${checkpointSec} --reason "..."`,
-    `  dsh-inbox.mjs cancel ${approval.taskId || taskId} --reason "..."`,
-  )
-  console.log(lines.join('\n'))
-  return 4
+  return lines.join('\n')
 }
 
 /**
@@ -1219,20 +962,141 @@ function formatQuestionItem(question) {
 }
 
 /**
- * Print one pending question and return its exit code.
+ * Print a finished result and return its exit code.
+ * @param {object | undefined} result - finished result from the worker.
+ * @param {{taskId: string, json: boolean, fallbackCwd?: string}} context - command context.
+ * @returns {number} 0 for `done`, 1 for `error`.
+ */
+function emitResult(result, context) {
+  if (result === undefined || result === null) {
+    return reportUnreachable(
+      `the worker reported task ${context.taskId} as finished but sent no result`,
+      context,
+    )
+  }
+  const status = typeof result.status === 'string' ? result.status : 'error'
+  if (context.json) {
+    console.log(JSON.stringify({
+      ok: status === 'done',
+      stage: status === 'done' ? 'done' : 'error',
+      taskId: result.taskId ?? context.taskId,
+      ...result,
+    }, null, 2))
+  } else {
+    console.log(formatResultText(result, context.taskId))
+  }
+  return status === 'done' ? EXIT_OK : EXIT_TASK_ERROR
+}
+
+/**
+ * Print a checkpoint report and return its exit code.
+ *
+ * The task was not touched. Everything here exists so the orchestrator can
+ * judge the progress itself: elapsed time, time since the last sign of life,
+ * what the model call is doing, how many tools ran, and recent assistant text.
+ * @param {object} outcome - the wait outcome carrying the progress.
+ * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
+ * @returns {number} always 3, the checkpoint exit code.
+ */
+function reportCheckpoint(outcome, context) {
+  const { taskId, checkpointSec, json } = context
+  const state = outcome.state ?? 'unknown'
+  if (json) {
+    console.log(JSON.stringify({
+      ok: false,
+      checkpoint: true,
+      stage: 'checkpoint',
+      taskId,
+      checkpointSec,
+      state,
+      progress: outcome.progress ?? null,
+    }, null, 2))
+    return EXIT_CHECKPOINT
+  }
+  const lines = [
+    `checkpoint: waited ${checkpointSec}s for task ${taskId}; the task is still ${state}.`,
+    'It was NOT interrupted. This report is the progress of the window just watched.',
+    '',
+    `task_id: ${taskId}`,
+    `state: ${state}`,
+  ]
+  if (outcome.progress !== undefined && outcome.progress !== null) {
+    lines.push('', ...formatProgressLines(outcome.progress))
+  } else {
+    lines.push('', 'progress: (not reported)')
+  }
+  lines.push(
+    '',
+    'next:',
+    `  dsh-inbox.mjs wait ${taskId} --checkpoint ${checkpointSec}    # keep waiting, task untouched`,
+    `  dsh-inbox.mjs cancel ${taskId} --reason "..."                 # stop it if this progress is wrong`,
+  )
+  console.log(lines.join('\n'))
+  return EXIT_CHECKPOINT
+}
+
+/**
+ * Print one pending approval and return its exit code.
  *
  * The request already carries the running task's progress, so this report needs
- * no extra query: the orchestrator sees what the turn was doing and the whole
- * batch it must answer. The next commands are printed verbatim so a human or a
- * model can act without looking up the CLI.
- * @param {object} outcome - the question wait outcome.
- * @param {object} context - command context.
+ * no extra query: the orchestrator sees what the turn was doing, which tool is
+ * asking, and the arguments that triggered the question.
+ * @param {object} approval - pending approval payload.
+ * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
+ * @returns {number} always 4, the approval exit code.
+ */
+function reportApproval(approval, context) {
+  const { taskId, checkpointSec, json } = context
+  const approvalId = typeof approval.approvalId === 'string' ? approval.approvalId : ''
+  const owningTask = typeof approval.taskId === 'string' && approval.taskId !== '' ? approval.taskId : taskId
+  const progress = approval.progress ?? null
+  if (json) {
+    console.log(JSON.stringify({
+      ok: false,
+      approvalRequired: true,
+      stage: 'approval',
+      taskId: owningTask,
+      approvalId,
+      approval,
+      progress,
+    }, null, 2))
+    return EXIT_APPROVAL
+  }
+  const lines = [
+    `approval required: ${approvalId}`,
+    `task_id: ${owningTask}`,
+    `session_id: ${approval.sessionId || '(unknown)'}`,
+    `tool_name: ${approval.toolName || '(unknown)'}`,
+  ]
+  if (approval.callId) lines.push(`call_id: ${approval.callId}`)
+  if (approval.reason) lines.push(`reason: ${approval.reason}`)
+  if (approval.displayReason && approval.displayReason !== approval.reason) {
+    lines.push(`display_reason: ${approval.displayReason}`)
+  }
+  if (approval.toolArguments !== undefined) lines.push('tool_arguments:', approval.toolArguments)
+  if (progress) lines.push('', ...formatProgressLines(progress))
+  else lines.push('', 'progress: (not reported)')
+  lines.push(
+    '',
+    'next:',
+    `  dsh-inbox.mjs approve ${approvalId} --wait --checkpoint ${checkpointSec}`,
+    `  dsh-inbox.mjs reject ${approvalId} --wait --checkpoint ${checkpointSec} --reason "..."`,
+    `  dsh-inbox.mjs cancel ${owningTask} --reason "..."`,
+  )
+  console.log(lines.join('\n'))
+  return EXIT_APPROVAL
+}
+
+/**
+ * Print one pending question and return its exit code.
+ * @param {object} question - pending question payload.
+ * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
  * @returns {number} always 5, the question exit code.
  */
-function reportQuestion(outcome, context) {
+function reportQuestion(question, context) {
   const { taskId, checkpointSec, json } = context
-  const question = outcome.question
-  const questionId = question.questionId || outcome.questionId
+  const questionId = typeof question.questionId === 'string' ? question.questionId : ''
+  const owningTask = typeof question.taskId === 'string' && question.taskId !== '' ? question.taskId : taskId
   const progress = question.progress ?? null
   const questions = Array.isArray(question.questions) ? question.questions : []
   if (json) {
@@ -1240,35 +1104,31 @@ function reportQuestion(outcome, context) {
       ok: false,
       questionRequired: true,
       stage: 'question',
-      taskId: question.taskId || taskId,
+      taskId: owningTask,
       questionId,
       timed: question.timed === true,
       question,
       questions,
       progress,
     }, null, 2))
-    return 5
+    return EXIT_QUESTION
   }
   const lines = [
     `question required: ${questionId}`,
-    `task_id: ${question.taskId || taskId}`,
+    `task_id: ${owningTask}`,
     `session_id: ${question.sessionId || '(unknown)'}`,
     `timed: ${question.timed === true}`,
     `question_count: ${questions.length}`,
   ]
   if (question.callId) lines.push(`call_id: ${question.callId}`)
-  if (question.intent) lines.push(`intent: ${question.intent}`)
   lines.push('questions:')
   if (questions.length === 0) {
     lines.push('  (the request carried no readable questions)')
   } else {
     for (const item of questions) lines.push(...formatQuestionItem(item))
   }
-  if (progress) {
-    lines.push('', ...formatProgressLines(progress))
-  } else {
-    lines.push('', 'progress: (not reported)')
-  }
+  if (progress) lines.push('', ...formatProgressLines(progress))
+  else lines.push('', 'progress: (not reported)')
   lines.push(
     '',
     'next:',
@@ -1276,116 +1136,127 @@ function reportQuestion(outcome, context) {
     `  dsh-inbox.mjs answer ${questionId} --answers-file answers.json --wait --checkpoint ${checkpointSec}`,
     `  dsh-inbox.mjs answer ${questionId} --skip --wait --checkpoint ${checkpointSec}`,
     `  dsh-inbox.mjs answer ${questionId} --cancel --reason "..." --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs cancel ${question.taskId || taskId} --reason "..."`,
+    `  dsh-inbox.mjs cancel ${owningTask} --reason "..."`,
   )
   console.log(lines.join('\n'))
-  return 5
+  return EXIT_QUESTION
 }
 
 /**
- * Print the outcome of one checkpoint wait.
- * @param {object} outcome - value returned by {@link awaitTaskOutcome}.
- * @param {object} context - command context.
- * @param {string} context.dir - inbox directory.
- * @param {string} context.taskId - task the wait named.
- * @param {number} context.checkpointSec - checkpoint length in seconds.
- * @param {string} context.fallbackCwd - directory to print when a result omits it.
- * @param {boolean} context.archive - move read files into `<dir>/archive/`.
- * @param {boolean} context.json - emit JSON instead of text.
- * @returns {Promise<number>} exit code: 0 done, 1 error, 2 query failed,
- *   3 checkpoint, 4 approval, 5 question.
+ * Report that the worker cannot be talked to, or has no such task.
+ * @param {string} message - what happened.
+ * @param {{json: boolean, taskId?: string}} [context] - command context.
+ * @returns {number} always 2.
  */
-async function reportAwaitOutcome(outcome, context) {
-  const { dir, taskId, fallbackCwd, archive, json } = context
-  if (outcome.kind === 'result') {
-    return emitResult(dir, taskId, parseResultFile(outcome.raw, { taskId, cwd: fallbackCwd }), archive, json)
-  }
-  if (outcome.kind === 'finished') {
-    const parsed = outcome.raw === undefined
-      ? resultFromQuery(outcome.check, taskId, fallbackCwd)
-      : parseResultFile(outcome.raw, { taskId, cwd: fallbackCwd })
-    return emitResult(dir, taskId, parsed, archive, json)
-  }
-  if (outcome.kind === 'approval') {
-    return reportApproval(outcome, { taskId, checkpointSec: context.checkpointSec, json })
-  }
-  if (outcome.kind === 'question') {
-    return reportQuestion(outcome, { taskId, checkpointSec: context.checkpointSec, json })
-  }
-  if (outcome.kind === 'checkpoint') {
-    return reportCheckpoint(outcome.check, {
-      dir,
-      taskId,
-      checkpointSec: context.checkpointSec,
-      json,
-    })
-  }
-  if (json) {
+function reportUnreachable(message, context = { json: false }) {
+  if (context.json) {
     console.log(JSON.stringify({
       ok: false,
-      checkpoint: true,
-      stage: 'checkpoint',
-      taskId,
-      dir,
-      checkpointSec: context.checkpointSec,
-      state: outcome.state,
-      error: outcome.error,
+      stage: 'unreachable',
+      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
+      error: message,
     }, null, 2))
   } else {
-    console.error(outcome.error)
+    console.error(message)
   }
-  return 2
+  return EXIT_UNREACHABLE
 }
 
 /**
- * Read the outcome out of an acknowledgement body.
- *
- * The ack is a hand-editable file: the body may be absent, unparsable, or name
- * an outcome this CLI does not know. Every one of those reports `unknown`
- * instead of throwing, because the request was written and the worker's verdict
- * on the task is simply not readable.
- * @param {unknown} payload - parsed JSON body, or null when there was none.
- * @returns {string} one of {@link CANCEL_OUTCOMES}.
+ * Print the outcome of one wait.
+ * @param {object} outcome - value returned by {@link waitForTask}.
+ * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
+ * @returns {Promise<number>} the exit code that describes the outcome.
  */
-function readCancelOutcome(payload) {
-  const raw = payload && typeof payload === 'object' ? payload.outcome : undefined
-  return typeof raw === 'string' && CANCEL_OUTCOMES.has(raw) ? raw : 'unknown'
+async function reportWaitOutcome(outcome, context) {
+  if (outcome.kind === 'finished') return emitResult(outcome.result, context)
+  if (outcome.kind === 'approval') return reportApproval(outcome.approval, context)
+  if (outcome.kind === 'question') return reportQuestion(outcome.question, context)
+  if (outcome.kind === 'checkpoint') return reportCheckpoint(outcome, context)
+  if (outcome.kind === 'unknown') {
+    return reportUnreachable(
+      `the worker has no task or result named ${JSON.stringify(context.taskId)};`
+        + ' it may have restarted since the dispatch, or the id is wrong.',
+      context,
+    )
+  }
+  const detail = typeof outcome.error === 'string' && outcome.error !== '' ? ` (${outcome.error})` : ''
+  return reportUnreachable(
+    `the event stream for task ${context.taskId} closed before the task finished,`
+      + ' failed, or asked for anything. The worker may have stopped; check `/inbox status`,'
+      + ` then run \`dsh-inbox.mjs wait ${context.taskId}\` again.${detail}`,
+    { ...context, taskId: context.taskId },
+  )
+}
+
+/**
+ * Read one answer batch out of JSON text.
+ *
+ * Accepts both shapes a caller is likely to have: the bare array of answer
+ * items, and the `{"answers":[...]}` object. Each item is checked before
+ * anything reaches the worker, so a typo is a usage error rather than a refusal
+ * round trip.
+ * @param {string} text - JSON text.
+ * @param {string} source - flag name used in the failure message.
+ * @returns {object[]} the answer items.
+ */
+function parseAnswersJson(text, source) {
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new CliError(EXIT_UNREACHABLE, `${source} is not valid JSON`)
+  }
+  const batch = Array.isArray(parsed)
+    ? parsed
+    : (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.answers) ? parsed.answers : undefined)
+  if (batch === undefined) {
+    throw new CliError(EXIT_UNREACHABLE, `${source} must be a JSON array of answers or an object with an "answers" array`)
+  }
+  for (const [index, item] of batch.entries()) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw new CliError(EXIT_UNREACHABLE, `${source} answers[${index}] must be an object`)
+    }
+    if (typeof item.id !== 'string' || item.id === '') {
+      throw new CliError(EXIT_UNREACHABLE, `${source} answers[${index}].id must be a non-empty string`)
+    }
+    if (!Array.isArray(item.selected) || item.selected.some(label => typeof label !== 'string')) {
+      throw new CliError(EXIT_UNREACHABLE, `${source} answers[${index}].selected must be an array of strings`)
+    }
+    if (item.custom !== undefined && typeof item.custom !== 'string') {
+      throw new CliError(EXIT_UNREACHABLE, `${source} answers[${index}].custom must be a string when present`)
+    }
+  }
+  return batch
 }
 
 /**
  * Explain one cancel outcome in the words the orchestrator needs.
  * @param {string} outcome - outcome reported by the worker.
  * @param {string} target - task id the request named.
- * @returns {string} one sentence, naming the result file the outcome affects.
+ * @returns {string} one sentence describing what the outcome means.
  */
 function cancelOutcomeText(outcome, target) {
   switch (outcome) {
     case 'cancelled_queued':
-      return `dequeued before it started; result-${target}.md now says error/cancelled`
+      return `dequeued before it started; task ${target} now has an error/cancelled result`
     case 'cancelling_running':
-      return `asked the running turn to stop; result-${target}.md arrives shortly`
+      return `asked the running turn to stop; the result for ${target} arrives shortly`
     case 'already_finished':
-      return `already finished; result-${target}.md was left untouched`
+      return `already finished; the result for ${target} was left untouched`
     default:
       return 'the worker never saw that task id'
   }
 }
 
-function formatCancelText(ack) {
-  return [
-    `cancel_id: ${ack.cancelId}`,
-    `target: ${ack.target}`,
-    `outcome: ${ack.outcome}`,
-    cancelOutcomeText(ack.outcome, ack.target),
-  ].join('\n')
-}
-
+/** @returns {string} the command-line grammar, shown by `--help`. */
 function printUsage() {
   console.log([
     'Usage: node dsh-inbox.mjs <command> [options]',
     '',
     'Commands:',
-    '  status                 Probe the worker and show watched dir / running / queue',
+    '  status                 Probe the worker and show its running / queued tasks',
+    '  sessions               List the live conversations the worker can see',
     '  session <session-id>   Show one conversation\'s live state and context level',
     '  task <task-id>         Query the state (and result) of a dispatched task',
     '  wait <task-id>         Wait for the result; at the checkpoint, report progress instead',
@@ -1393,14 +1264,16 @@ function printUsage() {
     '  approve <approval-id>  Allow the permission a blocked task is waiting on',
     '  reject <approval-id>   Deny it; the task continues without that operation',
     '  answer <question-id>   Answer a user question or plan review a blocked task is waiting on',
-    '  dispatch               Write a task file atomically and wait for its result',
+    '  dispatch               Submit a task and wait for its result',
     '',
-    'Common options:',
-    '  --dir <path>           Inbox directory (default: $DSH_INBOX_DIR or $DSH_HOME/inbox or ~/.dsh/inbox)',
-    '  --probe-ms <ms>        Query answer wait budget in ms (default: 2000)',
-    '  --archive              Move each answer/result/ack into <dir>/archive/ once read',
-    '                         (also enabled by DSH_INBOX_ARCHIVE=1)',
-    '  --json                 Emit machine-readable JSON on stdout',
+    'Discovery options (every command):',
+    '  --endpoint <path>      Discovery file written by the worker',
+    '                         (default: $DSH_INBOX_ENDPOINT, else <dir>/server.json)',
+    '  --dir <path>           Inbox directory holding server.json',
+    '                         (default: $DSH_INBOX_DIR, $DSH_HOME/inbox, ~/.dsh/inbox)',
+    '  --json                 Emit one machine-readable JSON document on stdout',
+    '  --archive              Accepted as a no-op; the HTTP protocol writes no inbox files',
+    '  --probe-ms <ms>        Accepted as a no-op; the HTTP server answers immediately',
     '',
     'Task query options:',
     '  --limit <n>            Progress samples to report while the task runs (default: 5, max: 20)',
@@ -1420,21 +1293,20 @@ function printUsage() {
     '  --task-id <id>         Explicit task id (default: auto-generated)',
     '  --body <text>          Task instructions (or pass --body-file / pipe via stdin)',
     '  --body-file <path>     Read task instructions from a UTF-8 file',
-    '  --no-probe             Skip the initial status liveness check',
-    '  --no-wait              Publish the task and exit immediately without waiting',
+    '  --no-probe             Accepted as a no-op; every request is a liveness probe',
+    '  --no-wait              Submit the task and exit immediately without waiting',
     '  --checkpoint <sec>     Seconds to block before reporting progress (default: 300)',
     '  --wait-sec <sec>       Alias of --checkpoint',
     '',
     'Cancel options:',
-    '  --reason <text>        Why the task is abandoned, recorded in the request',
-    '  --timeout <sec>        Ack wait cap in seconds (default: worst_case_ms + 60)',
+    '  --reason <text>        Why the task is abandoned, recorded in its result',
     '',
     'Approve / reject options:',
     '  --reason <text>        Why this decision was made (recorded on the decision)',
-    '  --timeout <sec>        Ack wait cap in seconds (default: worst_case_ms + 60)',
     '  --wait                 After the decision is accepted, keep waiting for the task result',
     '  --checkpoint <sec>     Checkpoint for that follow-up wait (default: 300)',
     '  --wait-sec <sec>       Alias of --checkpoint',
+    '  --timeout <sec>        Accepted as a no-op; the decision is applied synchronously',
     '',
     'Answer options:',
     '  --answers-json <json>  Complete batch: a JSON array of {id, selected, custom?}',
@@ -1445,71 +1317,72 @@ function printUsage() {
     '  --skip                 Single-question skip: selected [], no custom',
     '  --cancel               Withdraw the question instead of answering it',
     '  --reason <text>        Why the question is withdrawn (with --cancel)',
-    '  --timeout <sec>        Ack wait cap in seconds (default: worst_case_ms + 60)',
     '  --wait                 After the answer is accepted, keep waiting for the task result',
     '  --checkpoint <sec>     Checkpoint for that follow-up wait (default: 300)',
     '  --wait-sec <sec>       Alias of --checkpoint',
+    '  --timeout <sec>        Accepted as a no-op; the answer is applied synchronously',
   ].join('\n'))
 }
 
+/**
+ * Probe the worker's observable state.
+ * @param {string[]} argv - arguments after the `status` subcommand.
+ * @returns {Promise<number>} exit code: 0 reachable, 2 unreachable.
+ */
 async function cmdStatus(argv) {
   const { values } = parseArgs({
     args: argv,
-    options: {
-      dir: { type: 'string' },
-      'probe-ms': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
-    },
+    options: { ...COMMON_OPTIONS },
     allowPositionals: false,
   })
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
-  const res = await runQuery(dir, 'status', '', probeMs, { archive: shouldArchive(values) })
-  if (values.json) {
-    console.log(JSON.stringify(res, null, 2))
-  } else if (res.ok) {
-    console.log(formatStatusText(res))
-  } else {
-    console.error(res.error ?? 'status query failed')
+  const client = await connect(values)
+  const response = await client.get('/v1/status')
+  if (!response.ok) {
+    return reportUnreachable(
+      `the worker refused GET /v1/status: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
   }
-  return res.ok ? 0 : 2
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  if (values.json) {
+    console.log(JSON.stringify({
+      ok: true,
+      endpoint: client.endpoint.path,
+      ...payload,
+    }, null, 2))
+  } else {
+    console.log(formatStatusText(payload, client.endpoint.path))
+  }
+  return EXIT_OK
 }
 
-async function cmdTask(argv) {
-  const { values, positionals } = parseArgs({
+/**
+ * List the live conversations the worker can see.
+ * @param {string[]} argv - arguments after the `sessions` subcommand.
+ * @returns {Promise<number>} exit code: 0 listed, 2 unreachable.
+ */
+async function cmdSessions(argv) {
+  const { values } = parseArgs({
     args: argv,
-    options: {
-      dir: { type: 'string' },
-      'probe-ms': { type: 'string' },
-      limit: { type: 'string' },
-      'window-sec': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
-    },
-    allowPositionals: true,
+    options: { ...COMMON_OPTIONS },
+    allowPositionals: false,
   })
-  const target = positionals[0]?.trim() ?? ''
-  if (!isFileId(target)) {
-    throw new Error(`task command requires a valid <task-id>, got ${JSON.stringify(target)}`)
+  const client = await connect(values)
+  const response = await client.get('/v1/sessions')
+  if (!response.ok) {
+    return reportUnreachable(
+      `the worker refused GET /v1/sessions: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
   }
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
-  const res = await runQuery(dir, 'task', target, probeMs, {
-    archive: shouldArchive(values),
-    // Omitted rather than defaulted here: the plugin owns the defaults, and a
-    // client that restated them would drift from the one place they are decided.
-    progressLimit: values.limit ? parsePositiveInt(values.limit, '--limit') : undefined,
-    progressWindowSec: values['window-sec'] ? parseNonNegativeInt(values['window-sec'], '--window-sec') : undefined,
-  })
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  const sessions = Array.isArray(payload.sessions) ? payload.sessions : []
   if (values.json) {
-    console.log(JSON.stringify(res, null, 2))
-  } else if (res.ok) {
-    console.log(formatTaskQueryText(res))
+    console.log(JSON.stringify({ ok: true, sessions }, null, 2))
   } else {
-    console.error(res.error ?? 'task query failed')
+    console.log(formatSessionsText(sessions))
   }
-  return res.ok ? 0 : 2
+  return EXIT_OK
 }
 
 /**
@@ -1517,572 +1390,375 @@ async function cmdTask(argv) {
  *
  * The question is read-only and answered from the session's own log, so it is
  * safe to ask about a conversation nobody is using: the worker does not wake a
- * cold session to measure it. The id is passed through verbatim because it never
- * becomes part of a file name — only the query file's own generated id does.
+ * cold session to measure it.
  * @param {string[]} argv - arguments after the `session` subcommand.
- * @returns {Promise<number>} exit code: 0 answered, 2 query failed.
+ * @returns {Promise<number>} exit code: 0 answered, 2 unreachable.
  */
 async function cmdSession(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
-    options: {
-      dir: { type: 'string' },
-      'probe-ms': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
-    },
+    options: { ...COMMON_OPTIONS },
     allowPositionals: true,
   })
   const target = positionals[0]?.trim() ?? ''
   if (target === '') {
-    throw new Error('session command requires a <session-id>')
+    throw new CliError(EXIT_UNREACHABLE, 'session command requires a <session-id>')
   }
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
-  const res = await runQuery(dir, 'session', target, probeMs, { archive: shouldArchive(values) })
+  const client = await connect(values)
+  const response = await client.get(`/v1/sessions/${encodeURIComponent(target)}`)
+  if (!response.ok) {
+    return reportUnreachable(
+      `the worker refused GET /v1/sessions/${target}: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
+  }
+  const view = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
   if (values.json) {
-    console.log(JSON.stringify(res, null, 2))
-  } else if (res.ok) {
-    console.log(formatSessionText(res))
+    console.log(JSON.stringify({ ok: true, ...view }, null, 2))
   } else {
-    console.error(res.error ?? 'session query failed')
+    console.log(formatSessionText(view, target))
   }
-  return res.ok ? 0 : 2
+  return EXIT_OK
 }
 
 /**
- * Probe worker liveness with one status query.
- *
- * `dispatch` and `cancel` both refuse to write a request into an inbox nobody
- * watches, because a written request nobody reads costs a full ack wait to
- * learn what one query answers immediately.
- * @param {string} dir - inbox directory.
- * @param {number} probeMs - answer wait budget in ms.
- * @param {boolean} archive - move the probe answer into `<dir>/archive/` once read.
- * @returns {Promise<{ok: boolean, worstCaseMs: number, error?: string}>} probe
- *   outcome; `worstCaseMs` is the plugin-reported upper bound for one answer.
+ * Query the state (and result) of one task.
+ * @param {string[]} argv - arguments after the `task` subcommand.
+ * @returns {Promise<number>} exit code: 0 answered, 2 unreachable.
  */
-async function probeWorker(dir, probeMs, archive) {
-  const res = await runQuery(dir, 'status', '', probeMs, { archive })
-  if (res.ok) return { ok: true, worstCaseMs: res.worstCaseMs }
-  return { ok: false, worstCaseMs: res.worstCaseMs, error: res.error }
+async function cmdTask(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...COMMON_OPTIONS,
+      limit: { type: 'string' },
+      'window-sec': { type: 'string' },
+    },
+    allowPositionals: true,
+  })
+  const target = positionals[0]?.trim() ?? ''
+  if (!isTaskId(target)) {
+    throw new CliError(EXIT_UNREACHABLE, `task command requires a valid <task-id>, got ${JSON.stringify(target)}`)
+  }
+  const params = new URLSearchParams()
+  // Omitted rather than defaulted: the worker owns the defaults, and a client
+  // that restated them would drift from the one place they are decided.
+  if (values.limit !== undefined) params.set('limit', String(parsePositiveInt(values.limit, '--limit')))
+  if (values['window-sec'] !== undefined) {
+    params.set('window_sec', String(parseNonNegativeInt(values['window-sec'], '--window-sec')))
+  }
+  const query = params.size > 0 ? `?${params.toString()}` : ''
+  const client = await connect(values)
+  const response = await client.get(`/v1/tasks/${encodeURIComponent(target)}${query}`)
+  if (!response.ok) {
+    return reportUnreachable(
+      `the worker refused GET /v1/tasks/${target}: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
+  }
+  const view = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  if (values.json) {
+    console.log(JSON.stringify({ ok: true, taskId: target, ...view }, null, 2))
+  } else {
+    console.log(formatTaskQueryText(target, view))
+  }
+  return EXIT_OK
 }
 
+/**
+ * Submit one task and, unless asked not to, wait for its outcome.
+ * @param {string[]} argv - arguments after the `dispatch` subcommand.
+ * @returns {Promise<number>} the exit code of the submission or of its wait.
+ */
 async function cmdDispatch(argv) {
   const { values } = parseArgs({
     args: argv,
     options: {
-      dir: { type: 'string' },
+      ...COMMON_OPTIONS,
       cwd: { type: 'string' },
       mode: { type: 'string', default: 'read-only' },
       session: { type: 'string', default: '' },
       compact: { type: 'boolean', default: false },
       checkpoint: { type: 'string' },
+      'wait-sec': { type: 'string' },
       'task-id': { type: 'string' },
       body: { type: 'string' },
       'body-file': { type: 'string' },
-      'probe-ms': { type: 'string' },
       'no-probe': { type: 'boolean', default: false },
       'no-wait': { type: 'boolean', default: false },
-      'wait-sec': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
     },
     allowPositionals: false,
   })
 
-  const dir = values.dir?.trim() || defaultInboxDir()
   const cwd = values.cwd?.trim() ?? ''
-  if (!cwd || !isAbsolute(cwd)) {
-    throw new Error(`--cwd must be an absolute path, got ${JSON.stringify(cwd)}`)
+  if (cwd === '' || !isAbsolute(cwd)) {
+    throw new CliError(EXIT_UNREACHABLE, `--cwd must be an absolute path, got ${JSON.stringify(cwd)}`)
   }
-
   const mode = values.mode.trim()
   if (!TASK_MODES.has(mode)) {
-    throw new Error(`--mode must be one of "read-only", "edit", or "full-access", got ${JSON.stringify(mode)}`)
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `--mode must be one of "read-only", "edit", or "full-access", got ${JSON.stringify(mode)}`,
+    )
   }
-
   const sessionId = values.session.trim()
   if (/\s/u.test(sessionId)) {
-    throw new Error('--session must not contain whitespace')
+    throw new CliError(EXIT_UNREACHABLE, '--session must not contain whitespace')
   }
-
   // A new conversation has no history to compact, so asking for one without
   // naming the conversation is a usage error rather than a task that fails
-  // later: nothing is written, and the fix is on the command line.
+  // later: nothing is sent, and the fix is on the command line.
   if (values.compact && sessionId === '') {
-    throw new Error('--compact requires --session <session-id>: a new conversation has no history to compact')
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      '--compact requires --session <session-id>: a new conversation has no history to compact',
+    )
   }
-
-  // Validated before anything is written, so a bad flag leaves no task file.
   const checkpointSec = parseCheckpointSec(values)
-  const taskId = values['task-id']?.trim() || makeId()
-  if (!isFileId(taskId)) {
-    throw new Error(`--task-id is not a valid file id: ${JSON.stringify(taskId)}`)
+  const requestedId = values['task-id']?.trim()
+  if (requestedId !== undefined && requestedId !== '' && !isTaskId(requestedId)) {
+    throw new CliError(EXIT_UNREACHABLE, `--task-id is not a valid task id: ${JSON.stringify(requestedId)}`)
   }
 
   let body = ''
-  if (values.body !== undefined) {
-    body = values.body
-  } else if (values['body-file'] !== undefined) {
-    body = await readFile(values['body-file'], 'utf8')
-  } else {
-    body = await readStdin()
-  }
+  if (values.body !== undefined) body = values.body
+  else if (values['body-file'] !== undefined) body = await readFile(values['body-file'], 'utf8')
+  else body = await readStdin()
   body = body.trim()
-  if (!body) {
-    throw new Error('task body is empty; pass --body, --body-file, or pipe instructions via stdin')
+  if (body === '') {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'task body is empty; pass --body, --body-file, or pipe instructions via stdin',
+    )
   }
 
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
-  const archive = shouldArchive(values)
-  if (!values['no-probe']) {
-    const probe = await probeWorker(dir, probeMs, archive)
-    if (!probe.ok) {
-      if (values.json) {
-        console.log(JSON.stringify({ ok: false, stage: 'probe', error: probe.error, dir }, null, 2))
-      } else {
-        console.error(probe.error)
-      }
-      return 2
-    }
-  }
-
-  const frontmatter = [
-    '---',
-    `task_id: ${JSON.stringify(taskId)}`,
-    `cwd: ${JSON.stringify(cwd)}`,
-    `session_id: ${JSON.stringify(sessionId)}`,
-    `mode: ${JSON.stringify(mode)}`,
-    // Written only when asked for, so a dispatch that predates this flag
-    // produces exactly the file it always did.
-    ...(values.compact ? ['compact: true'] : []),
-    '---',
-    '',
+  const client = await connect(values)
+  const submitted = await client.post('/v1/tasks', {
+    ...(requestedId === undefined || requestedId === '' ? {} : { id: requestedId }),
+    cwd,
+    mode,
     body,
-    '',
-  ].join('\n')
-
-  const taskPath = await atomicWrite(dir, `task-${taskId}.md`, frontmatter)
+    ...(sessionId === '' ? {} : { session_id: sessionId }),
+    ...(values.compact ? { compact: true } : {}),
+  })
+  if (submitted.status !== 202 && submitted.status !== 200) {
+    return reportUnreachable(
+      `the worker refused the task: ${failureMessage(submitted, `HTTP ${submitted.status}`)}`,
+      { json: values.json },
+    )
+  }
+  const accepted = submitted.payload !== null && typeof submitted.payload === 'object' ? submitted.payload : {}
+  const taskId = typeof accepted.taskId === 'string' && accepted.taskId !== ''
+    ? accepted.taskId
+    : requestedId
+  if (taskId === undefined || taskId === '') {
+    return reportUnreachable('the worker accepted the task but did not return a taskId', { json: values.json })
+  }
+  const state = typeof accepted.state === 'string' ? accepted.state : 'queued'
 
   if (values['no-wait']) {
-    const out = { ok: true, dispatched: true, taskId, taskPath, dir, ...(values.compact ? { compact: true } : {}) }
     if (values.json) {
-      console.log(JSON.stringify(out, null, 2))
+      console.log(JSON.stringify({
+        ok: true,
+        dispatched: true,
+        taskId,
+        state,
+        endpoint: client.endpoint.path,
+      }, null, 2))
     } else {
-      console.log(`dispatched: ${taskId}${values.compact ? ' (compact: true)' : ''}\npath: ${taskPath}`)
+      console.log(`task_id: ${taskId}\nstate: ${state}`)
     }
-    return 0
+    return EXIT_OK
   }
 
-  const outcome = await awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive)
-  return reportAwaitOutcome(outcome, {
-    dir,
-    taskId,
-    checkpointSec,
-    fallbackCwd: cwd,
-    archive,
-    json: values.json,
-  })
+  const outcome = await waitForTask(client, taskId, checkpointSec)
+  return await reportWaitOutcome(outcome, { taskId, checkpointSec, json: values.json })
 }
 
 /**
- * Wait for an already-dispatched task without dispatching anything again.
+ * Wait for an already-submitted task without submitting anything again.
  *
- * The counterpart to `dispatch --no-wait`: the task file is already in the
- * inbox, and this only blocks for its result. A checkpoint expiry reports the
- * last window's progress and leaves the task running.
+ * The counterpart to `dispatch --no-wait`: the task exists in the worker, and
+ * this only blocks for its outcome. A checkpoint expiry reports the last
+ * window's progress and leaves the task running.
  * @param {string[]} argv - arguments after the `wait` subcommand.
- * @returns {Promise<number>} exit code: 0 done, 1 error, 2 query failed,
- *   3 checkpoint, 4 approval, 5 question.
+ * @returns {Promise<number>} the exit code that describes the outcome.
  */
 async function cmdWait(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
-      dir: { type: 'string' },
+      ...COMMON_OPTIONS,
       checkpoint: { type: 'string' },
       'wait-sec': { type: 'string' },
-      'probe-ms': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
     },
     allowPositionals: true,
   })
-
-  // The target becomes part of a file name, so it is validated before anything
-  // is read or written for it.
   const target = positionals[0]?.trim() ?? ''
-  if (!isFileId(target)) {
-    throw new Error(`wait command requires a valid <task-id>, got ${JSON.stringify(target)}`)
+  if (!isTaskId(target)) {
+    throw new CliError(EXIT_UNREACHABLE, `wait command requires a valid <task-id>, got ${JSON.stringify(target)}`)
   }
-
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
   const checkpointSec = parseCheckpointSec(values)
-  const archive = shouldArchive(values)
-
-  const outcome = await awaitTaskOutcome(dir, target, checkpointSec, probeMs, archive)
-  return reportAwaitOutcome(outcome, {
-    dir,
-    taskId: target,
-    checkpointSec,
-    fallbackCwd: '',
-    archive,
-    json: values.json,
-  })
+  const client = await connect(values)
+  const outcome = await waitForTask(client, target, checkpointSec)
+  return await reportWaitOutcome(outcome, { taskId: target, checkpointSec, json: values.json })
 }
 
 /**
  * Ask the worker to abandon one task.
  *
- * The request is one file and the answer one ack file: the worker decides
- * whether the target was still queued, already running, finished, or never
- * seen. The ack wait is bounded by the `worst_case_ms` the liveness probe
- * reported plus a grace for the round trip, because a running turn still has to
- * notice the stop before its own result file appears.
+ * The worker decides whether the target was still queued, already running,
+ * finished, or never seen; this prints that branch and exits 0 only when the
+ * request was acted on.
  * @param {string[]} argv - arguments after the `cancel` subcommand.
- * @returns {Promise<number>} exit code: 0 acknowledged, 1 refused, 2 not
- *   watching, 3 no ack before the deadline.
+ * @returns {Promise<number>} exit code: 0 acknowledged, 1 refused, 2 unreachable.
  */
 async function cmdCancel(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
-      dir: { type: 'string' },
+      ...COMMON_OPTIONS,
       reason: { type: 'string' },
-      timeout: { type: 'string' },
-      'probe-ms': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
+      timeout: { type: 'string', default: undefined },
     },
     allowPositionals: true,
   })
-
-  // The target becomes part of a file name, so it is validated before the probe
-  // writes anything into the inbox.
   const target = positionals[0]?.trim() ?? ''
-  if (!isFileId(target)) {
-    throw new Error(`cancel command requires a valid <task-id>, got ${JSON.stringify(target)}`)
+  if (!isTaskId(target)) {
+    throw new CliError(EXIT_UNREACHABLE, `cancel command requires a valid <task-id>, got ${JSON.stringify(target)}`)
   }
-
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
-  const archive = shouldArchive(values)
-  const probe = await probeWorker(dir, probeMs, archive)
-  if (!probe.ok) {
-    if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'probe', error: probe.error, dir }, null, 2))
-    } else {
-      console.error(probe.error)
-    }
-    return 2
+  const client = await connect(values)
+  const response = await client.post(
+    `/v1/tasks/${encodeURIComponent(target)}/cancel`,
+    values.reason === undefined ? {} : { reason: values.reason },
+  )
+  if (response.status !== 200) {
+    return reportUnreachable(
+      `the worker refused the cancel: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json, taskId: target },
+    )
   }
-
-  // The cancel id names its own files. It must differ from the target id so the
-  // request and ack can never be mistaken for that task's own files.
-  let cancelId = makeId('c')
-  while (cancelId === target) cancelId = makeId('c')
-
-  const request = [
-    '---',
-    `cancel_id: ${JSON.stringify(cancelId)}`,
-    `target: ${JSON.stringify(target)}`,
-    ...(values.reason === undefined ? [] : [`reason: ${JSON.stringify(values.reason)}`]),
-    '---',
-    '',
-  ].join('\n')
-  await atomicWrite(dir, `cancel-${cancelId}.md`, request)
-
-  const waitSec = values.timeout !== undefined
-    ? parsePositiveNumber(values.timeout, '--timeout')
-    : (probe.worstCaseMs / 1000) + DEFAULT_CANCEL_ACK_GRACE_SEC
-  const ackName = `cancel-ack-${cancelId}.md`
-  const rawAck = await waitForFile(dir, ackName, Math.round(waitSec * 1000))
-  if (rawAck === undefined) {
-    const message = `Timed out waiting ${waitSec}s for ${ackName} (task ${target} may still be running).`
-    if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'wait', cancelId, target, error: message }, null, 2))
-    } else {
-      console.error(message)
-    }
-    return 3
-  }
-
-  const { fields, body } = parseFrontmatter(rawAck)
-  let payload = null
-  try {
-    payload = body ? JSON.parse(body) : null
-  } catch {
-    // A hand-written ack may carry prose below the fence; the request was still
-    // acknowledged, so report the outcome as unknown instead of failing.
-    payload = null
-  }
-
-  const ok = fields.get('ok') === 'true'
-  const worstCaseMs = Number(fields.get('worst_case_ms') ?? '0')
-  const ackError = fields.get('error')
-    || (payload && typeof payload === 'object' && typeof payload.error === 'string' ? payload.error : undefined)
-  const ack = {
-    ok,
-    // A refusal cannot name what it could not read, so fall back to the request
-    // this CLI wrote rather than reporting an empty id.
-    cancelId: fields.get('cancel_id') || cancelId,
-    target: fields.get('target') || target,
-    outcome: readCancelOutcome(payload),
-    worstCaseMs: Number.isFinite(worstCaseMs) ? worstCaseMs : 0,
-    ...(ackError ? { error: ackError } : {}),
-    fields: Object.fromEntries(fields),
-    body,
-  }
-
-  if (archive) await archiveFile(dir, ackName)
-
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  const ok = payload.ok === true
+  const rawOutcome = typeof payload.outcome === 'string' ? payload.outcome : ''
+  const outcome = CANCEL_OUTCOMES.has(rawOutcome) ? rawOutcome : 'unknown'
+  const error = typeof payload.error === 'string' && payload.error !== '' ? payload.error : undefined
   if (values.json) {
-    console.log(JSON.stringify(ack, null, 2))
+    console.log(JSON.stringify({
+      ok,
+      taskId: target,
+      outcome,
+      ...(error === undefined ? {} : { error }),
+    }, null, 2))
   } else {
-    console.log(formatCancelText(ack))
-    if (!ok) console.error(`error: ${ack.error ?? 'cancel request failed'}`)
+    console.log([
+      `task_id: ${target}`,
+      `outcome: ${outcome}`,
+      cancelOutcomeText(outcome, target),
+    ].join('\n'))
+    if (!ok) console.error(`error: ${error ?? 'cancel request failed'}`)
   }
-
-  return ok ? 0 : 1
-}
-
-/**
- * Print one approval acknowledgement.
- * @param {object} ack - acknowledgement read from disk.
- * @returns {string} printable text.
- */
-function formatApprovalText(ack) {
-  return [
-    `approval_id: ${ack.approvalId}`,
-    `task_id: ${ack.taskId || '(unknown)'}`,
-    `decision: ${ack.decision}`,
-    `outcome: ${ack.outcome}`,
-  ].join('\n')
+  return ok ? EXIT_OK : EXIT_TASK_ERROR
 }
 
 /**
  * Answer one pending approval and optionally keep waiting for the task.
  *
- * The decision is one file and the receipt one file. `--wait` is what makes the
- * whole channel useful: `approve <id> --wait` grants the permission and goes
- * straight back to waiting for the task's result, so the orchestrator never has
- * to issue a second `wait` and never misses a second approval that arrives in
- * between (it exits 4 again).
+ * `--wait` is what makes the whole channel useful: `approve <id> --wait` grants
+ * the permission and goes straight back to waiting for the task's result, so the
+ * orchestrator never has to issue a second `wait` and never misses a second
+ * approval that arrives in between (it exits 4 again).
  * @param {string[]} argv - arguments after the `approve` or `reject` subcommand.
  * @param {'allow' | 'reject'} decision - what the command decided.
- * @returns {Promise<number>} exit code: 0 receipt accepted, 1 refused/failed,
- *   2 worker unreachable, 3 no receipt before the deadline, 4 another approval,
- *   5 another question, or 3 a checkpoint from the follow-up wait.
+ * @returns {Promise<number>} the exit code of the decision or of its follow-up wait.
  */
 async function cmdApproval(argv, decision) {
   const command = decision === 'allow' ? 'approve' : 'reject'
+  const wireDecision = decision === 'allow' ? 'allowed-once' : 'rejected'
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
-      dir: { type: 'string' },
+      ...COMMON_OPTIONS,
       reason: { type: 'string' },
-      timeout: { type: 'string' },
-      'probe-ms': { type: 'string' },
+      timeout: { type: 'string', default: undefined },
       wait: { type: 'boolean', default: false },
       checkpoint: { type: 'string' },
       'wait-sec': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
     },
     allowPositionals: true,
   })
-
-  // The id names three files, so it is validated before the probe writes
-  // anything into the inbox.
   const approvalId = positionals[0]?.trim() ?? ''
-  if (!isApprovalId(approvalId)) {
-    throw new Error(`${command} command requires a valid <approval-id>`
-      + ` (not starting with decision- or ack-), got ${JSON.stringify(approvalId)}`)
+  if (approvalId === '') {
+    throw new CliError(EXIT_UNREACHABLE, `${command} command requires an <approval-id>`)
   }
-
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
   const checkpointSec = parseCheckpointSec(values)
-  const archive = shouldArchive(values)
-  const probe = await probeWorker(dir, probeMs, archive)
-  if (!probe.ok) {
+  const client = await connect(values)
+  const response = await client.post(`/v1/approvals/${encodeURIComponent(approvalId)}`, {
+    decision: wireDecision,
+    ...(values.reason === undefined ? {} : { reason: values.reason }),
+  })
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  if (response.status !== 200) {
+    const message = `${command} refused: ${failureMessage(response, `HTTP ${response.status}`)}`
     if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'probe', error: probe.error, dir }, null, 2))
-    } else {
-      console.error(probe.error)
-    }
-    return 2
-  }
-
-  // The pending request names the task; echoing it in the decision lets the
-  // worker acknowledge a decision whose approval has already expired.
-  const pendingRaw = await tryReadFile(join(dir, `approval-${approvalId}.md`))
-  const pending = pendingRaw === undefined ? undefined : parseApprovalFile(pendingRaw, approvalId)
-
-  const request = [
-    '---',
-    `approval_id: ${JSON.stringify(approvalId)}`,
-    `decision: ${JSON.stringify(decision)}`,
-    ...(pending && pending.taskId ? [`task_id: ${JSON.stringify(pending.taskId)}`] : []),
-    ...(values.reason === undefined ? [] : [`reason: ${JSON.stringify(values.reason)}`]),
-    '---',
-    '',
-  ].join('\n')
-  await atomicWrite(dir, `approval-decision-${approvalId}.md`, request)
-
-  const waitSec = values.timeout !== undefined
-    ? parsePositiveNumber(values.timeout, '--timeout')
-    : (probe.worstCaseMs / 1000) + DEFAULT_APPROVAL_ACK_GRACE_SEC
-  const ackName = `approval-ack-${approvalId}.md`
-  const rawAck = await waitForFile(dir, ackName, Math.round(waitSec * 1000))
-  if (rawAck === undefined) {
-    const message = `Timed out waiting ${waitSec}s for ${ackName} (the worker may still apply the decision).`
-    if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'wait', approvalId, decision, error: message }, null, 2))
+      console.log(JSON.stringify({
+        ok: false,
+        stage: 'error',
+        approvalId,
+        decision: wireDecision,
+        ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
+        error: message,
+      }, null, 2))
     } else {
       console.error(message)
     }
-    return 3
+    return EXIT_TASK_ERROR
   }
-
-  const { fields, body } = parseFrontmatter(rawAck)
-  let payload = null
-  try {
-    payload = body ? JSON.parse(body) : null
-  } catch {
-    // A hand-written ack may carry prose below the fence; the decision was still
-    // acknowledged, so report its outcome instead of failing on the body.
-    payload = null
-  }
-  const ok = fields.get('ok') === 'true'
-  const outcomeRaw = fields.get('outcome')
-    || (payload && typeof payload === 'object' && typeof payload.outcome === 'string' ? payload.outcome : '')
-  const outcome = APPROVAL_OUTCOMES.has(outcomeRaw) ? outcomeRaw : 'unknown'
-  const worstCaseMs = Number(fields.get('worst_case_ms') ?? '0')
-  const ackError = fields.get('error')
-    || (payload && typeof payload === 'object' && typeof payload.error === 'string' ? payload.error : undefined)
-  const taskId = fields.get('task_id') || (pending && pending.taskId) || ''
-  const ack = {
-    ok,
-    approvalId: fields.get('approval_id') || approvalId,
+  const outcome = typeof payload.outcome === 'string' ? payload.outcome : 'unknown'
+  const taskId = typeof payload.taskId === 'string' ? payload.taskId : ''
+  const receipt = {
+    ok: true,
+    approvalId,
     taskId,
-    decision,
+    decision: wireDecision,
     outcome,
-    worstCaseMs: Number.isFinite(worstCaseMs) ? worstCaseMs : 0,
-    ...(ackError ? { error: ackError } : {}),
-    fields: Object.fromEntries(fields),
-    body,
   }
-
-  if (archive) await archiveFile(dir, ackName)
-
-  const continues = ok && (outcome === 'allowed' || outcome === 'rejected') && taskId !== ''
-  if (!values.wait || !continues) {
+  if (!values.wait || taskId === '') {
     if (values.json) {
-      console.log(JSON.stringify(ack, null, 2))
+      console.log(JSON.stringify(receipt, null, 2))
     } else {
-      console.log(formatApprovalText(ack))
-      if (!ok) console.error(`error: ${ack.error ?? `${command} request failed`}`)
+      console.log([
+        `approval_id: ${approvalId}`,
+        `task_id: ${taskId || '(unknown)'}`,
+        `decision: ${wireDecision}`,
+        `outcome: ${outcome}`,
+      ].join('\n'))
     }
-    return ok ? 0 : 1
+    return EXIT_OK
   }
-
   // Text mode gets one line of context before the task output; JSON mode prints
-  // only the final payload, so a parser sees exactly one document.
+  // only the final document, so a parser sees exactly one.
   if (!values.json) console.log(`approval ${outcome} for task ${taskId}; continuing to wait for its result...`)
-  const outcomeWait = await awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive)
-  return reportAwaitOutcome(outcomeWait, {
-    dir,
-    taskId,
-    checkpointSec,
-    fallbackCwd: '',
-    archive,
-    json: values.json,
-  })
-}
-
-/**
- * Read one answer batch out of JSON text.
- *
- * Accepts both shapes a caller is likely to have: the bare array of answer
- * items, and the `{"answers":[...]}` object this plugin writes into an answer
- * file. Each item is checked before anything reaches the inbox, so a typo is a
- * usage error rather than a refusal round trip.
- * @param {string} text - JSON text.
- * @param {string} source - flag name used in the failure message.
- * @returns {object[]} the answer items.
- */
-function parseAnswersJson(text, source) {
-  let parsed
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    throw new Error(`${source} is not valid JSON`)
-  }
-  const batch = Array.isArray(parsed)
-    ? parsed
-    : (parsed && typeof parsed === 'object' && Array.isArray(parsed.answers) ? parsed.answers : undefined)
-  if (batch === undefined) {
-    throw new Error(`${source} must be a JSON array of answers or an object with an "answers" array`)
-  }
-  for (const [index, item] of batch.entries()) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error(`${source} answers[${index}] must be an object`)
-    }
-    if (typeof item.id !== 'string' || item.id === '') {
-      throw new Error(`${source} answers[${index}].id must be a non-empty string`)
-    }
-    if (!Array.isArray(item.selected) || item.selected.some(label => typeof label !== 'string')) {
-      throw new Error(`${source} answers[${index}].selected must be an array of strings`)
-    }
-    if (item.custom !== undefined && typeof item.custom !== 'string') {
-      throw new Error(`${source} answers[${index}].custom must be a string when present`)
-    }
-  }
-  return batch
-}
-
-/**
- * Print one question acknowledgement.
- * @param {object} ack - acknowledgement read from disk.
- * @returns {string} printable text.
- */
-function formatQuestionAnswerText(ack) {
-  return [
-    `question_id: ${ack.questionId}`,
-    `task_id: ${ack.taskId || '(unknown)'}`,
-    `action: ${ack.action}`,
-    `outcome: ${ack.outcome}`,
-  ].join('\n')
+  const waitOutcome = await waitForTask(client, taskId, checkpointSec)
+  return await reportWaitOutcome(waitOutcome, { taskId, checkpointSec, json: values.json })
 }
 
 /**
  * Answer one pending question and optionally keep waiting for the task.
  *
- * The answer is one file and the receipt one file. `--wait` is what makes the
- * whole channel useful: `answer <id> --wait` submits the batch and goes straight
- * back to waiting for the task's result, so the orchestrator never has to issue
- * a second `wait` and never misses a second question that arrives in between (it
- * exits 5 again).
- *
  * Three ways to build the batch: the complete JSON (a file or inline), the
  * single-question convenience flags (`--select` / `--custom` / `--skip`), or a
- * withdrawal (`--cancel`). The convenience flags read `question-<id>.md` to
- * learn the one question's id, and refuse rather than guess when the request
- * holds anything other than exactly one question.
+ * withdrawal (`--cancel`). The convenience flags read the pending request to
+ * learn the question id the answer item must echo, and refuse rather than guess
+ * when the batch holds anything other than exactly one question.
  * @param {string[]} argv - arguments after the `answer` subcommand.
- * @returns {Promise<number>} exit code: 0 receipt accepted, 1 refused/failed,
- *   2 worker unreachable, 3 no receipt before the deadline, 4 another approval,
- *   5 another question, or 3 a checkpoint from the follow-up wait. An invalid
- *   batch is refused with 1 while the pending question stays answerable.
+ * @returns {Promise<number>} the exit code of the answer or of its follow-up wait.
  */
 async function cmdAnswer(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
-      dir: { type: 'string' },
+      ...COMMON_OPTIONS,
       'answers-json': { type: 'string' },
       'answers-file': { type: 'string' },
       select: { type: 'string', multiple: true, default: [] },
@@ -2090,52 +1766,49 @@ async function cmdAnswer(argv) {
       skip: { type: 'boolean', default: false },
       cancel: { type: 'boolean', default: false },
       reason: { type: 'string' },
-      timeout: { type: 'string' },
-      'probe-ms': { type: 'string' },
+      timeout: { type: 'string', default: undefined },
       wait: { type: 'boolean', default: false },
       checkpoint: { type: 'string' },
       'wait-sec': { type: 'string' },
-      archive: { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
     },
     allowPositionals: true,
   })
 
-  // The id names three files, so it is validated before the probe writes
-  // anything into the inbox.
   const questionId = positionals[0]?.trim() ?? ''
-  if (!isQuestionId(questionId)) {
-    throw new Error(`answer command requires a valid <question-id>`
-      + ` (not starting with answer- or ack-), got ${JSON.stringify(questionId)}`)
+  if (questionId === '') {
+    throw new CliError(EXIT_UNREACHABLE, 'answer command requires a <question-id>')
   }
-
   const structured = values['answers-json'] !== undefined || values['answers-file'] !== undefined
   const convenience = values.skip || values.select.length > 0 || values.custom !== undefined
   if (values['answers-json'] !== undefined && values['answers-file'] !== undefined) {
-    throw new Error('--answers-json and --answers-file are two ways to pass the same batch; choose one')
+    throw new CliError(EXIT_UNREACHABLE, '--answers-json and --answers-file are two ways to pass the same batch; choose one')
   }
   if (values.cancel && (structured || convenience)) {
-    throw new Error('--cancel withdraws the question; it cannot be combined with answers, --select, --custom, or --skip')
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      '--cancel withdraws the question; it cannot be combined with answers, --select, --custom, or --skip',
+    )
   }
   if (!values.cancel && structured && convenience) {
-    throw new Error('pass a complete batch (--answers-json/--answers-file) or single-question flags, not both')
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'pass a complete batch (--answers-json/--answers-file) or single-question flags, not both',
+    )
   }
   if (values.skip && (values.select.length > 0 || values.custom !== undefined)) {
-    throw new Error('--skip means selected [] with no custom answer; it cannot be combined with --select or --custom')
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      '--skip means selected [] with no custom answer; it cannot be combined with --select or --custom',
+    )
   }
   if (!values.cancel && !structured && !convenience) {
-    throw new Error('answer needs --answers-json, --answers-file, --select/--custom/--skip, or --cancel')
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'answer needs --answers-json, --answers-file, --select/--custom/--skip, or --cancel',
+    )
   }
-
-  const dir = values.dir?.trim() || defaultInboxDir()
-  const probeMs = values['probe-ms'] ? parsePositiveNumber(values['probe-ms'], '--probe-ms') : DEFAULT_PROBE_MS
   const checkpointSec = parseCheckpointSec(values)
-  const archive = shouldArchive(values)
-
-  // The pending file names the task and, for convenience flags, supplies the
-  // one question id the answer item must echo.
-  const pendingRaw = await tryReadFile(join(dir, `question-${questionId}.md`))
-  const pending = pendingRaw === undefined ? undefined : parseQuestionFile(pendingRaw, questionId)
+  const client = await connect(values)
 
   let answers
   if (values.cancel) {
@@ -2145,18 +1818,42 @@ async function cmdAnswer(argv) {
   } else if (values['answers-file'] !== undefined) {
     answers = parseAnswersJson(await readFile(values['answers-file'], 'utf8'), '--answers-file')
   } else {
-    if (pending === undefined) {
-      throw new Error(`no pending question-${questionId}.md in ${dir}; either answer a live question`
-        + ' or pass the complete batch with --answers-json/--answers-file')
+    const pending = await client.get(`/v1/questions/${encodeURIComponent(questionId)}`)
+    if (!pending.ok) {
+      const message = pending.status === 404
+        ? `no question with id ${JSON.stringify(questionId)} is pending; it was answered,`
+          + ' withdrawn, or the task ended. Pass the complete batch with --answers-json/--answers-file'
+          + ' only when you know the question is live.'
+        : `the worker refused GET /v1/questions/${questionId}: ${failureMessage(pending, `HTTP ${pending.status}`)}`
+      if (values.json) {
+        console.log(JSON.stringify({
+          ok: false,
+          stage: 'error',
+          questionId,
+          ...(pending.status === 404 ? { code: 'not_found' } : {}),
+          error: message,
+        }, null, 2))
+      } else {
+        console.error(message)
+      }
+      return pending.status === 404 ? EXIT_TASK_ERROR : EXIT_UNREACHABLE
     }
-    if (pending.questions.length !== 1) {
-      throw new Error(`the single-question flags need a request with exactly one question,`
-        + ` but ${questionId} has ${pending.questions.length}; use --answers-json or --answers-file`)
+    const payload = pending.payload !== null && typeof pending.payload === 'object' ? pending.payload : {}
+    const questions = Array.isArray(payload.questions) ? payload.questions : []
+    if (questions.length !== 1) {
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `the single-question flags need a request with exactly one question,`
+          + ` but ${questionId} has ${questions.length}; use --answers-json or --answers-file`,
+      )
     }
-    const item = pending.questions[0]
-    const itemId = item && typeof item.id === 'string' ? item.id : ''
+    const item = questions[0]
+    const itemId = item !== null && typeof item === 'object' && typeof item.id === 'string' ? item.id : ''
     if (itemId === '') {
-      throw new Error(`the pending question-${questionId}.md carries no readable question id; use --answers-json`)
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `the pending question ${questionId} carries no readable question id; use --answers-json`,
+      )
     }
     answers = [{
       id: itemId,
@@ -2165,116 +1862,88 @@ async function cmdAnswer(argv) {
     }]
   }
 
-  const probe = await probeWorker(dir, probeMs, archive)
-  if (!probe.ok) {
-    if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'probe', error: probe.error, dir }, null, 2))
-    } else {
-      console.error(probe.error)
-    }
-    return 2
-  }
-
   const action = values.cancel ? 'cancel' : 'answer'
-  const requestLines = [
-    '---',
-    `question_id: ${JSON.stringify(questionId)}`,
-    `action: ${JSON.stringify(action)}`,
-    ...(pending && pending.taskId ? [`task_id: ${JSON.stringify(pending.taskId)}`] : []),
-    ...(values.cancel && values.reason !== undefined ? [`reason: ${JSON.stringify(values.reason)}`] : []),
-    '---',
-    '',
-  ]
-  if (answers !== undefined) requestLines.push(JSON.stringify({ answers }, null, 2), '')
-  await atomicWrite(dir, `question-answer-${questionId}.md`, requestLines.join('\n'))
-
-  const waitSec = values.timeout !== undefined
-    ? parsePositiveNumber(values.timeout, '--timeout')
-    : (probe.worstCaseMs / 1000) + DEFAULT_QUESTION_ACK_GRACE_SEC
-  const ackName = `question-ack-${questionId}.md`
-  const rawAck = await waitForFile(dir, ackName, Math.round(waitSec * 1000))
-  if (rawAck === undefined) {
-    const message = `Timed out waiting ${waitSec}s for ${ackName} (the worker may still apply the answer).`
+  const response = await client.post(`/v1/questions/${encodeURIComponent(questionId)}`, {
+    action,
+    ...(answers === undefined ? {} : { answers }),
+    ...(values.cancel && values.reason !== undefined ? { reason: values.reason } : {}),
+  })
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  if (response.status === 400) {
+    // A refused batch leaves the question pending on purpose, so the caller can
+    // fix it and answer the same id again.
+    const message = failureMessage(response, 'the worker refused the answer batch')
     if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'wait', questionId, action, error: message }, null, 2))
+      console.log(JSON.stringify({
+        ok: false,
+        stage: 'error',
+        questionId,
+        action,
+        ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
+        error: message,
+        pending: true,
+      }, null, 2))
+    } else {
+      console.error(`error: ${message}`)
+      if (action === 'answer') console.error('the question is still pending; correct the answers and answer it again')
+    }
+    return EXIT_TASK_ERROR
+  }
+  if (response.status === 404) {
+    const message = failureMessage(response, `no question with id ${JSON.stringify(questionId)} is pending`)
+    if (values.json) {
+      console.log(JSON.stringify({ ok: false, stage: 'error', questionId, action, code: 'not_found', error: message }, null, 2))
     } else {
       console.error(message)
     }
-    return 3
+    return EXIT_TASK_ERROR
   }
-
-  const { fields, body } = parseFrontmatter(rawAck)
-  let payload = null
-  try {
-    payload = body ? JSON.parse(body) : null
-  } catch {
-    // A hand-written ack may carry prose below the fence; the answer was still
-    // acknowledged, so report its outcome instead of failing on the body.
-    payload = null
+  if (response.status !== 200) {
+    return reportUnreachable(
+      `the worker refused the answer: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
   }
-  const ok = fields.get('ok') === 'true'
-  const outcomeRaw = fields.get('outcome')
-    || (payload && typeof payload === 'object' && typeof payload.outcome === 'string' ? payload.outcome : '')
-  const outcome = QUESTION_OUTCOMES.has(outcomeRaw) ? outcomeRaw : 'unknown'
-  const worstCaseMs = Number(fields.get('worst_case_ms') ?? '0')
-  const ackError = fields.get('error')
-    || (payload && typeof payload === 'object' && typeof payload.error === 'string' ? payload.error : undefined)
-  const taskId = fields.get('task_id') || (pending && pending.taskId) || ''
-  const ack = {
-    ok,
-    questionId: fields.get('question_id') || questionId,
-    taskId,
-    action,
-    outcome,
-    worstCaseMs: Number.isFinite(worstCaseMs) ? worstCaseMs : 0,
-    ...(ackError ? { error: ackError } : {}),
-    fields: Object.fromEntries(fields),
-    body,
-  }
-
-  if (archive) await archiveFile(dir, ackName)
-
-  const continues = ok && taskId !== ''
-  if (!values.wait || !continues) {
+  const outcome = typeof payload.outcome === 'string' ? payload.outcome : 'unknown'
+  const taskId = typeof payload.taskId === 'string' ? payload.taskId : ''
+  if (!values.wait || taskId === '') {
     if (values.json) {
-      console.log(JSON.stringify(ack, null, 2))
+      console.log(JSON.stringify({
+        ok: true,
+        questionId,
+        taskId,
+        action,
+        outcome,
+      }, null, 2))
     } else {
-      console.log(formatQuestionAnswerText(ack))
-      if (!ok) {
-        console.error(`error: ${ack.error ?? 'answer request failed'}`)
-        if (action === 'answer') {
-          console.error('the question is still pending; correct the answers and answer it again')
-        }
-      }
+      console.log([
+        `question_id: ${questionId}`,
+        `task_id: ${taskId || '(unknown)'}`,
+        `action: ${action}`,
+        `outcome: ${outcome}`,
+      ].join('\n'))
     }
-    return ok ? 0 : 1
+    return EXIT_OK
   }
-
-  // Text mode gets one line of context before the task output; JSON mode prints
-  // only the final payload, so a parser sees exactly one document.
   if (!values.json) console.log(`question ${outcome} for task ${taskId}; continuing to wait for its result...`)
-  const outcomeWait = await awaitTaskOutcome(dir, taskId, checkpointSec, probeMs, archive)
-  return reportAwaitOutcome(outcomeWait, {
-    dir,
-    taskId,
-    checkpointSec,
-    fallbackCwd: '',
-    archive,
-    json: values.json,
-  })
+  const waitOutcome = await waitForTask(client, taskId, checkpointSec)
+  return await reportWaitOutcome(waitOutcome, { taskId, checkpointSec, json: values.json })
 }
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2)
   if (!command || command === '-h' || command === '--help') {
     printUsage()
-    process.exitCode = 0
+    process.exitCode = EXIT_OK
     return
   }
 
+  const json = wantsJson(rest)
   try {
     if (command === 'status') {
       process.exitCode = await cmdStatus(rest)
+    } else if (command === 'sessions') {
+      process.exitCode = await cmdSessions(rest)
     } else if (command === 'session') {
       process.exitCode = await cmdSession(rest)
     } else if (command === 'task') {
@@ -2294,11 +1963,20 @@ async function main() {
     } else {
       console.error(`Unknown command: ${command}`)
       printUsage()
-      process.exitCode = 2
+      process.exitCode = EXIT_UNREACHABLE
     }
   } catch (error) {
+    if (error instanceof CliError) {
+      if (json) {
+        console.log(JSON.stringify({ ok: false, stage: error.stage, error: error.message }, null, 2))
+      } else {
+        console.error(error.message)
+      }
+      process.exitCode = error.exitCode
+      return
+    }
     console.error(error instanceof Error ? error.message : String(error))
-    process.exitCode = 2
+    process.exitCode = EXIT_UNREACHABLE
   }
 }
 

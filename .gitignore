@@ -2,6 +2,7 @@
 # the project (.pnpm-store), so both are local artifacts rather than sources.
 node_modules/
 .pnpm-store/
+.dsh/
 
 # The built bundle is committed (lib/), so that a GitHub install needs no build
 # step. Its source maps are part of that bundle and are committed with it.

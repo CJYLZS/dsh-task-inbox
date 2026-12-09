@@ -1,19 +1,19 @@
 /**
  * Plugin configuration, changeable from cordis.yml.
  *
- * Every field is a deployment choice: which directory the upstream agent writes
- * into, when spent files are archived, and how much model output survives into
- * the result file. Protocol constants — the file names, the frontmatter keys,
- * the atomic-write rule — live in `protocol.ts` and are not configurable,
- * because the upstream agent reads them.
+ * Every field is a deployment choice: which loopback port the HTTP server
+ * listens on, where its discovery file is written, and how much model output
+ * survives into a finished result. The wire protocol itself — routes, status
+ * codes, the Bearer token, the SSE event names — is not configurable, because
+ * the upstream client reads it.
  *
  * A task has no wall clock here. Whether a long turn is still worth waiting for
- * is the upstream agent's decision, made from the progress a `task` query
- * reports; cancelling is the cancel channel's job. A plugin-side deadline could
+ * is the upstream agent's decision, made from the progress an event stream
+ * reports; cancelling is the cancel endpoint's job. A plugin-side deadline could
  * only guess, and guessing wrong kills a healthy long-running turn.
  *
  * Fields are `volatile()` so a settings edit reaches a running plugin instead of
- * remounting it around a live watcher. The schema stays free of `transform()`
+ * remounting it around a live server. The schema stays free of `transform()`
  * and `.check()`: the settings shell rebuilds it from `toJSON()`, where a
  * callback survives only as source text and cannot reference anything.
  */
@@ -28,69 +28,74 @@ const DSH_HOME_DIR_NAME = '.dsh'
 /** Directory name of the inbox inside the harness home. */
 const INBOX_DIR_NAME = 'inbox'
 
+/** Discovery file the client reads to find a running server. */
+const ENDPOINT_FILE_NAME = 'server.json'
+
 /**
- * Resolve the inbox a deployment gets when it names none.
+ * Resolve the discovery file a deployment gets when it names none.
  *
- * A harness-level directory rather than a project one: the inbox is the
- * rendezvous with an upstream agent, and that agent addresses one machine, not
- * one project. Tasks carry their own `cwd`, so nothing about the inbox's
- * location constrains where work happens.
+ * A harness-level file rather than a project one: the endpoint is the rendezvous
+ * with an upstream agent, and that agent addresses one machine, not one project.
+ * Tasks carry their own `cwd`, so nothing about the file's location constrains
+ * where work happens.
  *
- * The order — `DSH_INBOX_DIR`, then `$DSH_HOME/inbox`, then `~/.dsh/inbox` — is
- * the one `skills/dsh-worker/scripts/dsh-inbox.mjs` resolves, so an operator who
- * exports a variable once gets both sides of the protocol pointing at the same
- * directory. A bare variable is used verbatim, like the client's `--dir`: this
- * side never rewrites a path the other side composed.
- * @param env - environment to read `DSH_INBOX_DIR` and `DSH_HOME` from.
- * @returns the default inbox directory.
+ * The order — `DSH_INBOX_ENDPOINT`, then `$DSH_INBOX_DIR/server.json`, then
+ * `$DSH_HOME/inbox/server.json`, then `~/.dsh/inbox/server.json` — keeps the
+ * client and this server resolving the same file from one exported variable. A
+ * bare variable is used verbatim: this side never rewrites a path the other side
+ * composed.
+ * @param env - environment to read the variables from.
+ * @returns the default discovery file path.
  */
-export function defaultInboxDir(env: NodeJS.ProcessEnv = process.env): string {
-  const named = env.DSH_INBOX_DIR?.trim()
+export function defaultEndpointFile(env: NodeJS.ProcessEnv = process.env): string {
+  const named = env.DSH_INBOX_ENDPOINT?.trim()
   if (named !== undefined && named !== '') return named
+  const inbox = env.DSH_INBOX_DIR?.trim()
+  if (inbox !== undefined && inbox !== '') return join(inbox, ENDPOINT_FILE_NAME)
   const configured = env.DSH_HOME?.trim()
   const home = configured !== undefined && configured !== '' ? configured : join(homedir(), DSH_HOME_DIR_NAME)
-  return join(home, INBOX_DIR_NAME)
+  return join(home, INBOX_DIR_NAME, ENDPOINT_FILE_NAME)
 }
 
 /** Resolved plugin configuration. */
 export interface InboxConfig {
-  /** Configured inbox directory; empty means "none named", which `autoWatch` may still act on. */
-  inboxDir: string
+  /** Loopback port to listen on; `0` asks the OS for an ephemeral one. */
+  port: number
   /**
-   * Watch the default inbox at load even though `inboxDir` names none.
+   * Start the HTTP server at load even though nobody typed `/inbox on`.
    *
-   * `true` by default, so a worker deployment is listening after a restart
-   * without anyone typing a command. Setting it to `false` keeps a deployment
-   * inert at load unless it names a directory or exports `DSH_INBOX_DIR`.
+   * `true` by default, so a worker deployment is serving after a restart without
+   * anyone touching it. Setting it to `false` keeps a deployment inert until the
+   * command starts it, which is what a harness that is not serving an upstream
+   * agent wants.
    */
-  autoWatch: boolean
-  /** Move finished files into `archive/` once they are this many hours old; `0` disables. */
-  archiveAfterHours: number
+  autoStart: boolean
+  /** Discovery file the client reads; empty means "resolve the default". */
+  endpointFile: string
   /**
-   * Intercept permission requests raised by a task this inbox is running.
+   * Let the orchestrator answer permission requests raised by a task it dispatched.
    *
-   * When `true`, a task's `approval/request` becomes an `approval-<id>.md` file
-   * for the upstream agent to answer, instead of waiting for someone at the DSH
-   * window. Requests from any other conversation always go to the host's own
-   * answerers, so turning this on never changes how the GUI behaves.
+   * When `true`, a task's `approval/request` becomes an `approval_required`
+   * event for the upstream agent to answer, instead of waiting for someone at
+   * the DSH window. Requests from any other conversation always go to the host's
+   * own answerers, so turning this on never changes how the GUI behaves.
    */
   forwardApprovals: boolean
   /**
-   * Intercept structured user questions raised by a task this inbox is running.
+   * Let the orchestrator answer structured questions raised by a task it dispatched.
    *
-   * When `true`, a task's `user-questions/request` becomes a `question-<id>.md`
-   * file for the upstream agent to answer, instead of blocking on the DSH
+   * When `true`, a task's `user-questions/request` becomes a `question_required`
+   * event for the upstream agent to answer, instead of blocking on the DSH
    * window or failing with `NO_PROVIDER`. Requests from any other conversation
-   * always go to the host's own answerers, so turning this on never changes how
-   * the GUI behaves.
+   * always go to the host's own answerers.
    */
   forwardQuestions: boolean
-  /** Model output kept in a result file; the remainder is cut with a marker. */
+  /** Model output kept in a finished result; the remainder is cut with a marker. */
   maxResultChars: number
-  /** Characters a `task` query may spend on the running task's progress samples. */
+  /** Characters a progress snapshot may spend on the running task's samples. */
   maxProgressChars: number
-  /** Fallback directory scan interval, in milliseconds. */
-  sweepIntervalMs: number
+  /** Finished results kept in memory for later reads; the oldest is evicted. */
+  maxFinishedTasks: number
 }
 
 /**
@@ -100,14 +105,14 @@ export interface InboxConfig {
  * edit reaches a running plugin without remounting it.
  */
 export interface InboxConfigVolatile {
-  inboxDir: Volatile<string>
-  autoWatch: Volatile<boolean>
-  archiveAfterHours: Volatile<number>
+  port: Volatile<number>
+  autoStart: Volatile<boolean>
+  endpointFile: Volatile<string>
   forwardApprovals: Volatile<boolean>
   forwardQuestions: Volatile<boolean>
   maxResultChars: Volatile<number>
   maxProgressChars: Volatile<number>
-  sweepIntervalMs: Volatile<number>
+  maxFinishedTasks: Volatile<number>
 }
 
 /** What the loader hands `apply`: {@link InboxConfig} with its editable fields wrapped. */
@@ -123,60 +128,52 @@ export type InboxConfigInput = Omit<InboxConfig, keyof InboxConfigVolatile> & In
  */
 export function plainConfig(config: InboxConfigInput): InboxConfig {
   return {
-    inboxDir: config.inboxDir.get(),
-    autoWatch: config.autoWatch.get(),
-    archiveAfterHours: config.archiveAfterHours.get(),
+    port: config.port.get(),
+    autoStart: config.autoStart.get(),
+    endpointFile: config.endpointFile.get(),
     forwardApprovals: config.forwardApprovals.get(),
     forwardQuestions: config.forwardQuestions.get(),
     maxResultChars: config.maxResultChars.get(),
     maxProgressChars: config.maxProgressChars.get(),
-    sweepIntervalMs: config.sweepIntervalMs.get(),
+    maxFinishedTasks: config.maxFinishedTasks.get(),
   }
 }
 
 /**
- * Decide what to watch when the plugin loads.
+ * Resolve the discovery file one settings snapshot describes.
  *
- * Watching starts three ways: `autoWatch` (on unless a deployment turns it
- * off), a directory named in `inboxDir`, or an exported `DSH_INBOX_DIR`. All
- * three resolve through {@link defaultInboxDir}, so the directory this side
- * watches and the directory the client script writes into are the same by
- * construction rather than by a second setting an operator has to keep in sync.
- * A deployment that sets `autoWatch: false` and names neither stays inert until
- * `/inbox on`, which is what a harness that is not serving an upstream agent
- * should do.
+ * An explicitly named file wins verbatim; otherwise the environment decides, so
+ * a deployment that exports one variable gets the client and the server pointing
+ * at the same path rather than a second setting an operator must keep in sync.
  * @param settings - resolved configuration.
- * @param env - environment to read `DSH_INBOX_DIR` from.
- * @returns the directory to watch at load, or `undefined` to wait for a command.
+ * @param env - environment to read the fallback variables from.
+ * @returns the absolute-or-relative path the server writes.
  */
-export function startupInboxDir(
+export function resolveEndpointFile(
   settings: InboxConfig,
   env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  if (settings.inboxDir !== '') return settings.inboxDir
-  const named = env.DSH_INBOX_DIR?.trim()
-  if (settings.autoWatch || (named !== undefined && named !== '')) return defaultInboxDir(env)
-  return undefined
+): string {
+  const named = settings.endpointFile.trim()
+  return named === '' ? defaultEndpointFile(env) : named
 }
 
 /**
  * Schema for {@link InboxConfigInput}.
  *
- * The defaults describe a worker that is already listening when it loads:
- * `autoWatch` is on, so the default inbox becomes the rendezvous without anyone
- * typing a command, and a restart is invisible to the upstream. A deployment
- * that is not serving an upstream agent turns that off with `autoWatch: false`
- * while naming no `inboxDir` and exporting no `DSH_INBOX_DIR`, which keeps the
- * plugin inert until `/inbox on`. Archiving is off by default: moving a file the
- * upstream has not read yet is worse than a directory that grows.
+ * The defaults describe a worker that is already serving when it loads:
+ * `autoStart` is on, so the discovery file appears without anyone typing a
+ * command and a restart is invisible to the upstream. A deployment that is not
+ * serving an upstream agent turns that off. The port defaults to `0`, so two
+ * harnesses never fight over a fixed number; the client reads the real one from
+ * the discovery file.
  */
 export const Config = z.object({
-  inboxDir: z.string().default('').volatile(),
-  autoWatch: z.boolean().default(true).volatile(),
-  archiveAfterHours: z.natural().default(0).volatile(),
+  port: z.natural().max(65535).default(0).volatile(),
+  autoStart: z.boolean().default(true).volatile(),
+  endpointFile: z.string().default('').volatile(),
   forwardApprovals: z.boolean().default(true).volatile(),
   forwardQuestions: z.boolean().default(true).volatile(),
   maxResultChars: z.natural().min(1).default(20000).volatile(),
   maxProgressChars: z.natural().min(1).default(2000).volatile(),
-  sweepIntervalMs: z.natural().min(50).default(1000).volatile(),
+  maxFinishedTasks: z.natural().min(1).default(200).volatile(),
 })

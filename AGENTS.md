@@ -8,66 +8,55 @@
 
 ## 目标版本与依赖纪律
 
-- 按 **0.2.2-rc.5** 开发与实测（`C:\Users\<user>\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 的 `desktopVersion` 就是这个值）；peer 只写地板 `>=0.2.2-rc.1`，dev 依赖精确钉版本。
-- **不要用 WSL 里的 `~/.dsh` 判断宿主版本。** WSL 的 `~` 是 `/home/<user>`，那里可能躺着一套更旧的 dsh；Windows 宿主的 profile 与运行时在 `C:\Users\<user>\.dsh`。判版本读 `dsh-runtimes/*/runtime.json`，不要读 `~/.dsh/profiles/node_modules`。
-- **运行时只允许 import 一个 `@deepseek-ai/*` 包：`@deepseek-ai/schemastery`**（`Config` schema）。其余一律 type-only：`dsh-agent` / `dsh-commands` / `dsh-session` / `dsh-api-session-controller` 都带进程级模块状态，第二份副本是首次调用才炸的静默故障。构建后 `lib/index.js` 的 import 列表只有 `@deepseek-ai/schemastery` 和 `node:*`，改动后对一眼。
+- 按 **0.2.2-rc.5** 开发与实测（`C:\Users\<user>\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 的 `desktopVersion`）；peer 只写地板 `>=0.2.2-rc.1`，dev 依赖精确钉版本。
+- **不要用 WSL 里的 `~/.dsh` 判断宿主版本。** Windows 宿主的 profile 与运行时在 `C:\Users\<user>\.dsh`。判版本读 `dsh-runtimes/*/runtime.json`，不要读 `~/.dsh/profiles/node_modules`。
+- **零外部网络框架依赖。** HTTP/SSE 服务端只使用 Node 内置 `node:http`，客户端 `skills/dsh-worker/scripts/dsh-inbox.mjs` 只使用 Node 22+ 原生 `fetch`。
+- **运行时只允许 import 一个 `@deepseek-ai/*` 包：`@deepseek-ai/schemastery`**（`Config` schema）。其余一律 type-only：`dsh-agent` / `dsh-commands` / `dsh-session` / `dsh-api-session-controller` / `dsh-user-questions` 都带进程级模块状态，第二份副本是首次调用才炸的静默故障。构建后 `lib/index.js` 的 import 列表只有 `@deepseek-ai/schemastery` 和 `node:*`，改动后对一眼。
 
-## 协议纪律（上游也读这些）
+## 架构与协议纪律
 
-- **文件协议不是可配置项。** 文件名、frontmatter 键、原子写规则写在 `src/protocol.ts`，上游 agent 按它读；`Config` 只放部署选择（目录、归档、结果上限、进展预算、扫描间隔）。
-- **`cwd` 必填且必须是绝对路径。** 它同时是路由键和沙箱边界：会话的 `workspace-write` 范围是创建时的 `header.cwd`，改 `working-directory` 不会移动这条边界，所以把任务派给 cwd 不匹配的会话必然写到一半失败。
-- **认领靠一次 rename**（`task-<id>.md` → `task-<id>.md.running`），这是跨进程唯一的互斥点。不要改成"读文件 + 内存标记"，那会让两个 DSH 进程同时跑一个任务。
-- **结果必须原子发布**：先写 `.tmp` 再 rename，rename 带 1~3 次短重试（Windows 上杀毒/索引器会短暂占用目标）。
-- **重启不重跑。** 残留的 `.running` 写成 `error` 结果并删除认领文件，不恢复成 `task-*.md`：在半改完的树上重跑 edit 任务，比要求上游重新派单更糟。
-- **`mode` 同时是提示词约定和会话沙箱。** 派单时 `session-port` 会在 `controller.prompt()` 之前往目标会话追加 `sandbox/mode`（`read-only`→`read-only`、`edit`→`workspace-write`、`full-access`→`danger-full-access`），宿主在检查每次能力调用时从这个事件折叠出策略。`edit` 的写边界仍是会话创建时的 `header.cwd`；`full-access` 没有目录边界。不要加 `allowFullAccess` 之类的开关——任务写什么模式就得到什么沙箱。
-- **查询不进任务队列，答案是插件自己的状态。** 任何"等这个任务跑完再说"的实现都是错的：一条查询的期限是 `worst_case_ms`（毫秒级），一个回合可以是分钟级。答案在 `scan()` 里先于收任务生成。
-- **读不懂的查询也要写回答。** `ok: "false"` + `error` 是唯一可接受的失败形态；沉默等于上游永远阻塞。`answerFor()` 用 try/catch 把内部异常也变成一次 `ok:false` 回答。
-- **答案落盘之后才释放认领。** 写失败就留着 `query-*.md.running` 给下一次扫描重试——这一点与任务相反（任务重启不重跑），因为查询是只读的，重答永远安全。
-- **`worst_case_ms` 必须由 `answerBoundMs()` 算**，不要把 1150 写死：它由 `sweepIntervalMs` + watcher 去抖 + rename 重试预算组成，是上游的放弃期限。
-- **取消自成一条通道，不要做成第三种查询。** 查询向外的承诺是"只读、重复回答永远安全"；取消会改变行为，混进去那条承诺就废了。文件是 `cancel-<id>.md` → `cancel-ack-<id>.md`。
-- **取消回执无论接受还是拒绝都要写。** 接受时 `ok: "true"` + `outcome`（`cancelled_queued` / `cancelling_running` / `already_finished` / `unknown`），拒绝时 `ok: "false"` + `error`。不写等于上游永远阻塞，和查询一个道理。
-- **取消的分支各有归属。** 在队列里：`queue.remove()` + 立刻发布 `error` / `cancelled` 结果并释放认领；正在跑：`runningAbort.abort(CANCELLED_ABORT)`，结果由 `execute()` 自己写（回执不等回合收敛）；已有结果：**不许覆盖**，回 `already_finished`；已发布但还没被认领：先赢下那次 claim rename 再删掉（赢了它就进不了队列），同样回 `cancelled_queued`；其余一律 `unknown`，不要猜。判断顺序必须是 队列 → 在跑 → 有结果 → 已发布 → unknown，否则"上游重投一个已完成的任务 id"会被当成可取消而覆盖掉旧结果。
-- **取消 id 不能以 `ack-` 开头**，否则它的请求文件名就是别人的回执名；列 `cancel-` 通道时也要把 `cancel-ack-` 滤掉。
-- **取消的 `reason` 必须落进结果正文。** 两条取消路径（排队中被移除、回合被中止）写的都是固定文案，`reason` 非空时追加一行 `Reason: <reason>`，否则上游写了等于没写。运行中的那条靠 `runningCancelReason` 暂存、`execute()` 结算时读取，结算后随 `runningProgress` 一起清空——不清就会串到下一单。
-- **模型提问是转发通道，和审批一样自成一套文件。** `question-<id>.md` 带完整问题批次与 `progress`，回答是 `question-answer-<id>.md`，回执是 `question-ack-<id>.md`；id 保留 `answer-` / `ack-` 前缀。回答在交给宿主前必须用 `validateQuestionAnswers()` 校验（每个问题恰好一次、`selected` 为字符串数组、`custom` 为字符串）；校验失败只写 `ok: "false"` + `outcome: "unknown"` + `error`，**不撤下未决 `question-<id>.md`**，让上游修正后以同一 id 重投。带时限的 `wait.timed` 只在 `userQuestions.attachWait` 可用时挂 claim，并在 delegate 之前释放；上游取消或宿主中止一律抛 duck-typed `UserQuestionError`（`ASK_CANCELLED` / `ASK_ABORTED`），绝不运行时 import `@deepseek-ai/dsh-user-questions`。
-- **进度只采助手文本，且只存在内存里。** `session-port` 把 `assistant/message` 的文本和 `tool/call` 的工具名同步给 `InboxService` 的 `ProgressBuffer`（容量 50），绝不采 reasoning、工具入参或工具输出：要回答的是"方向对不对"，而工具流量既最占篇幅又最不可信。空文本不算活动，否则只会调工具的回合看起来像在说话。
-- **进度的预算是两道，且从最旧的开始淘汰。** 单条 300 字符，总量由 `maxProgressChars`（默认 2000）约束；`omitted_entries` = 窗口内的条数 − 回答带上的条数，调用方据此知道少看了多少。`progress_limit` 超过 20 按 20 算（夹紧而不是拒绝），`progress_window_sec` 为 0 表示不限窗口。
-- **`progress` 只在 `state === "running"` 时出现**，其余状态连字段都不写：已完成的任务有结果可读，省略字段让旧消费方读到的答案一字不差。
-- **进度缓冲属于一次尝试，不属于 worker。** `execute()` 开头新建、`finally` 里连同 `runningCancelReason` 一起清空；留着它就会让下一单的 `task` 查询看到上一单的采样。
-- **每个任务一个 `AbortController`，不要直接传 lifetime。** 端口要靠 abort reason 区分"插件停了"（`plugin-stopped`）和"上游取消了"（`cancelled`），两者对上游的含义相反。也不要图省事用 `AbortSignal.any`：它留不下原因，而且每跑一个任务就在 lifetime 上挂一个监听器。
-- **归档只动成品文件。** 只有 `result-*`、`answer-*`、`cancel-ack-*`、`approval-ack-*`、`question-ack-*` 会被按年龄移进 `archive/YYYY-MM/`；`task-*`、`query-*`、`cancel-*`、`approval-*`、`approval-decision-*`、`question-*`、`question-answer-*`、`.running` 认领、`.tmp` 写入一律不动——没被读过的请求是还没做完的活。`archiveAfterHours` 默认 0（关闭）。
-- **归档会让 `task` 查询答 `unknown`**，因为查询读的是结果文件。这是有意的取舍，文档里必须写着。
+- **纯内存编排 + 本地回环 HTTP/SSE。** 业务编排全在 `src/worker-engine.ts`（无 HTTP/文件系统耦合），传输层在 `src/http-server.ts`（`node:http`）。任务结果**不落盘**（DSH 自身已持久化所有会话），只在内存中保留最近 `maxFinishedTasks` 条（默认 200）LRU 缓存。
+- **HTTP 契约不是可配置项。** 路由、状态码、Bearer 认证与 SSE 事件名固定写在 `src/http-server.ts`，上游客户端按它消费；`Config` 只放部署选择（`port`、`autoStart`、`endpointFile`、`forwardApprovals`、`forwardQuestions`、`maxResultChars`、`maxProgressChars`、`maxFinishedTasks`）。
+- **发现文件（`server.json`）原子写与安全清理。** 服务监听 `127.0.0.1`（默认 `port: 0` 随机端口），启动后先写 `.tmp` 再原子 `rename` 到发现文件（POSIX 上 `chmod 0o600`），内容为 `{ version, url, port, pid, token, startedAt }`。`stop()` 清理发现文件前**必须校验文件中的 `pid` 和 `token` 与自身一致**，绝不误删新启动实例刚写出的文件。
+- **回环安全三道防线**：
+  1. 只绑 `127.0.0.1`，不暴露外网接口；
+  2. 校验 `Host` 头仅允许 `127.0.0.1` / `localhost`（可带端口），其余一律 `403`（防 DNS rebinding）；
+  3. 所有 `/v1/*` 请求校验 `Authorization: Bearer <token>`（32 字节随机 hex，`timingSafeEqual` 常量时间比较，失败返回 `401`）；请求体默认上限 2 MiB，超限返回 `413`。
+- **`cwd` 必填且必须是绝对路径。** 它同时是路由键和沙箱边界：会话的 `workspace-write` 范围是创建时的 `header.cwd`，把任务派给 cwd 不匹配的会话必然写到一半失败。
+- **`mode` 同时是提示词约定和会话沙箱。** `session-port` 在 `controller.prompt()` 之前往目标会话追加 `sandbox/mode`（`read-only`→`read-only`、`edit`→`workspace-write`、`full-access`→`danger-full-access`）。不要加 `allowFullAccess` 之类的开关——任务写什么模式就得到什么沙箱。
+- **SSE 订阅必须同步推送初始快照。** `subscribeTask(id)` 建立连接后立刻发一次 `snapshot` 事件（若任务已终结则发 `finished` 并关闭流），消除 `POST /v1/tasks` 与 `GET /v1/tasks/:id/events` 之间的竞态；空闲连接每 15 秒发一次 `: ping` 注释行（定时器必须 `.unref()`），`stop()` 时主动关闭所有活跃流。
+- **取消的四个分支与判断顺序固定。** `cancelTask()` 判断顺序必须是：排队中（`cancelled_queued`，立即写 `error`/`cancelled` 结果）→ 运行中（`cancelling_running`，中止该任务的 `AbortController`，由 `execute()` 结算结果）→ 已完成（`already_finished`，绝不覆盖旧结果）→ `unknown`。`reason` 非空时追加 `Reason: <reason>` 到结果正文；运行中取消且工具调用数为 0 时追加会话污染提示。
+- **审批与提问转发。** 仅拦截本插件派发会话的 `approval/request` 和 `user-questions/request`，其他 GUI 会话不受影响。提问回答交付前必须经 `validateQuestionAnswers()` 校验；校验失败返回 `400` 且**保留未决提问**，让上游修正后以同一 id 重投。带时限的 `wait.timed` 仅在 `userQuestions.attachWait` 可用时挂 claim 并在 delegate 前释放；取消/中止一律抛 duck-typed `UserQuestionError`（`ASK_CANCELLED` / `ASK_ABORTED`），绝不运行时 import `@deepseek-ai/dsh-user-questions`。`GET /v1/approvals/:id` 和 `GET /v1/questions/:id` 返回未决详情（非未决返回 `404`），`POST` 成功响应必须带 `taskId` 供客户端 `--wait` 无缝续接 SSE。
+- **进度采样只在内存里，且属于单次尝试。** `ProgressBuffer`（容量 50）采助手文本（每条 300 字符，总预算 `maxProgressChars` 默认 2000，超限淘汰最旧）、`phase`、`last_stream_chunk_sec_ago`、`turn_reasoning_tokens`、`turn_output_tokens` 与 `recent_tools`（最近 5 次，每条 hint ≤40 字符，绝不采工具参数/输出或 reasoning 原文）。`progress` 只在 `state === "running"` 时出现；`execute()` 开头新建、`finally` 里连同 `runningCancelReason` 一起清空。
+- **每个任务一个 `AbortController`，不要直接传 lifetime。** 端口靠 abort reason 区分 `plugin-stopped` 和 `cancelled`；不要用 `AbortSignal.any`（丢 reason 且容易泄漏监听）。
 
 ## 调度纪律
 
-- **扫描顺序是 cancel → approval decision → question answer → query → task**，并且 `scan()` 有重入守卫：两次并发扫描会把同一条查询答两遍、抢同一个认领。取消排在最前，是为了不出现"取消已经读到了，它指名的任务却还是开跑了"。审批决定与提问回答都排在新任务之前，因为它们各自阻塞着一个正在等待的回合。
-- **串行是设计，不是限制。** 一个对话不能同时跑两个回合；队列严格 FIFO 且拒绝重复 id。
-- **忙就拒绝，不排队。** 指名会话 `status === 'running'` 时立刻回 `error`：两个上游往同一会话塞指令会互相插队，回答无法归属。这是用户明确要的语义，不要改成"等它空闲再塞"。
-- **回合归属靠"订阅在投递之前"。** `session/event` 的监听必须在 `prompt()` 之前装上，然后取之后的第一个 `turn/start` 作为本次回合；事后读日志需要一条本插件不拥有的 durable cut。
-- **结算幂等。** 取消和 `turn/end` 两条路径都可能先到，`finish()` 只允许结算一次，并且要同时摘掉监听与 abort 回调。
-- **未知的 `TurnEndReason` 按 `error` 报**，不按 `done`：`TurnEndReasonMap` 是 merge-extensible 的，认不出的终止原因正是上游应该自己看一眼摘要的时候。
-- **任务没有硬超时，是否中断由上游决定。** 回合只由 `turn/end` 或 `options.signal`（上游 `cancel`、插件停止 `plugin-stopped`）结束，插件不设任何按时间触发的取消；`timeout_sec` 已不是协议字段，旧上游发来按未知键忽略。客户端（`dsh-inbox.mjs`）的检查点到期只自动发一次 `task` 查询、把 `progress` 交回主 Agent 并以退出码 `3` 返回，绝不取消任务——继续 `wait` 还是 `cancel` 由主 Agent 判断。
+- **跨会话并发，同会话串行 FIFO。** 无 `sessionId` 的任务各自独占临时 lane 并发执行；同一 `sessionId` 的任务在同 lane 严格 FIFO 排队。
+- **外部占用忙就拒绝，不排队。** 指名会话在收件箱之外正处于 `running` 时立刻结算为 `error`（`session-busy`），绝不往别人的对话插队。
+- **回合归属靠"订阅在投递之前"。** `session/event` 监听必须在 `prompt()` 之前装上，取之后的第一个 `turn/start` 作为本次回合。
+- **结算幂等，未知 `TurnEndReason` 按 `error` 报。**
+- **任务没有硬超时，是否中断由上游决定。** 插件不设按时间触发的任务取消；客户端 `--checkpoint` 到期只查询进度并以退出码 `3` 返回，绝不取消任务。
 
 ## 宿主能力
 
-- **建会话/投提示一律走 `ctx.sessionController`**（`create` / `prompt`），那是 GUI 自己在用的路径，会带上 preset、模型路由与工作区记账；自己拼 `ctx.agents.create` 会造出没有工具的会话。它随 web/desktop bundle 安装，因此**不做硬注入**：`ctx.get('sessionController')` 取不到时，把这一单写成 `error` 结果，而不是让插件加载失败。
-- **新会话必须挂到任务 cwd 对应的工作区**（`ctx.get('workspaceRegistry').create(cwd)` 是"创建或复用"，先 `mkdir` 满足它要求目录已存在）。不挂的会话落在 GUI 的「未分组」里，用户看不到也接管不了——那正好抹掉"DSH 作为 Worker 可被观察"的全部意义。没有 workspaceRegistry 的组成才退回 `create({ cwd })`。
-- **`commands` 与 `agents` 是硬注入。** 没有命令注册表就没人能开关监听器，加载一个惰性插件比加载失败更糟。
-- **加载即监听由 `startupInboxDir()` 决定**：`inboxDir` 非空 → 用它；否则 `autoWatch` 或非空的 `DSH_INBOX_DIR` → `defaultInboxDir()`；都没有就保持惰性。`defaultInboxDir()` 的优先级（`DSH_INBOX_DIR` > `$DSH_HOME/inbox` > `~/.dsh/inbox`）必须和 `skills/dsh-worker/scripts/dsh-inbox.mjs` 一致，改一边就得改另一边。
-- **注册一律进 `ctx.effect`。** `ctx.commands.register(...)` 的 disposer 与 watcher 的停止函数都必须挂在 effect 上，否则第二次 `apply()`（HMR、重载、`replace`）会现形。
+- **建会话/投提示一律走 `ctx.sessionController`**（`create` / `prompt`），不做硬注入：`ctx.get('sessionController')` 缺失时该任务报 `error`，不阻塞插件加载。
+- **新会话必须挂到任务 `cwd` 对应的工作区**（`ctx.get('workspaceRegistry').create(cwd)`，先 `mkdir`）；没有 `workspaceRegistry` 时退回 `create({ cwd })`。
+- **`commands` 与 `agents` 是硬注入。** `listSessions()` 通过 `ctx.agents.list()` 汇总会话列表。
+- **发现文件路径解析顺序固定**：插件 `endpointFile` 非空 → 直接使用；否则 `DSH_INBOX_ENDPOINT` > `$DSH_INBOX_DIR/server.json` > `$DSH_HOME/inbox/server.json` > `~/.dsh/inbox/server.json`。该顺序必须与 `skills/dsh-worker/scripts/dsh-inbox.mjs` 保持一致。
+- **注册一律进 `ctx.effect`。** `/inbox` 命令 disposer 与 HTTP server 的 `stop()` 都挂在 effect 上，保证重载/卸载无残留监听与句柄。
 
 ## 测试
 
-- `pnpm test` 就是 `node --test "test/**/*.test.ts"`：Node 24 原生剥离类型，**不要引入 tsx**；插件代码里不要用 `enum`、参数属性（`constructor(readonly x)`）这类不可擦除语法——它们会让测试以 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` 直接挂掉，而 `tsc` 完全看不出来。
-- 决策（路由、忙拒绝、终止原因映射、截断）用假 `SessionPort` 覆盖；目录行为（认领、扫描过滤、原子发布）用真实临时目录覆盖。只有"宿主真的这样装配"（命令出现在 UI 里、prompt 真的进了会话、回合真的收敛）才留给真机验证。
-- 测试文件结束后必须 `service.stop()`，否则 watcher 与定时器会留在事件循环里。
+- `pnpm test` 即 `node --test "test/**/*.test.ts"`：Node 24 原生剥离类型，**不要引入 tsx**；源码里不要用 `enum`、参数属性（`constructor(readonly x)`）等不可擦除语法。
+- 编排与路由用假 `SessionPort` 覆盖；HTTP/SSE 与 CLI 端到端测试起真实 `127.0.0.1:0` 回环 `InboxHttpServer`（不写默认用户目录）。
+- 每个测试结束后必须 `await server.stop()` / `engine.stop()`，否则打开的 socket 与定时器会挂死事件循环。
 
 ## 真机验证（隔离在 `D:\dsh-verify\`）
 
-- **不要动 `C:\Users\<user>\.dsh`**（用户的 desktop profile 与全部会话都在里面）。每次验证用独立 `DSH_HOME`，起服务前先断言它落在 `D:\dsh-verify\` 之下。
-- 隔离 Web profile 必须自带 provider patch（只复制凭据不够，模型目录会是空的），并且用高位端口；服务是常驻进程，`run_in_background` + 重定向日志，不要对启动它的 job 用 `wait: true`。
-- 验证清单至少包含：`/inbox on <dir>` 后 watcher 真的起来；`autoWatch: true`（或导出 `DSH_INBOX_DIR`）时不用命令就已经在监听；投一个空 `session_id` 的任务会新开会话并跑完；带上一单的 `session_id` 能接着同一对话；指名一个正在跑的会话会立刻拿到 `error` 结果；结果文件的 `session_id` / `duration_sec` / 摘要都对；投一个 `kind: "status"` 查询能在任务跑着的时候拿到 `answer-*.md`，并且 `worst_case_ms` 与实际耗时相符；对正在跑的任务投 `kind: "task"` 查询能拿到 `progress`（`recent` 里有这一回合说过的话、`tool_calls` 与 `last_tool` 对得上、`session_id` 是那一单），且结果出来之后再查就没有 `progress` 了；投一个带 `reason` 的 `cancel-*.md`，结果正文里出现 `Reason:`；`archiveAfterHours` 打开后过期的结果落到 `archive/YYYY-MM/` 而输入文件一个没动。
+- **不要动 `C:\Users\<user>\.dsh`**。真机验证用独立 `DSH_HOME`（断言在 `D:\dsh-verify\` 下）。
+- 验证清单：插件加载即自动监听并写出 `server.json`；`/inbox status` / `/inbox off` / `/inbox on [port]` 正常切换与清理发现文件；`dsh-inbox.mjs status`、`sessions`、`session <id>`、`dispatch`、`wait`（含 checkpoint）、`approve`/`reject`、`answer`、`cancel` 端到端跑通。
 
 ## 搜索
 
-- 搜索一律用 `rg -n`，从**尽可能窄**的路径起步（先包、再子目录、再具体文件），不要从仓库根开始扫。
+- 搜索从尽可能窄的路径起步（先包、再子目录、再具体文件），不要从大仓库根开始扫。

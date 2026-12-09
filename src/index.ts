@@ -1,31 +1,25 @@
 /**
- * Turn a conversation into a file-driven worker for another agent.
+ * Turn a conversation into a local HTTP worker for another agent.
  *
  * The upstream agent — whatever orchestrates the work — never talks to this
- * conversation's model. It writes `task-<id>.md` into one directory, waits for
- * `result-<id>.md`, and moves on. The heavy work (searching a tree, editing
- * files, running tests) happens here, and only the summary travels back, which
- * is the whole point: the orchestrator's context stays small.
+ * conversation's model. It reads a discovery file, submits a task over loopback
+ * HTTP, and follows that task's Server-Sent Events until the summary arrives.
+ * The heavy work (searching a tree, editing files, running tests) happens here,
+ * and only the summary travels back, which is the whole point: the
+ * orchestrator's context stays small.
  *
- * It can also ask what became of a dispatch. `query-<id>.md` is answered from
- * this plugin's own state — no model, no queue — into `answer-<id>.md`, so an
- * orchestrator that lost a result can tell "still queued" from "never seen"
- * without waiting out a task it cannot see. A `task` query answered while the
- * turn is still running also reports what that turn is doing, sampled from the
- * session events this process already receives.
+ * A task says what to do and where. It names an absolute `cwd` and optionally a
+ * `session_id`; an empty id starts a new conversation in that directory, a named
+ * one continues exactly that conversation. Because the sandbox boundary of a
+ * conversation is the `cwd` it was created with, the directory a task names and
+ * the conversation that runs it are the same fact seen twice — a task can never
+ * be routed to a conversation that cannot write where it was told to work.
  *
- * And it can abandon one. `cancel-<id>.md` names a task to stop — queued or
- * already running — and `cancel-ack-<id>.md` reports what happened to it. That
- * is the only channel whose handling is not a read, which is exactly why it is
- * separate from the query channel rather than a third query kind.
- *
- * Routing is by task content, not by plugin instance. A task names a `cwd` and
- * optionally a `session_id`; an empty id starts a new conversation in that
- * directory, a named one continues exactly that conversation. Because the
- * sandbox boundary of a conversation is the `cwd` it was created with, the
- * directory a task names and the conversation that runs it are the same fact
- * seen twice — a task can never be routed to a conversation that cannot write
- * where it was told to work.
+ * Three things make the surface usable by an orchestrator that is not a person:
+ * a `snapshot` event delivered the moment a stream opens (so a client can never
+ * miss the race between submitting a task and watching it), `approval_required`
+ * and `question_required` events for the two ways a turn blocks on a decision,
+ * and a `finished` event that closes the stream.
  *
  * @module dsh-task-inbox
  */
@@ -35,52 +29,73 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-workspace'
-import { plainConfig, startupInboxDir, type InboxConfig, type InboxConfigInput } from './config.ts'
-import { InboxService } from './inbox-service.ts'
+import {
+  plainConfig,
+  resolveEndpointFile,
+  type InboxConfig,
+  type InboxConfigInput,
+} from './config.ts'
+import { InboxHttpServer } from './http-server.ts'
 import { inboxCommand } from './command.ts'
 import { createSessionPort } from './session-port.ts'
+import { WorkerEngine } from './worker-engine.ts'
 
-export { Config, defaultInboxDir, plainConfig, startupInboxDir } from './config.ts'
+export { Config, defaultEndpointFile, plainConfig, resolveEndpointFile } from './config.ts'
 export type { InboxConfig, InboxConfigInput } from './config.ts'
 export {
-  APPROVAL_ACK_PREFIX,
-  APPROVAL_DECISION_PREFIX,
-  APPROVAL_PREFIX,
-  ARCHIVE_DIR_NAME,
-  QUESTION_ACK_PREFIX,
-  QUESTION_ANSWER_PREFIX,
-  QUESTION_PREFIX,
-  RESERVED_APPROVAL_ID_PREFIXES,
-  RESERVED_QUESTION_ID_PREFIXES,
-  answerFileName,
-  approvalAckFileName,
-  approvalDecisionFileName,
-  approvalFileName,
-  cancelAckFileName,
-  cancelFileName,
-  formatResult,
-  isApprovalId,
-  isFileId,
-  isQuestionId,
-  parseResult,
-  parseTask,
-  queryFileName,
-  questionAckFileName,
-  questionAnswerFileName,
-  questionFileName,
-  resultFileName,
-  taskFileName,
-} from './protocol.ts'
+  DEFAULT_MAX_BODY_BYTES,
+  ENDPOINT_VERSION,
+  EVENT_STREAM_PING_INTERVAL_MS,
+  InboxHttpServer,
+} from './http-server.ts'
+export type { InboxEndpoint, InboxHttpServerOptions, InboxHttpStatus } from './http-server.ts'
+export {
+  DEFAULT_MAX_FINISHED_TASKS,
+  ENGINE_APPROVAL_DECISIONS,
+  ENGINE_QUESTION_ACTIONS,
+  WorkerEngine,
+} from './worker-engine.ts'
 export type {
-  InboxResult,
-  InboxTask,
-  PublishedResult,
-  ResultStatus,
-  TaskMode,
-} from './protocol.ts'
-export { formatAnswer, parseQuery, QUERY_KINDS, SESSION_STATES } from './query.ts'
-export { CANCEL_OUTCOMES, formatCancelAck, parseCancel } from './cancel.ts'
-export type { CancelAck, CancelOutcome, InboxCancel } from './cancel.ts'
+  AnswerApprovalResult,
+  AnswerQuestionResult,
+  ApprovalDecisionInput,
+  EngineApprovalDecision,
+  EngineQuestionAction,
+  EngineTaskState,
+  FinishedTaskResult,
+  PendingApprovalPayload,
+  PendingQuestionPayload,
+  QuestionAnswerInput,
+  SessionView,
+  SubmitTaskFailureCode,
+  SubmitTaskInput,
+  SubmitTaskResult,
+  TaskEvent,
+  TaskEventListener,
+  TaskView,
+  TaskViewOptions,
+  WorkerEngineConfig,
+  WorkerEngineLogger,
+  WorkerEngineOptions,
+  WorkerStatus,
+} from './worker-engine.ts'
+export { RESULT_STATUSES, TASK_MODES, isFileId, truncateResult } from './protocol.ts'
+export type { InboxTask, ResultStatus, TaskMode } from './protocol.ts'
+export { makeApprovalId } from './approval.ts'
+export type { InboxApprovalRequest } from './approval.ts'
+export { QUESTION_ACTIONS, makeQuestionId, validateQuestionAnswers } from './question.ts'
+export type {
+  AskUserQuestionAnswerItem,
+  AskUserQuestionIntent,
+  AskUserQuestionItem,
+  AskUserQuestionOption,
+  InboxQuestionAnswer,
+  InboxQuestionRequest,
+  QuestionAction,
+  QuestionAnswerItem,
+} from './question.ts'
+export { CANCEL_OUTCOMES } from './cancel.ts'
+export type { InboxCancel } from './cancel.ts'
 export {
   contextRatio,
   liveContextLevel,
@@ -104,61 +119,6 @@ export type {
   CompactionEngineLike,
 } from './compaction.ts'
 export {
-  APPROVAL_ACK_OUTCOMES,
-  APPROVAL_DECISIONS,
-  formatApprovalAck,
-  formatApprovalDecision,
-  formatApprovalRequest,
-  makeApprovalId,
-  parseApprovalDecision,
-  parseApprovalRequest,
-} from './approval.ts'
-export type {
-  ApprovalAck,
-  ApprovalAckOutcome,
-  ApprovalDecision,
-  ApprovalDecisionParseResult,
-  ApprovalRequestParseResult,
-  InboxApprovalDecision,
-  InboxApprovalRequest,
-} from './approval.ts'
-export {
-  QUESTION_ACK_OUTCOMES,
-  QUESTION_ACTIONS,
-  formatQuestionAck,
-  formatQuestionAnswer,
-  formatQuestionRequest,
-  makeQuestionId,
-  parseQuestionAnswer,
-  parseQuestionRequest,
-  validateQuestionAnswers,
-} from './question.ts'
-export type {
-  AskUserQuestionAnswerItem,
-  AskUserQuestionIntent,
-  AskUserQuestionItem,
-  AskUserQuestionOption,
-  InboxQuestionAnswer,
-  InboxQuestionRequest,
-  QuestionAck,
-  QuestionAckOutcome,
-  QuestionAction,
-  QuestionAnswerItem,
-  QuestionAnswerParseResult,
-  QuestionRequestParseResult,
-} from './question.ts'
-export type {
-  InboxAnswer,
-  InboxQuery,
-  QueryKind,
-  SessionPayload,
-  SessionState,
-  StatusPayload,
-  TaskPayload,
-  TaskResult,
-  TaskState,
-} from './query.ts'
-export {
   PROGRESS_BUFFER_CAPACITY,
   PROGRESS_DEFAULT_LIMIT,
   PROGRESS_ENTRY_CHARS,
@@ -178,8 +138,6 @@ export type {
   RecentToolCall,
   StreamPhase,
 } from './progress.ts'
-export { answerBoundMs } from './inbox-service.ts'
-export type { InboxStatus } from './inbox-service.ts'
 export { COMPACT_WITHOUT_SESSION, composePrompt, dispatchTask } from './dispatch.ts'
 export type {
   ApprovalAnswer,
@@ -188,6 +146,8 @@ export type {
   QuestionAnswerResult,
   QuestionRequestInfo,
   SessionPort,
+  SessionStatus,
+  SessionSummary,
 } from './dispatch.ts'
 
 /** Plugin identity in cordis diagnostics. */
@@ -196,7 +156,7 @@ export const name = 'task-inbox'
 /**
  * Services this plugin cannot work without.
  *
- * `commands` is the only way an operator starts and stops the watcher, so a
+ * `commands` is the only way an operator starts and stops the server, so a
  * profile that mounts no command registry has no way to use the plugin at all —
  * failing the load is more useful than loading something inert. `agents` answers
  * the busy question and owns cancellation.
@@ -210,31 +170,52 @@ export const name = 'task-inbox'
 export const inject = ['commands', 'agents']
 
 /**
- * Mount the worker and its command.
+ * Mount the server and its command.
  * @param ctx - plugin context.
  * @param config - the configuration the loader holds, whose editable fields it
  * rewrites in place.
  */
 export function apply(ctx: Context, config: InboxConfigInput): void {
   const resolve = (): InboxConfig => plainConfig(config)
-  const service = new InboxService({
-    port: createSessionPort(ctx),
-    config: resolve,
-    logger: { warn: message => { ctx.logger.warn(message) } },
+  const logger = {
+    warn: (message: string): void => { ctx.logger.warn(message) },
+  }
+  const server = new InboxHttpServer({
+    // One engine per start: a stopped worker is terminal, so `/inbox on` after
+    // `/inbox off` must begin from a clean one rather than revive the old
+    // lifetime signal.
+    createEngine: () => new WorkerEngine({
+      port: createSessionPort(ctx),
+      config: resolve,
+      logger,
+    }),
+    endpointFile: () => resolveEndpointFile(resolve()),
+    logger,
   })
-  ctx.effect(() => () => { void service.stop() }, 'dsh-task-inbox: watcher lifetime')
-  ctx.effect(() => ctx.commands.register(inboxCommand(service, resolve)), 'dsh-task-inbox: command')
+  ctx.effect(() => () => { void server.stop() }, 'dsh-task-inbox: server lifetime')
+  ctx.effect(() => ctx.commands.register(inboxCommand(server, resolve)), 'dsh-task-inbox: command')
 
-  // Watching from load is what makes a restart invisible to the upstream: it
-  // keeps writing into the same directory and never learns that this process is
-  // a new one. `startupInboxDir` owns the decision; `autoWatch` is on by
-  // default, so a deployment watches from the start unless it opts out, names a
-  // directory, or exports `DSH_INBOX_DIR` — the variable the client script
-  // already resolves.
-  const dir = startupInboxDir(resolve())
-  if (dir !== undefined) {
-    void service.start(dir).catch((error: unknown) => {
-      ctx.logger.warn(`dsh-task-inbox: cannot watch ${JSON.stringify(dir)} at load: ${String(error)}`)
+  // Serving from load is what makes a restart invisible to the upstream: it
+  // reads the same discovery file and never learns that this process is a new
+  // one. A deployment that is not serving an agent turns `autoStart` off and
+  // stays inert until `/inbox on`.
+  if (resolve().autoStart) {
+    void server.start(resolve().port).catch((error: unknown) => {
+      logger.warn(`dsh-task-inbox: cannot start the HTTP server at load: ${describe(error)}`)
     })
+  }
+}
+
+/**
+ * Render a thrown value without trusting its string coercion.
+ * @param error - thrown value.
+ * @returns a message safe to log.
+ */
+function describe(error: unknown): string {
+  if (error instanceof Error) return error.message
+  try {
+    return String(error)
+  } catch {
+    return '<unrenderable thrown value>'
   }
 }

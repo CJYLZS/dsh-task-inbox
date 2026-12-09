@@ -1,8 +1,9 @@
 /**
- * Where the inbox lives when nobody names one, and when watching starts.
+ * Where the discovery file lives, and what a deployment gets when it names
+ * nothing.
  *
- * Both answers are shared with the client script, so a wrong default is not a
- * cosmetic problem: the two sides would simply watch different directories.
+ * The answer is shared with the client, so a wrong default is not cosmetic: the
+ * two sides would look for different files and neither would find the other.
  */
 import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
@@ -10,103 +11,130 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   Config,
-  defaultInboxDir,
+  defaultEndpointFile,
   plainConfig,
-  startupInboxDir,
+  resolveEndpointFile,
   type InboxConfig,
   type InboxConfigInput,
 } from '../src/config.ts'
 
-/** Configuration with the watcher switched off, as an inert deployment sets it. */
+/** A plain configuration a test can spread overrides into. */
 const BASE: InboxConfig = {
-  inboxDir: '',
-  autoWatch: false,
-  archiveAfterHours: 0,
+  port: 0,
+  autoStart: false,
+  endpointFile: '',
   forwardApprovals: true,
   forwardQuestions: true,
   maxResultChars: 2000,
   maxProgressChars: 2000,
-  sweepIntervalMs: 60_000,
+  maxFinishedTasks: 200,
 }
 
-test('DSH_INBOX_DIR wins over DSH_HOME', () => {
+test('DSH_INBOX_ENDPOINT names the file exactly', () => {
   assert.equal(
-    defaultInboxDir({ DSH_INBOX_DIR: '/srv/tasks', DSH_HOME: '/srv/home' }),
-    '/srv/tasks',
+    defaultEndpointFile({
+      DSH_INBOX_ENDPOINT: '/srv/workers/server.json',
+      DSH_INBOX_DIR: '/srv/tasks',
+      DSH_HOME: '/srv/home',
+    }),
+    '/srv/workers/server.json',
   )
 })
 
-test('DSH_HOME holds the inbox when no inbox is named', () => {
-  assert.equal(defaultInboxDir({ DSH_HOME: '/srv/home' }), join('/srv/home', 'inbox'))
+test('DSH_INBOX_DIR holds the discovery file when no file is named', () => {
+  assert.equal(
+    defaultEndpointFile({ DSH_INBOX_DIR: '/srv/tasks', DSH_HOME: '/srv/home' }),
+    join('/srv/tasks', 'server.json'),
+  )
+})
+
+test('DSH_HOME holds the inbox when no other variable is set', () => {
+  assert.equal(defaultEndpointFile({ DSH_HOME: '/srv/home' }), join('/srv/home', 'inbox', 'server.json'))
 })
 
 test('the OS home is the last resort', () => {
-  assert.equal(defaultInboxDir({}), join(homedir(), '.dsh', 'inbox'))
+  assert.equal(defaultEndpointFile({}), join(homedir(), '.dsh', 'inbox', 'server.json'))
 })
 
 test('a blank variable counts as unset', () => {
-  assert.equal(defaultInboxDir({ DSH_INBOX_DIR: '   ', DSH_HOME: '' }), join(homedir(), '.dsh', 'inbox'))
+  assert.equal(
+    defaultEndpointFile({ DSH_INBOX_ENDPOINT: '  ', DSH_INBOX_DIR: '', DSH_HOME: '' }),
+    join(homedir(), '.dsh', 'inbox', 'server.json'),
+  )
 })
 
-test('nothing is watched at load when nothing asks for it', () => {
-  assert.equal(startupInboxDir(BASE, {}), undefined)
+test('an explicitly configured file wins over the environment', () => {
+  assert.equal(
+    resolveEndpointFile({ ...BASE, endpointFile: '/srv/explicit/server.json' }, { DSH_INBOX_ENDPOINT: '/srv/env.json' }),
+    '/srv/explicit/server.json',
+  )
 })
 
-test('the schema watches the default inbox at load unless a deployment opts out', () => {
+test('a blank configured file resolves through the environment', () => {
+  assert.equal(
+    resolveEndpointFile(BASE, { DSH_INBOX_DIR: '/srv/tasks' }),
+    join('/srv/tasks', 'server.json'),
+  )
+  assert.equal(
+    resolveEndpointFile({ ...BASE, endpointFile: '   ' }, { DSH_HOME: '/srv/home' }),
+    join('/srv/home', 'inbox', 'server.json'),
+  )
+})
+
+test('the schema defaults describe a worker that serves at load', () => {
   const defaults = plainConfig(Config({}))
-  assert.equal(defaults.autoWatch, true)
-  // The default directory is the one the client script resolves too.
-  assert.equal(startupInboxDir(defaults, { DSH_HOME: '/srv/home' }), join('/srv/home', 'inbox'))
-  assert.equal(startupInboxDir(defaults, {}), join(homedir(), '.dsh', 'inbox'))
+  assert.equal(defaults.port, 0)
+  assert.equal(defaults.autoStart, true)
+  assert.equal(defaults.endpointFile, '')
+  assert.equal(defaults.forwardApprovals, true)
+  assert.equal(defaults.forwardQuestions, true)
+  assert.equal(defaults.maxResultChars, 20000)
+  assert.equal(defaults.maxProgressChars, 2000)
+  assert.equal(defaults.maxFinishedTasks, 200)
 })
 
-test('autoWatch: false keeps a deployment inert until a directory is named', () => {
-  const optedOut = plainConfig(Config({ autoWatch: false }))
-  assert.equal(optedOut.autoWatch, false)
-  assert.equal(startupInboxDir(optedOut, {}), undefined)
-  // Opting out of the default does not disable the two explicit ways in.
-  assert.equal(startupInboxDir({ ...optedOut, inboxDir: '/srv/tasks' }, {}), '/srv/tasks')
-  assert.equal(startupInboxDir(optedOut, { DSH_INBOX_DIR: '/srv/tasks' }), '/srv/tasks')
+test('the schema carries an explicit deployment choice unchanged', () => {
+  const configured = plainConfig(Config({
+    port: 8765,
+    autoStart: false,
+    endpointFile: '/srv/server.json',
+    forwardApprovals: false,
+    forwardQuestions: false,
+    maxResultChars: 100,
+    maxProgressChars: 50,
+    maxFinishedTasks: 3,
+  }))
+  assert.deepEqual(configured, {
+    port: 8765,
+    autoStart: false,
+    endpointFile: '/srv/server.json',
+    forwardApprovals: false,
+    forwardQuestions: false,
+    maxResultChars: 100,
+    maxProgressChars: 50,
+    maxFinishedTasks: 3,
+  })
 })
 
-test('a named directory is watched at load', () => {
-  assert.equal(startupInboxDir({ ...BASE, inboxDir: '/srv/tasks' }, {}), '/srv/tasks')
-})
-
-test('a named directory wins over autoWatch', () => {
-  assert.equal(
-    startupInboxDir({ ...BASE, inboxDir: '/srv/tasks', autoWatch: true }, { DSH_INBOX_DIR: '/srv/other' }),
-    '/srv/tasks',
-  )
-})
-
-test('autoWatch watches the default directory', () => {
-  assert.equal(
-    startupInboxDir({ ...BASE, autoWatch: true }, { DSH_HOME: '/srv/home' }),
-    join('/srv/home', 'inbox'),
-  )
-})
-
-test('exporting DSH_INBOX_DIR is enough on its own', () => {
-  assert.equal(startupInboxDir(BASE, { DSH_INBOX_DIR: '/srv/tasks' }), '/srv/tasks')
-})
-
-test('a blank DSH_INBOX_DIR does not start the watcher', () => {
-  assert.equal(startupInboxDir(BASE, { DSH_INBOX_DIR: ' ' }), undefined)
-})
-
-test('the plain configuration carries the approval and question forwarder switches', () => {
+test('the plain configuration reads every volatile wrapper', () => {
   const input = {
-    ...BASE,
+    port: { get: () => 9000 },
+    autoStart: { get: () => false },
+    endpointFile: { get: () => '/srv/server.json' },
     forwardApprovals: { get: () => false },
     forwardQuestions: { get: () => false },
-    inboxDir: { get: () => '/srv/tasks' },
-    autoWatch: { get: () => false },
-    archiveAfterHours: { get: () => 0 },
-    maxResultChars: { get: () => 2000 },
-    maxProgressChars: { get: () => 2000 },
-    sweepIntervalMs: { get: () => 1000 },
+    maxResultChars: { get: () => 123 },
+    maxProgressChars: { get: () => 45 },
+    maxFinishedTasks: { get: () => 6 },
   } as unknown as InboxConfigInput
-  assert.equal(plainConfig(input).forwardApprovals, false)
-  assert.equal(plainConfig(input).forwardQuestions, false)
+  assert.deepEqual(plainConfig(input), {
+    port: 9000,
+    autoStart: false,
+    endpointFile: '/srv/server.json',
+    forwardApprovals: false,
+    forwardQuestions: false,
+    maxResultChars: 123,
+    maxProgressChars: 45,
+    maxFinishedTasks: 6,
+  })
 })

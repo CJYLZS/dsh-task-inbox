@@ -1,47 +1,46 @@
 # dsh-task-inbox bundle patch: one row, no official row takeover.
 #
-# The plugin adds one slash command (`/inbox`) and owns one directory watcher.
-# It registers no tool name and replaces no existing row, so a profile can add
-# it alongside any other plugin.
+# The plugin adds one slash command (`/inbox`) and owns one loopback HTTP
+# server. It registers no tool name and replaces no existing row, so a profile
+# can add it alongside any other plugin.
 #
-# A worker listens as soon as it loads: `autoWatch` is on, so the default inbox
-# ($DSH_INBOX_DIR, else $DSH_HOME/inbox, else ~/.dsh/inbox) is watched without
-# anyone typing a command, and a restart is invisible to the upstream. The other
-# two ways to pick the directory are naming `inboxDir` and exporting
-# `DSH_INBOX_DIR` — the variable the bundled client script resolves too. A
-# harness that is not serving an upstream agent stays inert by setting
-# `autoWatch: false` and naming neither.
+# A worker serves as soon as it loads: `autoStart` is on, so a server binds an
+# ephemeral loopback port and publishes its discovery file without anyone typing
+# a command, and a restart is invisible to the upstream. The client resolves that
+# file through $DSH_INBOX_ENDPOINT, else $DSH_INBOX_DIR/server.json, else
+# $DSH_HOME/inbox/server.json, else ~/.dsh/inbox/server.json. A harness that is
+# not serving an upstream agent stays inert by setting `autoStart: false` and
+# waiting for `/inbox on`.
 - insert:
     - id: task-inbox
       name: 'dsh-task-inbox'
       config:
-        # Absolute directory the upstream agent writes task files into.
-        # Empty means "no directory named here"; see `autoWatch`.
-        inboxDir: ''
-        # Watch the default inbox ($DSH_INBOX_DIR, else $DSH_HOME/inbox, else
-        # ~/.dsh/inbox) at load, without waiting for `/inbox on`. Set to false
-        # to stay inert until that command, which is what a harness that is not
-        # serving an upstream agent wants.
-        autoWatch: true
-        # Move spent results, answers and cancel acknowledgements into
-        # `archive/YYYY-MM/` once they are this many hours old. 0 disables it;
-        # requests, claims and half-written files are never moved.
-        archiveAfterHours: 0
-        # Turn permission requests raised by a task this inbox is running into
-        # `approval-<id>.md` for the upstream agent to answer. Requests from any
-        # other conversation still go to the host's own answerers. Set to false
-        # to delegate every request back to the host GUI.
-        forwardApprovals: true
-        # Turn structured user questions raised by a task this inbox is running
-        # into `question-<id>.md` for the upstream agent to answer. Questions
+        # Loopback port to listen on. 0 asks the OS for an ephemeral one; the
+        # bound port is published in the discovery file, so pinning a number is
+        # only useful when a firewall rule needs it.
+        port: 0
+        # Serve at load without waiting for `/inbox on`. Set to false to keep a
+        # harness that is not serving an upstream agent inert.
+        autoStart: true
+        # Discovery file the client reads. Empty resolves the default described
+        # above; an explicit path is used verbatim.
+        endpointFile: ''
+        # Turn permission requests raised by a task this worker is running into
+        # `approval_required` events for the orchestrator to answer. Requests
         # from any other conversation still go to the host's own answerers. Set
-        # to false to delegate every question back to the host GUI.
+        # to false to delegate every request back to the host GUI.
+        forwardApprovals: true
+        # Turn structured user questions raised by a task this worker is running
+        # into `question_required` events for the orchestrator to answer.
+        # Questions from any other conversation still go to the host's own
+        # answerers. Set to false to delegate every question back to the host
+        # GUI.
         forwardQuestions: true
-        # Model output kept in the result file; longer output is truncated.
+        # Model output kept in a finished result; longer output is truncated.
         maxResultChars: 20000
-        # Characters a `task` query may spend on the running turn's progress
+        # Characters a progress snapshot may spend on the running turn's
         # samples. Older samples are dropped first when the budget is spent.
         maxProgressChars: 2000
-        # Fallback directory scan interval, in milliseconds. `fs.watch` is the
-        # fast path; this catches events the platform backend drops.
-        sweepIntervalMs: 1000
+        # Finished results kept in memory for later reads; the oldest result is
+        # evicted when the cache is full.
+        maxFinishedTasks: 200
