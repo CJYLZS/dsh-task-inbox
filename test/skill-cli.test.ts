@@ -2192,3 +2192,115 @@ test('a task query about a finished task prints its context level and compaction
     await worker.stop()
   }
 })
+
+test('a task query prints the stream phase and collapses a repeated tool trail', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.onQuery = request => request.kind === 'task'
+    ? taskAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      state: 'running',
+      progress: {
+        session_id: 'session-cli-1',
+        elapsed_sec: 240,
+        last_activity_sec_ago: 1,
+        phase: 'tool_running',
+        last_stream_chunk_sec_ago: 1,
+        tool_calls: 6,
+        last_tool: 'git_status',
+        recent_tools: [
+          { at_sec: 10, name: 'read', hint: 'a.py' },
+          { at_sec: 20, name: 'edit', hint: 'a.py' },
+          { at_sec: 30, name: 'pwsh', hint: 'python -m unittest' },
+          { at_sec: 40, name: 'pwsh', hint: 'python -m unittest' },
+          { at_sec: 50, name: 'pwsh', hint: 'python -m unittest' },
+          // No hint is a fact too: the call's target could not be read safely.
+          { at_sec: 60, name: 'git_status' },
+        ],
+        turn_reasoning_tokens: 1200,
+        turn_output_tokens: 340,
+        window_sec: 300,
+        omitted_entries: 0,
+        recent: [{ at_sec: 200, text: 'Still fixing the parser.' }],
+      },
+    })
+    : undefined
+  try {
+    const res = await runCli(['task', 'cli-progress-1', '--dir', dir, '--probe-ms', '1000'])
+    assert.equal(res.code, 0, res.stderr)
+    assert.match(res.stdout, /^phase: tool_running, last_chunk: 1s ago, reasoning_tokens: 1200, output_tokens: 340$/mu)
+    assert.match(
+      res.stdout,
+      /^recent_tools: read\(a\.py\) -> edit\(a\.py\) -> pwsh\(python -m unittest\) x3 -> git_status$/mu,
+    )
+    // The classic lines are unchanged, so a reader that knew only those still works.
+    assert.match(res.stdout, /^progress: 240s elapsed, last sign of life 1s ago$/mu)
+    assert.match(res.stdout, /^tool_calls: 6 \(last: git_status\)$/mu)
+    assert.match(res.stdout, /Still fixing the parser\./u)
+  } finally {
+    await worker.stop()
+  }
+})
+
+test('progress from an older plugin prints the classic lines without the new fields', async () => {
+  const dir = await makeInbox()
+  const worker = await startFakeWorker(dir)
+  worker.onQuery = request => request.kind === 'task'
+    ? taskAnswer({
+      queryId: request.queryId,
+      target: request.target,
+      state: 'running',
+      progress: {
+        session_id: 'session-cli-1',
+        elapsed_sec: 12,
+        last_activity_sec_ago: 3,
+        tool_calls: 2,
+        last_tool: 'read',
+        window_sec: 300,
+        omitted_entries: 0,
+        recent: [{ at_sec: 10, text: 'Scanning the parser.' }],
+      },
+    })
+    : undefined
+  try {
+    const old = await runCli(['task', 'cli-old-progress', '--dir', dir, '--probe-ms', '1000'])
+    assert.equal(old.code, 0, old.stderr)
+    assert.match(old.stdout, /^tool_calls: 2 \(last: read\)$/mu)
+    assert.match(old.stdout, /Scanning the parser\./u)
+    // A field the snapshot never reported gets no line, not a placeholder.
+    assert.doesNotMatch(old.stdout, /^phase:/mu)
+    assert.doesNotMatch(old.stdout, /^recent_tools:/mu)
+
+    // A phase with no streamed chunk yet reads `none` rather than a fake age.
+    worker.onQuery = request => request.kind === 'task'
+      ? taskAnswer({
+        queryId: request.queryId,
+        target: request.target,
+        state: 'running',
+        progress: {
+          session_id: 'session-cli-1',
+          elapsed_sec: 4,
+          last_activity_sec_ago: 4,
+          phase: 'waiting_api',
+          last_stream_chunk_sec_ago: null,
+          tool_calls: 0,
+          last_tool: null,
+          recent_tools: [],
+          window_sec: 300,
+          omitted_entries: 0,
+          recent: [],
+        },
+      })
+      : undefined
+    const waiting = await runCli(['task', 'cli-old-progress', '--dir', dir, '--probe-ms', '1000'])
+    assert.equal(waiting.code, 0, waiting.stderr)
+    assert.match(waiting.stdout, /^phase: waiting_api, last_chunk: none$/mu)
+    // Token counts an older plugin omitted are absent, not reported as zero.
+    assert.doesNotMatch(waiting.stdout, /reasoning_tokens:/u)
+    assert.doesNotMatch(waiting.stdout, /output_tokens:/u)
+    assert.doesNotMatch(waiting.stdout, /^recent_tools:/mu)
+  } finally {
+    await worker.stop()
+  }
+})

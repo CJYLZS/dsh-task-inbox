@@ -16,6 +16,7 @@ import type { TaskMode } from '../src/protocol.ts'
 import {
   APPROVAL_TOOL_ARGUMENTS_CHARS,
   createSessionPort,
+  extractToolHint,
   sandboxModeFor,
   type ApprovalOutcome,
   type ApprovalRequestEvent,
@@ -23,6 +24,7 @@ import {
   type QuestionRequestEvent,
   type UserQuestionsWaitSurface,
 } from '../src/session-port.ts'
+import { PROGRESS_TOOL_HINT_CHARS, type ProgressEvent } from '../src/progress.ts'
 /** One `session.append` call the fake agent recorded. */
 interface Appended {
   readonly type: string
@@ -81,14 +83,17 @@ function fakeHost(live: boolean): FakeHost {
     agents: { get: () => (live ? agent : undefined) },
     get: (name: string) => (name === 'sessionController' ? controller : undefined),
     on: (name: string, handler: (...args: never[]) => unknown) => {
-      // `runTurn` registers the session listener, the approval waterfall, and
-      // the question waterfall; a fake that stored them in one slot would feed
-      // one the other's arguments.
+      // `runTurn` registers the session listener, the streaming telemetry, the
+      // approval waterfall, and the question waterfall; a fake that stored them
+      // in one slot would feed one the other's arguments.
       if (name === 'approval/request') {
         approvalListener = handler as unknown as typeof approvalListener
         return () => {}
       }
       if (name === 'user-questions/request') return () => {}
+      // Streaming telemetry is not what these tests drive; the slots it would
+      // need belong to the hosts that test it.
+      if (name === 'agent/assistant-stream' || name === 'agent/request-error') return () => {}
       listener = handler as unknown as typeof listener
       return () => {}
     },
@@ -160,6 +165,12 @@ interface ControlHost {
   readonly ctx: Context
   /** Emit one session event to the listener `runTurn` installed. */
   emit(sessionId: string, event: unknown): void
+  /** Publish one assistant-stream frame, as the loop would. */
+  stream(payload: unknown): void
+  /** Run the request-error waterfall the way the loop does. */
+  requestError(payload: unknown, next: () => Promise<unknown>): Promise<unknown>
+  /** Whether both streaming telemetry listeners are still installed. */
+  readonly telemetryListening: boolean
   /** The registered approval answerer; available once `run` is called. */
   readonly answer: (
     request: ApprovalRequestEvent,
@@ -174,10 +185,13 @@ interface ControlHost {
 
 /**
  * Build a host that admits a prompt and then waits for the test to emit events.
- * @param options - the optional `userQuestions` service a timed-wait test drives.
+ * @param options - the services and failures a test drives.
  * @returns the host and its answerers.
  */
-function approvalHost(options: { readonly userQuestions?: UserQuestionsWaitSurface } = {}): ControlHost {
+function approvalHost(options: {
+  readonly userQuestions?: UserQuestionsWaitSurface
+  readonly promptFails?: boolean
+} = {}): ControlHost {
   const agent = {
     status: 'idle',
     cancel: () => {},
@@ -185,15 +199,25 @@ function approvalHost(options: { readonly userQuestions?: UserQuestionsWaitSurfa
   }
   const state: {
     sessionListener: ((session: { readonly id: string }, event: unknown) => void) | undefined
+    streamListener: ((payload: unknown) => void) | undefined
+    requestErrorListener: ((payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
     approvalListener:
       | ((request: ApprovalRequestEvent, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>)
       | undefined
     questionListener:
       | ((request: QuestionRequestEvent, next: () => Promise<QuestionAnswerEvent>) => Promise<QuestionAnswerEvent>)
       | undefined
-  } = { sessionListener: undefined, approvalListener: undefined, questionListener: undefined }
+  } = {
+    sessionListener: undefined,
+    streamListener: undefined,
+    requestErrorListener: undefined,
+    approvalListener: undefined,
+    questionListener: undefined,
+  }
   const controller = {
-    async prompt(): Promise<void> {},
+    async prompt(): Promise<void> {
+      if (options.promptFails === true) throw new Error('prompt refused')
+    },
     async resolveAgent(): Promise<ResolveResult> {
       return { agent }
     },
@@ -206,10 +230,25 @@ function approvalHost(options: { readonly userQuestions?: UserQuestionsWaitSurfa
       return undefined
     },
     on: (name: string, handler: (...args: never[]) => unknown) => {
-      if (name === 'approval/request') state.approvalListener = handler as unknown as typeof state.approvalListener
-      else if (name === 'user-questions/request') {
+      if (name === 'approval/request') {
+        state.approvalListener = handler as unknown as typeof state.approvalListener
+        return () => {}
+      }
+      if (name === 'user-questions/request') {
         state.questionListener = handler as unknown as typeof state.questionListener
-      } else state.sessionListener = handler as unknown as typeof state.sessionListener
+        return () => {}
+      }
+      if (name === 'agent/assistant-stream') {
+        state.streamListener = handler as unknown as typeof state.streamListener
+        // A disposer that clears its own slot is what lets a test prove the
+        // listener was released, which `ctx.on` does for the real host.
+        return () => { state.streamListener = undefined }
+      }
+      if (name === 'agent/request-error') {
+        state.requestErrorListener = handler as unknown as typeof state.requestErrorListener
+        return () => { state.requestErrorListener = undefined }
+      }
+      state.sessionListener = handler as unknown as typeof state.sessionListener
       return () => {}
     },
   } as unknown as Context
@@ -217,6 +256,19 @@ function approvalHost(options: { readonly userQuestions?: UserQuestionsWaitSurfa
     ctx,
     emit(sessionId, event) {
       state.sessionListener?.({ id: sessionId }, event)
+    },
+    stream(payload) {
+      const handler = state.streamListener
+      if (handler === undefined) throw new Error('assistant-stream listener was not registered')
+      handler(payload)
+    },
+    async requestError(payload, next) {
+      const handler = state.requestErrorListener
+      if (handler === undefined) throw new Error('request-error listener was not registered')
+      return await handler(payload, next)
+    },
+    get telemetryListening() {
+      return state.streamListener !== undefined && state.requestErrorListener !== undefined
     },
     get answer() {
       const handler = state.approvalListener
@@ -777,4 +829,396 @@ test('the port answers a measurement through the query service and the live mete
   assert.deepEqual(await port.measure?.('session-1'), { contextTokens: 3000, contextWindow: 32000 })
   assert.deepEqual(port.liveContext?.('session-1'), { contextTokens: 1234, contextWindow: 32000 })
   assert.equal(disposed, 1)
+})
+
+/**
+ * Build one process-local assistant-stream payload.
+ * @param frame - frame body the loop publishes.
+ * @param sessionId - conversation the attempt belongs to.
+ * @returns the payload as the loop dispatches it.
+ */
+function streamPayload(frame: Record<string, unknown>, sessionId = 'session-1'): unknown {
+  return { agent: { session: { id: sessionId } }, frame }
+}
+
+/**
+ * Build one attempt-start frame.
+ * @param options - turn, attempt identity, and conversation to name.
+ * @returns the payload.
+ */
+function streamStart(options: { readonly turn?: number; readonly attempt?: string; readonly sessionId?: string } = {}): unknown {
+  return streamPayload({
+    type: 'start',
+    attemptId: options.attempt ?? 'attempt-1',
+    revision: 1,
+    turn: options.turn ?? 1,
+    step: 1,
+  }, options.sessionId)
+}
+
+/**
+ * Build one streamed chunk frame.
+ * @param chunk - stream chunk the adapter produced.
+ * @param options - attempt identity and conversation to name.
+ * @returns the payload.
+ */
+function streamChunk(
+  chunk: Record<string, unknown>,
+  options: { readonly attempt?: string; readonly sessionId?: string } = {},
+): unknown {
+  return streamPayload({
+    type: 'chunk',
+    attemptId: options.attempt ?? 'attempt-1',
+    revision: 1,
+    index: 0,
+    time: 1,
+    chunk,
+  }, options.sessionId)
+}
+
+/**
+ * Build one attempt-end frame.
+ * @param options - attempt identity and conversation to name.
+ * @returns the payload.
+ */
+function streamEnd(options: { readonly attempt?: string; readonly sessionId?: string } = {}): unknown {
+  return streamPayload({
+    type: 'end',
+    attemptId: options.attempt ?? 'attempt-1',
+    revision: 1,
+    index: 1,
+    outcome: { kind: 'abandoned' },
+  }, options.sessionId)
+}
+
+/**
+ * Build one failed-request payload.
+ * @param sessionId - conversation whose request failed.
+ * @returns the payload.
+ */
+function requestErrorPayload(sessionId: string): unknown {
+  return {
+    agent: { session: { id: sessionId } },
+    turn: 1,
+    step: 1,
+    provider: 'test',
+    failure: { kind: 'transport' },
+    retryPolicy: undefined,
+    signal: new AbortController().signal,
+  }
+}
+
+/**
+ * Start one task whose progress events the test collects.
+ * @param host - fake host.
+ * @param events - collector for the facts the port reports.
+ * @returns the pending outcome.
+ */
+function runStreaming(host: ControlHost, events: ProgressEvent[]): Promise<RunOutcome> {
+  return createSessionPort(host.ctx).run('session-1', 'work order', {
+    mode: 'edit',
+    signal: new AbortController().signal,
+    onProgress: event => { events.push(event) },
+  })
+}
+
+/**
+ * End the turn the way the loop does.
+ * @param host - fake host.
+ */
+function settleTurn(host: ControlHost): void {
+  host.emit('session-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+}
+
+test('a file path hint is the basename, whichever separator the tool used', () => {
+  assert.equal(extractToolHint('read', '{"path":"/repo/src/retry.ts"}'), 'retry.ts')
+  assert.equal(extractToolHint('read', '{"filePath":"C:\\\\repo\\\\src\\\\retry.ts"}'), 'retry.ts')
+  assert.equal(extractToolHint('read', '{"file_path":"./docs/README.md"}'), 'README.md')
+  assert.equal(extractToolHint('read', '{"filename":"report.pdf"}'), 'report.pdf')
+  assert.equal(extractToolHint('read', '{"file":"C:/repo/a/b.ts"}'), 'b.ts')
+  assert.equal(extractToolHint('read', '{"target":"/tmp/out.json"}'), 'out.json')
+})
+
+test('a command hint is the first three words, stripped of quotes and newlines', () => {
+  assert.equal(extractToolHint('run_command', '{"command":"python -m unittest discover -s tests"}'), 'python -m unittest')
+  assert.equal(extractToolHint('bash', '{"command":"git commit -m \\"fix the thing\\""}'), 'git commit -m')
+  assert.equal(extractToolHint('pwsh', '{"cmd":"npm\\nrun   build --silent"}'), 'npm run build')
+  assert.equal(extractToolHint('run_command', '{"command":"   "}'), undefined)
+})
+
+test('a shell tool prefers its command over a path it also carries', () => {
+  assert.equal(extractToolHint('run_command', '{"path":"/repo","command":"npm test"}'), 'npm test')
+  // The same arguments on a file tool report the file instead.
+  assert.equal(extractToolHint('read', '{"path":"/repo/file.ts","command":"odd"}'), 'file.ts')
+})
+
+test('search and URL arguments report a compact value', () => {
+  assert.equal(extractToolHint('grep', '{"pattern":"  retry\\\\s+loop  "}'), 'retry\\s+loop')
+  assert.equal(extractToolHint('web_fetch', '{"url":"https://example.com/a?b=1"}'), 'https://example.com/a?b=1')
+})
+
+test('hints are single-line and capped, never a blob', () => {
+  const longName = 'x'.repeat(PROGRESS_TOOL_HINT_CHARS + 20)
+  const pathHint = extractToolHint('read', JSON.stringify({ path: `/repo/${longName}` }))
+  assert.ok(pathHint !== undefined)
+  assert.equal(pathHint.length, PROGRESS_TOOL_HINT_CHARS)
+  // A basename that does not fit keeps its end, which is the informative part.
+  assert.equal(pathHint.startsWith('…'), true)
+
+  const commandHint = extractToolHint('run_command', JSON.stringify({ command: `run ${longName}` }))
+  assert.ok(commandHint !== undefined)
+  assert.equal(commandHint.length, PROGRESS_TOOL_HINT_CHARS)
+  assert.equal(commandHint.includes('\n'), false)
+})
+
+test('arguments with nothing safe to quote yield no hint', () => {
+  assert.equal(extractToolHint('run_command', 'not json'), undefined)
+  assert.equal(extractToolHint('run_command', '[]'), undefined)
+  assert.equal(extractToolHint('run_command', 'null'), undefined)
+  assert.equal(extractToolHint('run_command', '{}'), undefined)
+  assert.equal(extractToolHint('run_command', '{"path":42}'), undefined)
+  assert.equal(extractToolHint('run_command', '{"input":"a big blob"}'), undefined)
+  assert.equal(extractToolHint('run_command', '{"path":""}'), undefined)
+})
+
+test('a tool call forwards a hint about its target, not its arguments', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', {
+    type: 'tool/call',
+    data: {
+      turn: 1,
+      step: 1,
+      callId: 'call-1',
+      name: 'read',
+      arguments: '{"path":"/repo/src/retry.ts","secret":"do not forward"}',
+    },
+  })
+
+  const tools = events.filter(event => event.kind === 'tool')
+  assert.equal(tools.length, 1)
+  if (tools[0]?.kind === 'tool') {
+    assert.equal(tools[0].name, 'read')
+    assert.equal(tools[0].hint, 'retry.ts')
+  }
+  assert.equal(JSON.stringify(events).includes('do not forward'), false)
+
+  settleTurn(host)
+  await running
+})
+
+test('the first chunk of a call reports its phase and size at once', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.stream(streamStart())
+  host.stream(streamChunk({ type: 'text-delta', index: 0, text: 'hello world' }))
+
+  assert.equal(events.length, 2)
+  assert.equal(events[0]?.kind, 'phase')
+  if (events[0]?.kind === 'phase') assert.equal(events[0].phase, 'waiting_api')
+  const streamed = events[1]
+  assert.equal(streamed?.kind, 'stream')
+  if (streamed?.kind === 'stream') {
+    assert.equal(streamed.phase, 'responding')
+    assert.equal(streamed.outputChars, 'hello world'.length)
+    assert.equal('reasoningChars' in streamed, false)
+  }
+
+  settleTurn(host)
+  await running
+})
+
+test('reasoning, output, and streamed tool arguments are reported separately', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.stream(streamStart())
+  host.stream(streamChunk({ type: 'reasoning-delta', index: 0, text: 'pondering' }))
+  host.stream(streamChunk({ type: 'text-delta', index: 1, text: 'answer' }))
+  host.stream(streamChunk({ type: 'tool-call-delta', index: 2, id: 'call-1', name: 'run_command', argumentsDelta: '{"command":"ls"}' }))
+
+  const streams = events.flatMap(event => event.kind === 'stream' ? [event] : [])
+  assert.deepEqual(streams.map(event => event.phase), ['reasoning', 'responding', 'tool_args_streaming'])
+  assert.equal(streams[0]?.reasoningChars, 'pondering'.length)
+  assert.equal(streams[1]?.outputChars, 'answer'.length)
+  assert.equal(streams[2]?.outputChars, '{"command":"ls"}'.length)
+
+  settleTurn(host)
+  await running
+})
+
+test('fragments inside one phase are coalesced until the call ends', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.stream(streamStart())
+  // The first fragment of a call flushes at once: the phase changed from none.
+  host.stream(streamChunk({ type: 'reasoning-delta', index: 0, text: 'thinking hard' }))
+  // Within the same second and phase, the next fragment waits for the throttle.
+  host.stream(streamChunk({ type: 'reasoning-delta', index: 0, text: ' some more' }))
+  assert.equal(events.filter(event => event.kind === 'stream').length, 1)
+
+  // The end frame flushes what the throttle held back.
+  host.stream(streamEnd())
+  const streams = events.flatMap(event => event.kind === 'stream' ? [event] : [])
+  assert.equal(streams.length, 2)
+  assert.equal(streams[0]?.reasoningChars, 'thinking hard'.length)
+  assert.equal(streams[1]?.reasoningChars, ' some more'.length)
+  assert.equal(streams[1]?.phase, 'reasoning')
+
+  settleTurn(host)
+  await running
+})
+
+test('usage forwards the exact counts the provider gave, and nothing else', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.stream(streamStart())
+  host.stream(streamChunk({ type: 'reasoning-delta', index: 0, text: 'abcd' }))
+  // The pending characters must reach the sink before the exact figures, so the
+  // buffer can replace the estimate instead of adding to it.
+  host.stream(streamChunk({ type: 'usage', usage: { inputTokens: 100, outputTokens: 40, reasoningTokens: 12 } }))
+
+  assert.deepEqual(events.map(event => event.kind), ['phase', 'stream', 'usage'])
+  const usage = events[2]
+  assert.equal(usage?.kind, 'usage')
+  if (usage?.kind === 'usage') {
+    assert.equal(usage.reasoningTokens, 12)
+    assert.equal(usage.outputTokens, 40)
+    assert.equal('inputTokens' in usage, false)
+  }
+
+  // A provider that reports no reasoning count leaves that field off the event.
+  host.stream(streamChunk({ type: 'usage', usage: { inputTokens: 1, outputTokens: 2 } }))
+  const last = events.at(-1)
+  assert.equal(last?.kind, 'usage')
+  if (last?.kind === 'usage') {
+    assert.equal('reasoningTokens' in last, false)
+    assert.equal(last.outputTokens, 2)
+  }
+
+  settleTurn(host)
+  await running
+})
+
+test('a completed tool returns the phase to waiting for the next request', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session-1', { type: 'tool/result', data: { turn: 1, step: 1, message: {} } })
+
+  assert.equal(events.length, 1)
+  assert.equal(events[0]?.kind, 'phase')
+  if (events[0]?.kind === 'phase') assert.equal(events[0].phase, 'waiting_api')
+
+  settleTurn(host)
+  await running
+})
+
+test('a retried request is reported without changing the host decision', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+
+  const action = await host.requestError(requestErrorPayload('session-1'), async () => ({ kind: 'retry' }))
+  // The host's own recovery is returned untouched: this listener only observes.
+  assert.deepEqual(action, { kind: 'retry' })
+  const last = events.at(-1)
+  assert.equal(last?.kind, 'phase')
+  if (last?.kind === 'phase') assert.equal(last.phase, 'retrying_api')
+
+  settleTurn(host)
+  await running
+})
+
+test('a retry for another conversation is delegated and not reported', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+
+  let nextCalls = 0
+  const action = await host.requestError(requestErrorPayload('session-other'), async () => {
+    nextCalls += 1
+    return { kind: 'retry' }
+  })
+  assert.deepEqual(action, { kind: 'retry' })
+  assert.equal(nextCalls, 1)
+  assert.deepEqual(events, [])
+
+  settleTurn(host)
+  await running
+})
+
+test('a failure the host does not retry is not reported as retrying', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+
+  const action = await host.requestError(requestErrorPayload('session-1'), async () => undefined)
+  assert.equal(action, undefined)
+  assert.equal(events.some(event => event.kind === 'phase' && event.phase === 'retrying_api'), false)
+
+  settleTurn(host)
+  await running
+})
+
+test('frames from another conversation, turn, or attempt are ignored', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+
+  // Before this attempt's turn starts there is nothing to attribute a frame to.
+  host.stream(streamStart())
+  assert.deepEqual(events, [])
+
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  host.stream(streamStart({ sessionId: 'session-other' }))
+  host.stream(streamStart({ turn: 2 }))
+  assert.deepEqual(events, [])
+
+  host.stream(streamStart())
+  assert.equal(events.length, 1)
+  // A chunk of a different model call is not this turn's progress.
+  host.stream(streamChunk({ type: 'text-delta', index: 0, text: 'ignored' }, { attempt: 'attempt-2' }))
+  host.stream(streamEnd({ attempt: 'attempt-2' }))
+  assert.equal(events.length, 1)
+
+  settleTurn(host)
+  await running
+})
+
+test('the telemetry listeners are released when the turn settles', async () => {
+  const host = approvalHost()
+  const events: ProgressEvent[] = []
+  const running = runStreaming(host, events)
+  host.emit('session-1', { type: 'turn/start', data: { turn: 1 } })
+  assert.equal(host.telemetryListening, true)
+
+  settleTurn(host)
+  await running
+
+  assert.equal(host.telemetryListening, false)
+  assert.throws(() => { host.stream(streamStart()) }, /not registered/u)
+  await assert.rejects(host.requestError(requestErrorPayload('session-1'), async () => undefined), /not registered/u)
+})
+
+test('a failed admission releases the telemetry listeners', async () => {
+  const host = approvalHost({ promptFails: true })
+  const events: ProgressEvent[] = []
+  await assert.rejects(runStreaming(host, events), /prompt refused/u)
+
+  assert.equal(host.telemetryListening, false)
+  assert.deepEqual(events, [])
 })

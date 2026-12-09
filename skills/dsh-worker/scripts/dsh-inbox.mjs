@@ -785,6 +785,85 @@ function contextRatio(tokens, window) {
 }
 
 /**
+ * Render the stream telemetry of a running turn.
+ *
+ * One line answers "is it still generating, and how much": the phase names what
+ * the model call is doing, `last_chunk` says whether tokens are still arriving,
+ * and the token counts show whether reasoning is running away. An older plugin
+ * reports no `phase` at all and simply gets no line; a snapshot that carries
+ * `phase` but no chunk timestamp prints `none`, which is the honest reading of
+ * "no streamed chunk has been observed".
+ * @param {object} progress - progress snapshot from the plugin.
+ * @returns {string[]} one line when a phase is reported, otherwise none.
+ */
+function formatStreamLines(progress) {
+  const phase = typeof progress.phase === 'string' ? progress.phase.trim() : ''
+  if (phase === '') return []
+  const chunkSec = numberValue(progress.last_stream_chunk_sec_ago)
+  const parts = [
+    `phase: ${phase}`,
+    `last_chunk: ${chunkSec === undefined ? 'none' : `${chunkSec}s ago`}`,
+  ]
+  const reasoningTokens = numberValue(progress.turn_reasoning_tokens)
+  if (reasoningTokens !== undefined) parts.push(`reasoning_tokens: ${reasoningTokens}`)
+  const outputTokens = numberValue(progress.turn_output_tokens)
+  if (outputTokens !== undefined) parts.push(`output_tokens: ${outputTokens}`)
+  return [parts.join(', ')]
+}
+
+/**
+ * Render the recent-tool trail of a running turn.
+ *
+ * Present only when the plugin reported calls: an older plugin omits the field
+ * and gets no line rather than an empty one.
+ * @param {object} progress - progress snapshot from the plugin.
+ * @returns {string[]} one line when there is a chain to print, otherwise none.
+ */
+function formatRecentToolsLines(progress) {
+  if (!Array.isArray(progress.recent_tools) || progress.recent_tools.length === 0) return []
+  const chain = formatToolTrail(progress.recent_tools)
+  return chain === '' ? [] : [`recent_tools: ${chain}`]
+}
+
+/**
+ * Render one tool call as the compact label the trail uses.
+ * @param {unknown} tool - one entry of `recent_tools`.
+ * @returns {string} `name(hint)` or `name`, and an empty string when unusable.
+ */
+function formatToolLabel(tool) {
+  if (tool === null || typeof tool !== 'object') return ''
+  const name = typeof tool.name === 'string' ? tool.name.trim() : ''
+  if (name === '') return ''
+  const hint = typeof tool.hint === 'string' ? tool.hint.trim() : ''
+  return hint === '' ? name : `${name}(${hint})`
+}
+
+/**
+ * Render a tool-call trail as one chain, collapsing consecutive repeats.
+ *
+ * `read(a.py) -> edit(a.py) -> pwsh(python -m unittest) x3` is the shape an
+ * orchestrator needs: distinct steps read as progress, while the same label
+ * repeated reads as a retry loop worth cancelling. A malformed entry is dropped
+ * so one bad field cannot hide the rest of the trail.
+ * @param {readonly unknown[]} tools - `recent_tools` from a progress snapshot.
+ * @returns {string} the chain, or an empty string when nothing is renderable.
+ */
+function formatToolTrail(tools) {
+  const runs = []
+  for (const tool of tools) {
+    const label = formatToolLabel(tool)
+    if (label === '') continue
+    const previous = runs[runs.length - 1]
+    if (previous !== undefined && previous.label === label) {
+      previous.count += 1
+    } else {
+      runs.push({ label, count: 1 })
+    }
+  }
+  return runs.map(run => (run.count > 1 ? `${run.label} x${run.count}` : run.label)).join(' -> ')
+}
+
+/**
  * Render one progress block as the lines every command prints.
  *
  * Shared by `task`, checkpoint reports, and approval requests so the same facts
@@ -797,6 +876,8 @@ function formatProgressLines(progress) {
     `progress: ${progress.elapsed_sec}s elapsed, last sign of life ${progress.last_activity_sec_ago}s ago`,
     `session_id: ${progress.session_id ?? '(not created yet)'}`,
     `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
+    ...formatStreamLines(progress),
+    ...formatRecentToolsLines(progress),
     `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
     `omitted_entries: ${progress.omitted_entries}`,
     ...formatContextLines(progress),

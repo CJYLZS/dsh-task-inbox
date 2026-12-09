@@ -163,9 +163,21 @@ export {
   PROGRESS_DEFAULT_LIMIT,
   PROGRESS_ENTRY_CHARS,
   PROGRESS_MAX_LIMIT,
+  PROGRESS_PHASES,
+  PROGRESS_RECENT_TOOLS_CAPACITY,
+  PROGRESS_TOOL_HINT_CHARS,
   ProgressBuffer,
 } from './progress.ts'
-export type { PendingApprovalSummary, PendingQuestionSummary, ProgressEvent, ProgressSample, ProgressSnapshot } from './progress.ts'
+export type {
+  PendingApprovalSummary,
+  PendingQuestionSummary,
+  ProgressEvent,
+  ProgressPhase,
+  ProgressSample,
+  ProgressSnapshot,
+  RecentToolCall,
+  StreamPhase,
+} from './progress.ts'
 export { answerBoundMs } from './inbox-service.ts'
 export type { InboxStatus } from './inbox-service.ts'
 export { COMPACT_WITHOUT_SESSION, composePrompt, dispatchTask } from './dispatch.ts'
@@ -215,9 +227,10 @@ export function apply(ctx: Context, config: InboxConfigInput): void {
 
   // Watching from load is what makes a restart invisible to the upstream: it
   // keeps writing into the same directory and never learns that this process is
-  // a new one. `startupInboxDir` owns the decision so a deployment can reach it
-  // by naming a directory, by setting `autoWatch`, or by exporting
-  // `DSH_INBOX_DIR` — the variable the client script already resolves.
+  // a new one. `startupInboxDir` owns the decision; `autoWatch` is on by
+  // default, so a deployment watches from the start unless it opts out, names a
+  // directory, or exports `DSH_INBOX_DIR` — the variable the client script
+  // already resolves.
   const dir = startupInboxDir(resolve())
   if (dir !== undefined) {
     void service.start(dir).catch((error: unknown) => {

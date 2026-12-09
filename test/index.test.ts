@@ -1,6 +1,6 @@
 /**
- * Loading the plugin: the three ways a deployment can have the watcher running
- * before anyone types a command, and the silence when it asks for none.
+ * Loading the plugin: the ways a deployment can have the watcher running before
+ * anyone types a command, and the silence when it opts out of all of them.
  *
  * Driven through `apply` rather than through the decision function, because the
  * failure this guards against is wiring: a correct answer that nobody acts on.
@@ -184,11 +184,12 @@ test('exporting DSH_INBOX_DIR is enough on its own', async () => {
   })
 })
 
-test('a deployment that asks for nothing keeps the inbox untouched', async () => {
+test('a deployment that opts out and names no directory keeps the inbox untouched', async () => {
   const home = join(await scratch(), 'home')
   await withEnv({ DSH_INBOX_DIR: undefined, DSH_HOME: home }, async () => {
     const harness = host()
-    apply(harness.ctx, configInput())
+    // `autoWatch` is on by default, so inert at load has to be asked for.
+    apply(harness.ctx, configInput({ autoWatch: false }))
     await new Promise(resolve => setTimeout(resolve, 200))
     assert.equal(await exists(join(home, 'inbox')), false)
     assert.deepEqual(harness.warnings, [])

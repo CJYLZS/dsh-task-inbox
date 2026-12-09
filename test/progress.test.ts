@@ -12,6 +12,7 @@ import {
   PROGRESS_BUFFER_CAPACITY,
   PROGRESS_ENTRY_CHARS,
   PROGRESS_MAX_LIMIT,
+  PROGRESS_RECENT_TOOLS_CAPACITY,
   ProgressBuffer,
   type ProgressSnapshotOptions,
 } from '../src/progress.ts'
@@ -179,4 +180,121 @@ test('no context source leaves every field out instead of reporting zero', () =>
   assert.equal('context_tokens' in snapshot, false)
   assert.equal('context_window' in snapshot, false)
   assert.equal('context_ratio' in snapshot, false)
+})
+
+test('the phase starts at the provider and follows what the turn is doing', () => {
+  const progress = buffer()
+  assert.equal(progress.snapshot({ ...LIMITS, now: 0 }).phase, 'waiting_api')
+
+  progress.record({ kind: 'stream', at: 1000, phase: 'reasoning', reasoningChars: 4 })
+  assert.equal(progress.snapshot({ ...LIMITS, now: 1000 }).phase, 'reasoning')
+
+  progress.record({ kind: 'stream', at: 2000, phase: 'responding', outputChars: 4 })
+  assert.equal(progress.snapshot({ ...LIMITS, now: 2000 }).phase, 'responding')
+
+  progress.record({ kind: 'stream', at: 2500, phase: 'tool_args_streaming', outputChars: 4 })
+  assert.equal(progress.snapshot({ ...LIMITS, now: 2500 }).phase, 'tool_args_streaming')
+
+  progress.record({ kind: 'tool', at: 3000, name: 'read' })
+  assert.equal(progress.snapshot({ ...LIMITS, now: 3000 }).phase, 'tool_running')
+
+  progress.record({ kind: 'phase', at: 4000, phase: 'retrying_api' })
+  assert.equal(progress.snapshot({ ...LIMITS, now: 4000 }).phase, 'retrying_api')
+})
+
+test('a streamed chunk proves the turn is alive without carrying any text', () => {
+  const progress = buffer()
+  progress.record({ kind: 'stream', at: 5000, phase: 'reasoning', reasoningChars: 120 })
+  const snapshot = progress.snapshot({ ...LIMITS, now: 9000 })
+
+  assert.equal(snapshot.last_stream_chunk_sec_ago, 4)
+  // The heartbeat is also liveness: a long reasoning phase must not look hung.
+  assert.equal(snapshot.last_activity_sec_ago, 4)
+  // Only the size of the reasoning reached the buffer, never its text.
+  assert.deepEqual(snapshot.recent, [])
+  assert.equal(snapshot.turn_reasoning_tokens, 30)
+})
+
+test('a turn that has not streamed yet reports null, not zero', () => {
+  assert.equal(buffer().snapshot({ ...LIMITS, now: 0 }).last_stream_chunk_sec_ago, null)
+})
+
+test('a retried request counts as activity, so a retry is not read as a stall', () => {
+  const progress = buffer()
+  progress.record({ kind: 'phase', at: 5000, phase: 'retrying_api' })
+  const snapshot = progress.snapshot({ ...LIMITS, now: 6000 })
+
+  assert.equal(snapshot.phase, 'retrying_api')
+  assert.equal(snapshot.last_activity_sec_ago, 1)
+  assert.equal(snapshot.last_stream_chunk_sec_ago, null)
+})
+
+test('streamed characters estimate tokens until a provider count replaces them', () => {
+  const progress = buffer()
+  progress.record({ kind: 'stream', at: 0, phase: 'reasoning', reasoningChars: 100 })
+  progress.record({ kind: 'stream', at: 0, phase: 'responding', outputChars: 40 })
+  const estimated = progress.snapshot({ ...LIMITS, now: 0 })
+  assert.equal(estimated.turn_reasoning_tokens, 25)
+  assert.equal(estimated.turn_output_tokens, 10)
+
+  // The exact figures describe the call that just streamed, so they replace its
+  // estimate instead of being added to it.
+  progress.record({ kind: 'usage', at: 1000, reasoningTokens: 60, outputTokens: 12 })
+  const exact = progress.snapshot({ ...LIMITS, now: 1000 })
+  assert.equal(exact.turn_reasoning_tokens, 60)
+  assert.equal(exact.turn_output_tokens, 12)
+
+  // A later call without a provider count still contributes its estimate.
+  progress.record({ kind: 'stream', at: 2000, phase: 'reasoning', reasoningChars: 8 })
+  const mixed = progress.snapshot({ ...LIMITS, now: 2000 })
+  assert.equal(mixed.turn_reasoning_tokens, 62)
+  assert.equal(mixed.turn_output_tokens, 12)
+})
+
+test('a usage event with one count keeps the estimate for the other side', () => {
+  const progress = buffer()
+  progress.record({ kind: 'stream', at: 0, phase: 'responding', outputChars: 40 })
+  progress.record({ kind: 'usage', at: 1000, reasoningTokens: 7 })
+  const snapshot = progress.snapshot({ ...LIMITS, now: 1000 })
+
+  assert.equal(snapshot.turn_reasoning_tokens, 7)
+  assert.equal(snapshot.turn_output_tokens, 10)
+})
+
+test('the tool trail keeps the newest calls with their hints, oldest first', () => {
+  const progress = buffer()
+  for (let index = 0; index < PROGRESS_RECENT_TOOLS_CAPACITY + 2; index += 1) {
+    progress.record({ kind: 'tool', at: index * 1000, name: `tool-${index}`, hint: `target-${index}` })
+  }
+  const snapshot = progress.snapshot({ ...LIMITS, now: 10_000 })
+
+  assert.deepEqual(
+    snapshot.recent_tools.map(call => call.name),
+    ['tool-2', 'tool-3', 'tool-4', 'tool-5', 'tool-6'],
+  )
+  assert.deepEqual(snapshot.recent_tools.map(call => call.at_sec), [2, 3, 4, 5, 6])
+  assert.equal(snapshot.recent_tools.at(-1)?.hint, 'target-6')
+  // The trail does not replace the totals a caller may already be reading.
+  assert.equal(snapshot.tool_calls, PROGRESS_RECENT_TOOLS_CAPACITY + 2)
+  assert.equal(snapshot.last_tool, `tool-${PROGRESS_RECENT_TOOLS_CAPACITY + 1}`)
+})
+
+test('a tool call with no safe hint reports no hint field at all', () => {
+  const progress = buffer()
+  progress.record({ kind: 'tool', at: 0, name: 'run_command' })
+  const call = progress.snapshot({ ...LIMITS, now: 0 }).recent_tools[0]
+
+  assert.deepEqual(call, { at_sec: 0, name: 'run_command' })
+  assert.equal(call !== undefined && 'hint' in call, false)
+})
+
+test('an empty streamed fragment adds no tokens but still proves the stream is open', () => {
+  const progress = buffer()
+  progress.record({ kind: 'stream', at: 0, phase: 'responding', outputChars: 0 })
+  const snapshot = progress.snapshot({ ...LIMITS, now: 5000 })
+
+  assert.equal(snapshot.turn_output_tokens, 0)
+  // A chunk arrived even though it carried nothing: the provider is still
+  // producing, which is the fact the heartbeat exists to report.
+  assert.equal(snapshot.last_stream_chunk_sec_ago, 5)
 })

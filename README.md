@@ -67,7 +67,7 @@ Get your first delegated task running in three steps:
 
 ### 1. Start watching an inbox
 
-Run the slash command in any Harness conversation:
+`autoWatch` is on by default, so the plugin watches the default inbox on every launch and resumes seamlessly across restarts without a command. Use the slash command to change that at runtime:
 
 ```text
 /inbox on                   # watch the default inbox directory
@@ -76,7 +76,7 @@ Run the slash command in any Harness conversation:
 /inbox off                  # stop watching (cancels running tasks)
 ```
 
-> **Recommended for dedicated workers:** enable `autoWatch: true` in plugin settings (or set `inboxDir` / export `DSH_INBOX_DIR`). The watcher then starts automatically on every launch and resumes seamlessly across restarts.
+> Set `autoWatch: false` (or name `inboxDir` / export `DSH_INBOX_DIR`) to pick a different starting point. A deployment that sets it to `false` and names neither stays inert until `/inbox on`.
 
 ### 2. Install the bundled Skill in your orchestrator
 
@@ -246,7 +246,7 @@ Answer bodies are always a single JSON object:
 - `kind: "status"` reports watched directory, earliest active `running` task (plus `running_ids` when multiple tasks run concurrently), aggregated `queued` IDs, and `last`.
 - `kind: "task"` reports `state` (`unknown` / `queued` / `running` / `finished`).
   - When `finished`, includes the result fields and body.
-  - When `running`, includes `progress`: `session_id`, `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, `window_sec`, `omitted_entries`, and `recent` (assistant text only, capped at 300 chars/entry; no reasoning or tool payloads). While paused on a permission prompt, `progress` also includes `pending_approval: { approval_id, tool_name, reason }`; while paused on a question, it includes `pending_question: { question_id, question_count, first_question, intent }`.
+  - When `running`, includes `progress`: `session_id`, `elapsed_sec`, `last_activity_sec_ago`, `phase` (`waiting_api` / `reasoning` / `responding` / `tool_args_streaming` / `tool_running` / `retrying_api`), `last_stream_chunk_sec_ago` (`null` before the first streamed chunk), `tool_calls`, `last_tool`, `recent_tools` (newest 5 calls, each with a `hint` capped at 40 chars — a file basename or a command's first words, never arguments), `turn_reasoning_tokens` / `turn_output_tokens` (exact when the provider reported counts, otherwise estimated from streamed characters), `window_sec`, `omitted_entries`, and `recent` (assistant text only, capped at 300 chars/entry; no reasoning or tool payloads). While paused on a permission prompt, `progress` also includes `pending_approval: { approval_id, tool_name, reason }`; while paused on a question, it includes `pending_question: { question_id, question_count, first_question, intent }`.
 
 Malformed queries still receive an answer (`ok: "false"` + `error`). Silence past `worst_case_ms` means the plugin is not loaded or not watching that directory.
 
@@ -268,6 +268,8 @@ Requires `target` and accepts optional `cancel_id` and `reason`. Answered in the
 
 When `reason` is non-empty, `Reason: <reason>` is appended to the cancelled result body.
 
+A `cancelling_running` cancel whose turn made **0 tool calls** appends a second note: that session now holds an unfinished cancelled turn (its prompt stays in session history), so start a fresh session or pass `--compact` (task `compact: true`) before reusing it. With one or more tool calls the body instead tells the orchestrator to inspect the tree.
+
 ### 5. User Questions: `question-<id>.md` → `question-answer-<id>.md` → `question-ack-<id>.md`
 
 When `forwardQuestions: true` (default) and a worker turn raises `user-questions/request`:
@@ -285,7 +287,7 @@ All options are optional and configurable via the DSH plugin settings page or `c
 | Option | Default | When it takes effect | Description |
 | --- | --- | --- | --- |
 | `inboxDir` | `""` | On load or next `/inbox on` | Explicit absolute inbox path; empty falls back to default resolution. |
-| `autoWatch` | `false` | On load only | Start watching the default inbox automatically when the plugin loads. |
+| `autoWatch` | `true` | On load only | Watch the default inbox automatically when the plugin loads; `false` keeps an unnamed deployment inert until `/inbox on`. |
 | `archiveAfterHours` | `0` | Immediately | Move spent output files older than N hours into `archive/YYYY-MM/` (`0` disables). |
 | `forwardApprovals` | `true` | Immediately | Forward permission prompts for inbox sessions to upstream; `false` delegates to GUI. |
 | `forwardQuestions` | `true` | Immediately | Forward `ask_user_question` / plan-review / approval-intent requests for inbox sessions to upstream; `false` delegates to GUI. |

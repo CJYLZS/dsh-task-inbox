@@ -9,11 +9,12 @@
  *
  * Three rules keep the sample cheap and safe. It never leaves this process's
  * memory: nothing is written to disk and nothing is replayed. It records only
- * assistant text — never reasoning, never tool arguments, never tool output,
- * because a sample exists to show the *direction* of the work and tool traffic
- * is both the bulkiest and the least trustworthy thing to forward. And every
- * sample is capped twice, per entry and in total, so one long summary cannot
- * turn a millisecond-scale query into a transcript dump.
+ * assistant text, token counts, and a one-word clue about each tool call —
+ * never reasoning text, never raw tool arguments, never tool output — because a
+ * sample exists to show the *direction* of the work and tool traffic is both
+ * the bulkiest and the least trustworthy thing to forward. And every sample is
+ * capped, per entry and in total, so one long summary cannot turn a
+ * millisecond-scale query into a transcript dump.
  *
  * @module dsh-task-inbox/progress
  */
@@ -51,6 +52,61 @@ export const PROGRESS_ENTRY_CHARS = 300
 const PROGRESS_CUT_MARKER = ' …[+{removed} chars]'
 
 /**
+ * The phases one model call can be observed in.
+ *
+ * The list follows the request lifecycle: the call waits on the provider,
+ * streams reasoning or output, and then the tool it asked for runs. A streamed
+ * tool call's arguments are output too, and `retrying_api` marks a failed
+ * request the loop re-issues — without it a retry looks exactly like a silent
+ * hang.
+ */
+export const PROGRESS_PHASES = [
+  'waiting_api',
+  'reasoning',
+  'responding',
+  'tool_args_streaming',
+  'tool_running',
+  'retrying_api',
+] as const
+
+/** One observed phase of a running turn. */
+export type ProgressPhase = typeof PROGRESS_PHASES[number]
+
+/** The phases a streamed chunk can report: a request that is producing tokens. */
+export type StreamPhase = 'reasoning' | 'responding' | 'tool_args_streaming'
+
+/**
+ * Tool calls the trail remembers.
+ *
+ * Five is a ring, not a budget: a reader asking "is this the same call on
+ * repeat?" needs the recent shape of the work, while the whole turn is already
+ * summarized by `tool_calls` and `last_tool`.
+ */
+export const PROGRESS_RECENT_TOOLS_CAPACITY = 5
+
+/** Characters one tool-call hint keeps, so a trail line cannot grow into a blob. */
+export const PROGRESS_TOOL_HINT_CHARS = 40
+
+/** Characters per token assumed when a provider reports no exact count. */
+const CHARS_PER_TOKEN = 4
+
+/**
+ * One sampled tool call, as the trail reports it.
+ *
+ * `hint` is a sanitized clue — a file's basename or a command's first words —
+ * never the call's arguments: it exists to make a repeated call recognizable,
+ * and the arguments themselves are the bulk this sample stays clear of.
+ */
+export interface RecentToolCall {
+  /** Seconds from the start of the task to this call. */
+  readonly at_sec: number
+  /** Tool that was called. */
+  readonly name: string
+  /** Compact target of the call, when one could be read safely. */
+  readonly hint?: string
+}
+
+/**
  * One lightweight fact the port reports while a turn runs.
  *
  * `at` is the observation time in epoch milliseconds, taken where the event was
@@ -60,7 +116,31 @@ const PROGRESS_CUT_MARKER = ' …[+{removed} chars]'
 export type ProgressEvent =
   | { readonly kind: 'session'; readonly sessionId: string }
   | { readonly kind: 'text'; readonly at: number; readonly text: string }
-  | { readonly kind: 'tool'; readonly at: number; readonly name: string }
+  | {
+    readonly kind: 'tool'
+    readonly at: number
+    readonly name: string
+    /** Sanitized clue about the call's target, already cut to the hint budget. */
+    readonly hint?: string
+  }
+  | { readonly kind: 'phase'; readonly at: number; readonly phase: ProgressPhase }
+  | {
+    readonly kind: 'stream'
+    readonly at: number
+    readonly phase: StreamPhase
+    /** Reasoning characters observed since the previous flush. */
+    readonly reasoningChars?: number
+    /** Output characters (text or streamed tool arguments) since the previous flush. */
+    readonly outputChars?: number
+  }
+  | {
+    readonly kind: 'usage'
+    readonly at: number
+    /** Exact reasoning tokens of the model call, when the provider reported them. */
+    readonly reasoningTokens?: number
+    /** Exact output tokens of the model call, when the provider reported them. */
+    readonly outputTokens?: number
+  }
 
 /**
  * The approval a running task is currently blocked on.
@@ -118,10 +198,32 @@ export interface ProgressSnapshot {
   readonly elapsed_sec: number
   /** Seconds since the last sampled text or tool call; small means alive. */
   readonly last_activity_sec_ago: number
+  /** What the turn is doing right now: waiting, producing tokens, or running a tool. */
+  readonly phase: ProgressPhase
+  /**
+   * Seconds since the last streamed chunk, or `null` before any was observed.
+   *
+   * The distinction is the point: a turn that has never streamed and one that
+   * streamed a while ago read differently, and only the second is a candidate
+   * for a stalled provider connection.
+   */
+  readonly last_stream_chunk_sec_ago: number | null
   /** Tool calls seen during this turn. */
   readonly tool_calls: number
   /** Most recent tool name, or `null` when the turn has called none. */
   readonly last_tool: string | null
+  /** Recent tool calls with their targets, oldest first. */
+  readonly recent_tools: readonly RecentToolCall[]
+  /**
+   * Cumulative reasoning tokens of this turn.
+   *
+   * Exact when the provider reported a count for the call, otherwise estimated
+   * from the reasoning characters that were streamed: a checkpoint must show
+   * growth while the model is still thinking, before any step settles.
+   */
+  readonly turn_reasoning_tokens: number
+  /** Cumulative output tokens of this turn, on the same estimated-or-exact rule. */
+  readonly turn_output_tokens: number
   /** Window the caller asked for, in seconds; `0` means unlimited. */
   readonly window_sec: number
   /** Samples the window held but the answer left out. */
@@ -170,6 +272,13 @@ interface RecordedSample {
   readonly text: string
 }
 
+/** One sampled tool call, kept with its observation time. */
+interface RecordedToolCall {
+  readonly at: number
+  readonly name: string
+  readonly hint: string | undefined
+}
+
 /**
  * The running task's progress, sampled as it happens.
  *
@@ -179,8 +288,15 @@ interface RecordedSample {
  */
 export class ProgressBuffer {
   private readonly samples: RecordedSample[] = []
+  private readonly toolTrail: RecordedToolCall[] = []
   private readonly startedAt: number
   private sessionId: string | undefined
+  private phase: ProgressPhase = 'waiting_api'
+  private lastStreamChunkAt: number | undefined
+  private streamedReasoningChars = 0
+  private streamedOutputChars = 0
+  private exactReasoningTokens = 0
+  private exactOutputTokens = 0
   private toolCalls = 0
   private lastTool: string | undefined
   private lastActivityAt: number
@@ -212,7 +328,10 @@ export class ProgressBuffer {
    *
    * Text is trimmed and an empty message is dropped: a message carrying only
    * tool calls contributes nothing an upstream could judge the work by, and
-   * counting it as activity would make a stuck turn look alive.
+   * counting it as activity would make a stuck turn look alive. A streamed
+   * chunk is activity in the same sense even though it carries no text: it is
+   * the provider still producing, which is exactly what a checkpoint needs to
+   * tell a long answer from a dead connection.
    * @param event - what the port saw.
    */
   record(event: ProgressEvent): void {
@@ -224,7 +343,10 @@ export class ProgressBuffer {
       case 'tool':
         this.toolCalls += 1
         this.lastTool = event.name
+        this.phase = 'tool_running'
         this.touch(event.at)
+        this.toolTrail.push({ at: event.at, name: event.name, hint: event.hint })
+        if (this.toolTrail.length > PROGRESS_RECENT_TOOLS_CAPACITY) this.toolTrail.shift()
         return
       case 'text': {
         const text = event.text.trim()
@@ -234,6 +356,26 @@ export class ProgressBuffer {
         if (this.samples.length > PROGRESS_BUFFER_CAPACITY) this.samples.shift()
         return
       }
+      case 'phase':
+        this.phase = event.phase
+        this.touch(event.at)
+        return
+      case 'stream':
+        this.phase = event.phase
+        this.lastStreamChunkAt = event.at
+        this.touch(event.at)
+        this.streamedReasoningChars += Math.max(0, event.reasoningChars ?? 0)
+        this.streamedOutputChars += Math.max(0, event.outputChars ?? 0)
+        return
+      case 'usage':
+        // The exact figures replace the character estimate of the call they
+        // describe, so a turn that streams first and reports usage afterwards
+        // does not count the same tokens twice.
+        this.exactReasoningTokens += event.reasoningTokens ?? estimateTokens(this.streamedReasoningChars)
+        this.exactOutputTokens += event.outputTokens ?? estimateTokens(this.streamedOutputChars)
+        this.streamedReasoningChars = 0
+        this.streamedOutputChars = 0
+        return
       default:
         throw new Error(`progress event kind ${JSON.stringify(kind)} has no handler`)
     }
@@ -324,8 +466,19 @@ export class ProgressBuffer {
       session_id: this.sessionId ?? null,
       elapsed_sec: this.secondsSince(now),
       last_activity_sec_ago: Math.max(0, Math.round((now - this.lastActivityAt) / 1000)),
+      phase: this.phase,
+      last_stream_chunk_sec_ago: this.lastStreamChunkAt === undefined
+        ? null
+        : Math.max(0, Math.round((now - this.lastStreamChunkAt) / 1000)),
       tool_calls: this.toolCalls,
       last_tool: this.lastTool ?? null,
+      recent_tools: this.toolTrail.map(call => ({
+        at_sec: this.secondsSince(call.at),
+        name: call.name,
+        ...(call.hint === undefined ? {} : { hint: call.hint }),
+      })),
+      turn_reasoning_tokens: this.exactReasoningTokens + estimateTokens(this.streamedReasoningChars),
+      turn_output_tokens: this.exactOutputTokens + estimateTokens(this.streamedOutputChars),
       window_sec: Math.max(0, options.windowSec),
       omitted_entries: eligible.length - recent.length,
       recent,
@@ -353,4 +506,18 @@ export class ProgressBuffer {
   private secondsSince(at: number): number {
     return Math.max(0, Math.round((at - this.startedAt) / 1000))
   }
+}
+
+/**
+ * Estimate the tokens a streamed fragment's characters represent.
+ *
+ * Four characters per token is the coarse community average for English prose
+ * and code; the figure exists so a checkpoint shows a growing count while the
+ * stream is still open, and every provider-reported count replaces it at the
+ * end of the call.
+ * @param chars - characters streamed for one kind of output.
+ * @returns the estimated tokens, never negative.
+ */
+function estimateTokens(chars: number): number {
+  return Math.max(0, Math.ceil(chars / CHARS_PER_TOKEN))
 }

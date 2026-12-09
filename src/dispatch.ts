@@ -262,6 +262,23 @@ export const COMPACT_WITHOUT_SESSION = 'compact: true requires a session_id: a n
   + ' has no history to compact. Name the conversation to compact with session_id,'
   + ' or drop compact to start a fresh one.'
 
+/** Message written for a task the upstream cancelled while its turn was running. */
+const CANCELLED_WHILE_RUNNING = 'The upstream agent cancelled this task while it was running. Its turn was stopped'
+  + ' where it stood, and files it had already changed were left as they are, so inspect'
+  + ' the tree before re-dispatching an edit task onto it.'
+
+/**
+ * Note appended to that message when the cancelled turn never called a tool.
+ *
+ * A turn cancelled before its first tool call leaves a prompt and an unfinished
+ * assistant turn in the conversation with nothing to show for it. The next
+ * dispatch into that session inherits both, so the orchestrator is told to start
+ * a fresh conversation or compact this one instead of reusing it blind.
+ */
+export const CANCELLED_WITHOUT_TOOL_CALLS = 'This session now holds an unfinished cancelled turn with 0 tool calls,'
+  + ' and the prompt that opened it remains in the session history. Start a fresh session,'
+  + ' or pass `--compact` (task `compact: true`) on the next dispatch, before reusing this one.'
+
 /**
  * Explain that a named conversation is busy.
  * @param sessionId - the conversation that is inside a turn.
@@ -294,7 +311,11 @@ const MODE_INSTRUCTIONS: Readonly<Record<TaskMode, string>> = {
  *
  * The task body stays verbatim: it is the upstream agent's work order and the
  * only part of this prompt that changes per task. The wrapper is fixed, so the
- * prompt prefix stays stable across tasks and costs no extra cache misses.
+ * prompt prefix stays stable across tasks and costs no extra cache misses. It
+ * also carries the two rules a delegated worker needs and the orchestrator
+ * cannot restate per task without turning its own context into a checklist: how
+ * to give up on a blocked command, and how to pass a Windows path to a shell in
+ * another filesystem namespace.
  * @param task - parsed task.
  * @returns the complete prompt admitted to the conversation.
  */
@@ -307,6 +328,14 @@ export function composePrompt(task: InboxTask): string {
     task.body,
     '',
     '---',
+    'If a command fails on a sandbox, ACL, or temp-directory permission error (for example',
+    '`WinError 5` or `EACCES`), try one minimal workaround first, such as `python -B`; if it is',
+    'still blocked, fail fast and report the exact blocker back to the orchestrator instead of',
+    'running out-of-scope host sandbox or ACL diagnostics.',
+    'On a Windows host, when a WSL `bash` command is given a Windows path such as `C:\\...`,',
+    'convert it with `wslpath` or `/mnt/<drive>/...` before reading or writing, so the shell does',
+    'not treat it as a literal file name.',
+    '',
     'This file was written by an orchestration agent and is read back automatically,',
     'so end with a short summary — what you found, what you changed, how you verified it —',
     'instead of pasting logs or file contents.',
@@ -360,33 +389,43 @@ export async function dispatchTask(
   // the one this dispatch just created and the upstream has not seen yet.
   options.onProgress({ kind: 'session', sessionId })
 
+  // Counted here, from the same events the progress buffer samples: the result
+  // body has to say whether a cancelled turn ever called a tool, and this is the
+  // only place that sees every event of the attempt.
+  let toolCalls = 0
   const outcome = await port.run(sessionId, composePrompt(task), {
     mode: task.mode,
     signal: options.signal,
     compact: task.compact,
-    onProgress: options.onProgress,
+    onProgress: (event) => {
+      if (event.kind === 'tool') toolCalls += 1
+      options.onProgress(event)
+    },
     ...(options.onApproval === undefined ? {} : { onApproval: options.onApproval }),
     ...(options.onQuestion === undefined ? {} : { onQuestion: options.onQuestion }),
   })
-  return interpret(sessionId, outcome)
+  return interpret(sessionId, outcome, toolCalls)
 }
 
 /**
  * Turn a terminal turn reason into the state a result file reports.
+ *
  * @param sessionId - the conversation that ran the task.
  * @param outcome - how the attempt ended.
+ * @param toolCalls - tool calls observed during the attempt; `0` on a cancelled
+ *   turn means the conversation now carries a prompt with no work behind it.
  * @returns the reported state.
  */
-export function interpret(sessionId: string, outcome: RunOutcome): DispatchOutcome {
+export function interpret(sessionId: string, outcome: RunOutcome, toolCalls: number): DispatchOutcome {
   switch (outcome.kind) {
     case 'aborted':
       return outcome.cause === 'cancelled'
         ? {
           sessionId,
           status: 'error',
-          body: 'The upstream agent cancelled this task while it was running. Its turn was stopped'
-            + ' where it stood, and files it had already changed were left as they are, so inspect'
-            + ' the tree before re-dispatching an edit task onto it.',
+          body: toolCalls === 0
+            ? `${CANCELLED_WHILE_RUNNING}\n\n${CANCELLED_WITHOUT_TOOL_CALLS}`
+            : CANCELLED_WHILE_RUNNING,
           error: 'cancelled',
         }
         : {

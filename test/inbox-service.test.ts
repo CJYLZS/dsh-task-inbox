@@ -678,6 +678,8 @@ test('a cancel for a queued task reports it and never runs it', async () => {
   assert.equal(fieldsOf(result).get('status'), 'error')
   assert.equal(fieldsOf(result).get('error'), 'cancelled')
   assert.match(result, /before it started/u)
+  // Nothing ran, so no conversation carries a cancelled turn to warn about.
+  assert.equal(result.includes('unfinished cancelled turn'), false)
   assert.equal(port.prompts.length, 1)
   assert.equal(service.status().cancels, 1)
 
@@ -726,6 +728,45 @@ test('a cancel for the running task stops its turn and says so', async () => {
   assert.equal(fieldsOf(result).get('status'), 'error')
   assert.equal(fieldsOf(result).get('error'), 'cancelled')
   assert.match(result, /cancelled this task while it was running/u)
+  await waitUntil(() => service.status().running === undefined)
+  await service.stop()
+})
+
+test('a running cancel with no tool calls warns that the session holds a dead turn', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-rt0.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  port.gate = new Promise(() => {})
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'cancel-ct0.md'), '---\ntarget: "rt0"\n---\n')
+  const result = await waitForFile(join(dir, 'result-rt0.md'))
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  // Zero tool calls leaves only the prompt and an unfinished turn in the
+  // conversation, so reusing it needs a fresh session or a compaction first.
+  assert.match(result, /unfinished cancelled turn with 0 tool calls/u)
+  assert.match(result, /remains in the session history/u)
+  assert.match(result, /--compact/u)
+  await waitUntil(() => service.status().running === undefined)
+  await service.stop()
+})
+
+test('a running cancel after tool calls points at the tree and adds no session warning', async () => {
+  const dir = await inbox()
+  await writeFile(join(dir, 'task-rt1.md'), '---\ncwd: "d:/code/p"\n---\n\nDo it.\n')
+  const port = new FakePort()
+  port.gate = new Promise(() => {})
+  port.emits.push({ kind: 'tool', at: Date.now(), name: 'read' })
+  const service = await worker(dir, port)
+  await waitUntil(() => port.prompts.length === 1)
+
+  await writeFile(join(dir, 'cancel-ct1.md'), '---\ntarget: "rt1"\n---\n')
+  const result = await waitForFile(join(dir, 'result-rt1.md'))
+  assert.equal(fieldsOf(result).get('error'), 'cancelled')
+  assert.match(result, /inspect the tree/u)
+  assert.equal(result.includes('unfinished cancelled turn'), false)
+  assert.equal(result.includes('--compact'), false)
   await waitUntil(() => service.status().running === undefined)
   await service.stop()
 })

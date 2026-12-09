@@ -30,7 +30,7 @@ import {
   splitFrontmatter,
   type ParseFailure,
 } from './protocol.ts'
-import type { ProgressSnapshot } from './progress.ts'
+import { PROGRESS_PHASES, type ProgressPhase, type ProgressSnapshot } from './progress.ts'
 
 /** The decisions a client may write into a decision file. */
 export const APPROVAL_DECISIONS = ['allow', 'reject'] as const
@@ -364,6 +364,11 @@ function displayReasonText(value: unknown): string | undefined {
  * edited by hand, so every field is checked before it is trusted. A body
  * without a usable snapshot yields `undefined`: the approval itself is still
  * actionable, and refusing it over a missing sample would be worse.
+ *
+ * The streaming telemetry — phase, chunk heartbeat, token estimates, and the
+ * tool trail — is additive, so a snapshot written by a build before it existed
+ * still reads: absent fields take their neutral value (waiting, no chunk yet,
+ * zero tokens, empty trail) instead of failing the request.
  * @param value - value from a parsed JSON body.
  * @returns the snapshot, or `undefined` when the value is not one.
  */
@@ -399,8 +404,13 @@ export function parseProgress(value: unknown): ProgressSnapshot | undefined {
     session_id: sessionId,
     elapsed_sec: elapsedSec,
     last_activity_sec_ago: lastActivitySecAgo,
+    phase: parsePhase(record.phase),
+    last_stream_chunk_sec_ago: optionalNumber(record.last_stream_chunk_sec_ago) ?? null,
     tool_calls: toolCalls,
     last_tool: lastTool,
+    recent_tools: parseRecentTools(record.recent_tools),
+    turn_reasoning_tokens: optionalNumber(record.turn_reasoning_tokens) ?? 0,
+    turn_output_tokens: optionalNumber(record.turn_output_tokens) ?? 0,
     window_sec: windowSec,
     omitted_entries: omittedEntries,
     recent,
@@ -410,6 +420,42 @@ export function parseProgress(value: unknown): ProgressSnapshot | undefined {
     ...(contextWindow === undefined ? {} : { context_window: contextWindow }),
     ...(contextRatioValue === undefined ? {} : { context_ratio: contextRatioValue }),
   }
+}
+
+/**
+ * Read the reported phase, falling back to the start of a request.
+ * @param value - value from a parsed progress object.
+ * @returns the phase, or `waiting_api` when absent or unrecognized.
+ */
+function parsePhase(value: unknown): ProgressPhase {
+  return PROGRESS_PHASES.find(phase => phase === value) ?? 'waiting_api'
+}
+
+/**
+ * Read the recent-tool trail, dropping entries this build cannot read.
+ *
+ * A malformed entry is decoration lost, not a reason to refuse the request that
+ * carried the snapshot; the rest of the trail still says what the turn touched.
+ * @param value - value from a parsed progress object.
+ * @returns the trail, oldest first; empty when absent or not an array.
+ */
+function parseRecentTools(value: unknown): ProgressSnapshot['recent_tools'] {
+  if (!Array.isArray(value)) return []
+  const trail: { readonly at_sec: number; readonly name: string; readonly hint?: string }[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const record = entry as Record<string, unknown>
+    const atSec = record.at_sec
+    const name = record.name
+    if (!isFiniteNumber(atSec) || typeof name !== 'string') continue
+    const hint = record.hint
+    trail.push({
+      at_sec: atSec,
+      name,
+      ...(typeof hint === 'string' && hint !== '' ? { hint } : {}),
+    })
+  }
+  return trail
 }
 
 /**

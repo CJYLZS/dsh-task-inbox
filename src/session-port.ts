@@ -47,6 +47,7 @@ import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from './question.
 import { NO_COMPACTION_BACKEND_MESSAGE, compactionFor } from './compaction.ts'
 import { liveContextLevel, measureSession, type ContextMeasurement } from './measure.ts'
 import type { TaskMode } from './protocol.ts'
+import { PROGRESS_TOOL_HINT_CHARS, type StreamPhase } from './progress.ts'
 import { joinParagraphs, truncateText } from './text.ts'
 
 /** Tool calls whose arguments are remembered so an approval can show them. */
@@ -57,6 +58,206 @@ export const APPROVAL_TOOL_ARGUMENTS_CHARS = 2000
 
 /** Marker appended to arguments cut to the display budget. */
 const ARGUMENTS_CUT_MARKER = '\n…[+{removed} chars, truncated]'
+
+/**
+ * How often streamed characters are reported while the phase does not change.
+ *
+ * One second is the cadence an orchestrator reads progress at: flushing every
+ * delta would turn one long answer into hundreds of samples, and waiting longer
+ * would let a checkpoint that lands between flushes look like a stall.
+ */
+export const STREAM_FLUSH_INTERVAL_MS = 1000
+
+/**
+ * How one recognized argument key is summarized.
+ *
+ * `path` reports the basename, `command` the first words of a command line, and
+ * `text` the compact value itself.
+ */
+type HintKind = 'path' | 'command' | 'text'
+
+/** One argument key a hint may be read from, and how its value is summarized. */
+interface HintKey {
+  /** Argument field name, as tools spell it. */
+  readonly key: string
+  /** How a value under this key is compacted. */
+  readonly kind: HintKind
+}
+
+/**
+ * Argument keys a hint may come from.
+ *
+ * A hint is a clue, not a transcript: only these keys are read, so a call whose
+ * arguments are one large blob yields nothing rather than a fragment of it.
+ */
+const HINT_KEYS: readonly HintKey[] = [
+  { key: 'path', kind: 'path' },
+  { key: 'filePath', kind: 'path' },
+  { key: 'file_path', kind: 'path' },
+  { key: 'target', kind: 'path' },
+  { key: 'filename', kind: 'path' },
+  { key: 'file', kind: 'path' },
+  { key: 'command', kind: 'command' },
+  { key: 'cmd', kind: 'command' },
+  { key: 'pattern', kind: 'text' },
+  { key: 'query', kind: 'text' },
+  { key: 'glob', kind: 'text' },
+  { key: 'url', kind: 'text' },
+]
+
+/**
+ * Tool names whose first useful argument is a command line.
+ *
+ * Used only to choose the search order: a shell tool that also carries a path
+ * should report what it runs, not what it runs it in. Every key is still
+ * searched either way, because tool names are open-ended.
+ */
+const COMMAND_TOOL_NAME = /bash|pwsh|powershell|shell|exec|command|terminal/iu
+
+/**
+ * Extract a compact, sanitized hint from one tool call's arguments.
+ *
+ * The hint answers "on what?" for a reader watching the recent-tool trail, and
+ * nothing else. A file path reports its basename, a command line its first
+ * three words, and anything else the compacted value; every result is
+ * single-line and cut to {@link PROGRESS_TOOL_HINT_CHARS}. Invalid JSON, a
+ * non-object root, or an unrecognized key yields `undefined` rather than a
+ * guess, so no argument text ever reaches a `task` answer through this path.
+ * @param toolName - tool being called; selects whether a command or a path is
+ *   reported first when the call carries both.
+ * @param rawArguments - the call's JSON argument string, as the model produced it.
+ * @returns the hint, or `undefined` when nothing safe is recognizable.
+ */
+export function extractToolHint(toolName: string, rawArguments: string): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawArguments)
+  } catch {
+    // Arguments that are not JSON (a truncated stream, a malformed call) carry
+    // no trustworthy field to quote.
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  for (const entry of hintOrder(toolName)) {
+    const value = argumentString(parsed, entry.key)
+    if (value === undefined) continue
+    const hint = hintFor(entry.kind, value)
+    if (hint !== undefined) return hint
+  }
+  return undefined
+}
+
+/**
+ * Order the recognized keys for one tool.
+ * @param toolName - tool being called.
+ * @returns the keys, with the tool's own family searched first.
+ */
+function hintOrder(toolName: string): readonly HintKey[] {
+  const preferred: HintKind = COMMAND_TOOL_NAME.test(toolName) ? 'command' : 'path'
+  return [...HINT_KEYS.filter(entry => entry.kind === preferred), ...HINT_KEYS.filter(entry => entry.kind !== preferred)]
+}
+
+/**
+ * Read one string field out of parsed arguments.
+ * @param argumentsObject - parsed JSON object.
+ * @param key - field name to read.
+ * @returns the value, or `undefined` when absent or not a string.
+ */
+function argumentString(argumentsObject: object, key: string): string | undefined {
+  const value: unknown = Reflect.get(argumentsObject, key)
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * Compact one value according to its key's family.
+ * @param kind - how the value is summarized.
+ * @param value - raw argument value.
+ * @returns the hint, or `undefined` when the value is empty.
+ */
+function hintFor(kind: HintKind, value: string): string | undefined {
+  if (kind === 'command') return commandHint(value)
+  if (kind === 'path') return pathHint(value)
+  return textHint(value)
+}
+
+/**
+ * Summarize a file path as its basename.
+ * @param value - raw path.
+ * @returns the compacted basename, or `undefined` when empty.
+ */
+function pathHint(value: string): string | undefined {
+  const compact = collapseWhitespace(stripQuotes(value))
+  if (compact === '') return undefined
+  // Both separator styles count: a task can hand a path to either platform.
+  const segments = compact.split(/[\\/]+/u).filter(segment => segment !== '')
+  return cutHintTail(segments.at(-1) ?? compact)
+}
+
+/**
+ * Summarize a command line as its first three meaningful words.
+ * @param value - raw command.
+ * @returns the compacted command head, or `undefined` when empty.
+ */
+function commandHint(value: string): string | undefined {
+  const words = collapseWhitespace(value)
+    .split(' ')
+    .map(word => stripQuotes(word))
+    .filter(word => word !== '')
+    .slice(0, 3)
+  if (words.length === 0) return undefined
+  return cutHint(words.join(' '))
+}
+
+/**
+ * Summarize any other recognized value by compacting it.
+ * @param value - raw value.
+ * @returns the compacted value, or `undefined` when empty.
+ */
+function textHint(value: string): string | undefined {
+  const compact = collapseWhitespace(stripQuotes(value))
+  return compact === '' ? undefined : cutHint(compact)
+}
+
+/**
+ * Collapse every whitespace run to one space, so a value stays on one line.
+ * @param value - raw value.
+ * @returns the single-line value, trimmed.
+ */
+function collapseWhitespace(value: string): string {
+  return value.replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * Remove one layer of surrounding quotes.
+ * @param value - raw value, or one word of a command line.
+ * @returns the value without leading and trailing quote runs.
+ */
+function stripQuotes(value: string): string {
+  return value.replace(/^["']+|["']+$/gu, '')
+}
+
+/**
+ * Cut a hint from the head, keeping the beginning.
+ * @param text - compacted value.
+ * @returns the value, cut to {@link PROGRESS_TOOL_HINT_CHARS} with an ellipsis.
+ */
+function cutHint(text: string): string {
+  if (text.length <= PROGRESS_TOOL_HINT_CHARS) return text
+  return `${text.slice(0, PROGRESS_TOOL_HINT_CHARS - 1)}…`
+}
+
+/**
+ * Cut a hint from the tail, keeping the end.
+ *
+ * A file name is more informative at its end, so a basename that does not fit
+ * the budget keeps its last characters rather than its first.
+ * @param text - compacted basename.
+ * @returns the value, cut to {@link PROGRESS_TOOL_HINT_CHARS} with an ellipsis.
+ */
+function cutHintTail(text: string): string {
+  if (text.length <= PROGRESS_TOOL_HINT_CHARS) return text
+  return `…${text.slice(text.length - (PROGRESS_TOOL_HINT_CHARS - 1))}`
+}
 
 /**
  * The outcomes the host's approval seam accepts.
@@ -322,6 +523,61 @@ async function runTurn(
   // The same bookkeeping for questions: one controller per forwarded batch,
   // aborted when the turn ends so no `question-<id>.md` outlives its turn.
   const pendingQuestionSignals = new Set<AbortController>()
+  // Streaming telemetry for the current model attempt: characters seen since
+  // the last flush, the phase they belong to, and when that flush happened.
+  // Reset per attempt, so a new call does not inherit the previous call's
+  // throttle window.
+  let streamPhase: StreamPhase | undefined
+  let streamAttempt: string | undefined
+  let streamReasoningChars = 0
+  let streamOutputChars = 0
+  let lastStreamFlushAt = 0
+
+  /**
+   * Report the characters accumulated since the last flush.
+   *
+   * An empty flush reports nothing: a `stream` event with no characters would
+   * claim activity that did not happen.
+   * @param at - observation time of the flush.
+   */
+  const flushStream = (at: number): void => {
+    const phase = streamPhase
+    if (phase === undefined || (streamReasoningChars === 0 && streamOutputChars === 0)) return
+    options.onProgress({
+      kind: 'stream',
+      at,
+      phase,
+      ...(streamReasoningChars === 0 ? {} : { reasoningChars: streamReasoningChars }),
+      ...(streamOutputChars === 0 ? {} : { outputChars: streamOutputChars }),
+    })
+    streamReasoningChars = 0
+    streamOutputChars = 0
+    lastStreamFlushAt = at
+  }
+
+  /**
+   * Record one streamed fragment, flushing on a phase change or once a second.
+   *
+   * The phase transition is what a reader acts on, so it is never delayed; the
+   * characters inside one phase are coalesced because a checkpoint only needs
+   * the growth, not every delta. Characters queued before a transition are
+   * reported under the phase that produced them, before the new one starts.
+   * @param at - observation time.
+   * @param phase - phase the fragment was produced in.
+   * @param reasoningChars - reasoning characters in this fragment.
+   * @param outputChars - output characters in this fragment.
+   */
+  const observeStream = (at: number, phase: StreamPhase, reasoningChars: number, outputChars: number): void => {
+    // An empty fragment carries no phase change worth reporting on its own; the
+    // next fragment with content will report it the moment it arrives.
+    if (reasoningChars === 0 && outputChars === 0) return
+    const changed = streamPhase !== phase
+    if (changed) flushStream(at)
+    streamPhase = phase
+    streamReasoningChars += reasoningChars
+    streamOutputChars += outputChars
+    if (changed || at - lastStreamFlushAt >= STREAM_FLUSH_INTERVAL_MS) flushStream(at)
+  }
 
   const stopListening = ctx.on('session/event', (session, event: SessionEvent) => {
     if (session.id !== target) return
@@ -341,14 +597,28 @@ async function runTurn(
       case 'tool/call':
         if (turn !== undefined && event.data.turn === turn) {
           // The arguments stay in a bounded local cache for a possible approval;
-          // the progress sink gets the name only, because a `task` query reports
-          // direction, and arguments are the bulk and the untrusted text.
+          // the progress sink gets the name plus a capped hint about the target,
+          // because a `task` query reports direction, and the arguments are the
+          // bulk and the untrusted text.
           argumentsByCall.set(String(event.data.callId), event.data.arguments)
           if (argumentsByCall.size > TOOL_ARGUMENT_CACHE_LIMIT) {
             const oldest = argumentsByCall.keys().next().value
             if (oldest !== undefined) argumentsByCall.delete(oldest)
           }
-          options.onProgress({ kind: 'tool', at: Date.now(), name: event.data.name })
+          const hint = extractToolHint(event.data.name, event.data.arguments)
+          options.onProgress({
+            kind: 'tool',
+            at: Date.now(),
+            name: event.data.name,
+            ...(hint === undefined ? {} : { hint }),
+          })
+        }
+        return
+      case 'tool/result':
+        if (turn !== undefined && event.data.turn === turn) {
+          // The tool is done and the loop is about to ask the model what to do
+          // next; that request is the phase that can stall unseen.
+          options.onProgress({ kind: 'phase', at: Date.now(), phase: 'waiting_api' })
         }
         return
       case 'turn/end':
@@ -359,6 +629,82 @@ async function runTurn(
       default:
         return
     }
+  })
+
+  // Streaming is the only sign of life during a long model call: a step that is
+  // still producing tokens appends nothing durable until it settles, so the
+  // transient stream is where "alive" can be observed. Only phases and character
+  // counts leave this listener — no text, no reasoning, no arguments.
+  const stopStream = ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    if (agent.session.id !== target) return
+    // Frames of anything but this attempt's turn — a pre-dispatch compaction, or
+    // a turn that has already ended — carry no progress for this task. Only a
+    // start frame names its turn; the frames after it belong to that attempt.
+    if (frame.type === 'start') {
+      if (turn === undefined || frame.turn !== turn) return
+      // A new model call begins. Anything the previous call streamed but did not
+      // flush is reported first, under the phase that produced it.
+      flushStream(Date.now())
+      streamAttempt = String(frame.attemptId)
+      streamPhase = undefined
+      streamReasoningChars = 0
+      streamOutputChars = 0
+      lastStreamFlushAt = 0
+      options.onProgress({ kind: 'phase', at: Date.now(), phase: 'waiting_api' })
+      return
+    }
+    if (streamAttempt === undefined || String(frame.attemptId) !== streamAttempt) return
+    if (frame.type === 'end') {
+      flushStream(Date.now())
+      streamAttempt = undefined
+      streamPhase = undefined
+      return
+    }
+    const chunk = frame.chunk
+    switch (chunk.type) {
+      case 'reasoning-delta':
+        observeStream(Date.now(), 'reasoning', chunk.text.length, 0)
+        return
+      case 'text-delta':
+        observeStream(Date.now(), 'responding', 0, chunk.text.length)
+        return
+      case 'tool-call-delta':
+        // Streamed tool arguments are output too: a model writing a large
+        // call is working, not hung.
+        observeStream(Date.now(), 'tool_args_streaming', 0, chunk.argumentsDelta.length)
+        return
+      case 'usage': {
+        // The pending characters must reach the buffer before the exact
+        // figures do, so the buffer replaces them instead of adding to them.
+        const at = Date.now()
+        flushStream(at)
+        options.onProgress({
+          kind: 'usage',
+          at,
+          ...(chunk.usage.reasoningTokens === undefined ? {} : { reasoningTokens: chunk.usage.reasoningTokens }),
+          ...(chunk.usage.outputTokens === undefined ? {} : { outputTokens: chunk.usage.outputTokens }),
+        })
+        return
+      }
+      default:
+        // Block boundaries and the terminal finish carry no progress this
+        // build can add: the durable assistant and tool events already do,
+        // and a chunk kind a later host introduces is dropped rather than
+        // failing a listener on the turn.
+        return
+    }
+  })
+
+  // A retried request would otherwise look exactly like the silent hang this
+  // telemetry exists to rule out. The host's own decision is returned unchanged:
+  // this listener observes recovery, it never performs or blocks it.
+  const stopRequestErrors = ctx.on('agent/request-error', async (payload, next) => {
+    if (payload.agent.session.id !== target) return await next()
+    const action = await next()
+    if (action?.kind === 'retry') {
+      options.onProgress({ kind: 'phase', at: Date.now(), phase: 'retrying_api' })
+    }
+    return action
   })
 
   // `prepend: true` puts this ahead of the host's own answerers, which is the
@@ -398,11 +744,11 @@ async function runTurn(
     finish({ kind: 'aborted', cause })
   }
 
-  /** Report one outcome at most once and release every listener. */
-  function finish(result: RunOutcome): void {
-    if (settled) return
-    settled = true
+  /** Release every listener and forwarded request this attempt installed. */
+  function release(): void {
     stopListening()
+    stopStream()
+    stopRequestErrors()
     stopApprovals()
     stopQuestions()
     // A turn that ends while a permission is pending leaves nobody to answer:
@@ -415,6 +761,13 @@ async function runTurn(
     for (const pending of pendingQuestionSignals) pending.abort()
     pendingQuestionSignals.clear()
     options.signal.removeEventListener('abort', onAbort)
+  }
+
+  /** Report one outcome at most once and release every listener. */
+  function finish(result: RunOutcome): void {
+    if (settled) return
+    settled = true
+    release()
     // The compaction fact belongs to a turn that actually ran, so it is
     // attached here rather than by the caller: an abort during compaction
     // settles as `aborted` and reports no compaction at all.
@@ -458,14 +811,7 @@ async function runTurn(
     // Admission failed, so no turn exists to follow. Release the listeners and
     // let the caller report the host's own message.
     settled = true
-    stopListening()
-    stopApprovals()
-    stopQuestions()
-    for (const pending of pendingApprovalSignals) pending.abort()
-    pendingApprovalSignals.clear()
-    for (const pending of pendingQuestionSignals) pending.abort()
-    pendingQuestionSignals.clear()
-    options.signal.removeEventListener('abort', onAbort)
+    release()
     throw error
   }
   return outcome

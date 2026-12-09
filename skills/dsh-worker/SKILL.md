@@ -74,7 +74,15 @@ node <skill-dir>/scripts/dsh-inbox.mjs task <task-id> [--limit 5] [--window-sec 
 node <skill-dir>/scripts/dsh-inbox.mjs session <session-id>
 ```
 
-- `task`: reports `unknown`, `queued`, `running` (with `progress`: `elapsed_sec`, `last_activity_sec_ago`, `tool_calls`, `last_tool`, live `context_tokens` / `context_window` / `context_ratio` when measurable, and recent sampled assistant text — never reasoning or tool output), or `finished` (with result fields, context level, and body). `--limit` caps samples (default `5`, max `20`); `--window-sec` restricts to the last N seconds (`0` = whole turn).
+- `task`: reports `unknown`, `queued`, `running` (with `progress`), or `finished` (with result fields, context level, and body). While `running`, `progress` carries:
+  - `elapsed_sec` and `last_activity_sec_ago`: time since the task started and since the last sampled assistant text or tool call.
+  - `phase`: what the current model call is doing — `waiting_api`, `reasoning`, `responding`, `tool_args_streaming`, `tool_running`, or `retrying_api`.
+  - `last_stream_chunk_sec_ago`: seconds since any streamed chunk, or `null` before the first one. Small means tokens are still arriving; large or `none` with `phase=waiting_api` suggests a stalled provider connection.
+  - `turn_reasoning_tokens` / `turn_output_tokens`: cumulative tokens of this turn (exact when the provider reported counts, otherwise estimated from streamed characters). Watch reasoning growth to spot a runaway reasoning spell.
+  - `tool_calls`, `last_tool`, and `recent_tools`: the newest tool calls with a `hint` capped at 40 chars (a file basename or a command's first words — never arguments). Consecutive identical calls collapse to `xN`, e.g. `recent_tools: read(a.py) -> edit(a.py) -> pwsh(python -m unittest) x3`.
+  - `window_sec`, `omitted_entries`, and `recent`: sampled assistant text only (never reasoning or tool output), capped at 300 chars/entry.
+  - Live `context_tokens` / `context_window` / `context_ratio` when measurable, and `pending_approval` / `pending_question` while blocked on one.
+  - `--limit` caps samples (default `5`, max `20`); `--window-sec` restricts to the last N seconds (`0` = whole turn).
 - `session`: probes a conversation's live state (`idle`, `running`, or `cold`) and current context usage (`context_tokens`, `context_window`, `context_ratio`) without waking a cold session. Use before resuming an older `session_id` to decide whether to reuse, compact, or start fresh.
 
 ### 5. Answer a permission approval
@@ -128,13 +136,16 @@ Make a **best effort** to keep a worker session's context below **400k tokens** 
   - **Switching to an unrelated task or stage** → omit `--session` and start a fresh conversation (cleaner and cheaper than compacting).
 
 ### At a checkpoint (exit `3`)
-`dispatch` and `wait` never cancel on expiry; they automatically query the last checkpoint window and print `progress` (including live `context_tokens` / `context_window` / `context_ratio` when available). Decide from `last_activity_sec_ago`, `tool_calls`, and `recent`:
+`dispatch` and `wait` never cancel on expiry; they automatically query the last checkpoint window and print `progress` (including live `context_tokens` / `context_window` / `context_ratio` when available). The text output prints the new fields as `phase: reasoning, last_chunk: 3s ago, reasoning_tokens: 1200, output_tokens: 340` (`last_chunk` reads `none` before any chunk arrives) and `recent_tools: read(a.py) -> edit(a.py) -> pwsh(python -m unittest) x3`. Decide from `phase`, `last_stream_chunk_sec_ago`, `turn_reasoning_tokens`, `last_activity_sec_ago`, `tool_calls`, `recent_tools`, and `recent`:
 
 | Signal | Action |
 | --- | --- |
-| Active (`last_activity_sec_ago` small, `tool_calls` rising) and on target | `wait <task-id>` to continue zero-token waiting (even if `context_tokens` approaches/crosses 400k; compact before the *next* turn instead) |
-| Stalled (`last_activity_sec_ago` large, `tool_calls` flat) or looping on the same error | `cancel <task-id> --reason "..."`, then re-dispatch a narrower task |
-| Off track (wrong files, wrong assumptions, unwanted refactor) | `cancel <task-id> --reason "..."` immediately, then inspect `git status` / `git diff` |
+| **Generating**: `phase=reasoning` or `phase=tool_args_streaming` with a small `last_stream_chunk_sec_ago` | Actively generating — `wait <task-id>`, even for a long spell. Watch `turn_reasoning_tokens`: steady growth with no tool calls is deep reasoning, so cancel only if it plateaus or leaves scope. |
+| **On target**: `phase=responding` / `tool_running`, `tool_calls` rising, `recent` matches the order | `wait <task-id>` to continue zero-token waiting (even if `context_tokens` approaches/crosses 400k; compact before the *next* turn instead) |
+| **Stalled**: `phase=waiting_api` with a large `last_stream_chunk_sec_ago` or `none` | Likely a stalled/disconnected upstream API — `cancel <task-id> --reason "..."`, then re-dispatch once the provider is healthy. |
+| **Retrying**: `phase=retrying_api` | The host is retrying a failed API call itself. Allow one more checkpoint; if retries keep cycling with no stream, treat it as stalled. |
+| **Looping**: `recent_tools` repeats the same call, e.g. `pwsh(python -m unittest) x3` | Likely stuck in a retry loop around one error — `cancel <task-id> --reason "..."`, then re-dispatch a narrower task. |
+| **Off track**: wrong files, wrong assumptions, unwanted refactor | `cancel <task-id> --reason "..."` immediately, then inspect `git status` / `git diff` |
 
 After cancelling, either **continue the warm session** (`--session <id>`, adding `--compact` if `context_tokens` is high) if the context is still useful, or **clean the tree and start a fresh session** if the misunderstanding was structural.
 
@@ -163,6 +174,18 @@ Include in every task body:
 3. **Verification**: exact typecheck/test/build command (for `edit` tasks).
 4. **Output format**: request a concise summary (root cause, changed files, verification results) rather than raw logs.
 
+**Split work into micro-tasks.** One dispatch should carry **one concern and 1–2 files**. A multi-goal order (rewrite a 500-line script + add 8 flags + full unit tests + docs) makes a reasoning model stall for minutes before its first tool call; splitting it into "copy then incremental patch → add flags → add tests/docs" finishes each step in a minute or two and lets every checkpoint show real progress. When migrating or refactoring a large file, prefer **"copy the file, then patch it in small chunks"** over generating hundreds of lines from scratch in one turn.
+
+## Windows & WSL environment differences
+
+On a Windows host, the shell a task lands in follows `--mode`: `edit` (workspace-write) typically runs Windows `pwsh`, while `full-access` may resolve to WSL `bash`. Do not assume the two are interchangeable:
+
+- **Paths**: a Windows absolute path such as `C:\Users\me\scratch\out.json` used inside WSL is a literal filename, not that directory — convert it with `wslpath` or `/mnt/<drive>/...` before reading or writing.
+- **Toolchains**: Python environments, CLIs (`python`, `ffprobe`, ...), and installed packages can differ between Windows and WSL, so a command that works in one may be missing in the other.
+- **Network**: proxy and egress settings are per-environment; a fetch that succeeds under `pwsh` may fail under WSL `bash` (or vice versa).
+
+When the runtime matters, say so in the work order (e.g. "run under Windows `pwsh`" or "run under WSL `bash`") and keep verification commands to tools available in both environments.
+
 ## Exit Codes
 
 | Code | `dispatch` / `wait` / `* --wait` | `approve` / `reject` / `answer` (no `--wait`) | `cancel` |
@@ -173,3 +196,5 @@ Include in every task body:
 | `3` | **Checkpoint expired** (still running; `progress` printed) | Receipt timed out | Ack timed out (task may still run) |
 | `4` | **Approval required** (permission details + `progress` printed) | — | — |
 | `5` | **Question required** (`ask_user_question` / plan review + `progress` printed) | — | — |
+
+> **Windows PowerShell 5.1 caveat:** an outer `powershell.exe -Command` wrapper collapses every non-zero exit code from a child command to **`1`**, so checkpoints (`3`), approvals (`4`), and questions (`5`) can all look like `Command exited with code 1`. When the caller may be PowerShell 5.1, decide from the `--json` `stage` field (`checkpoint` / `approval` / `question`) or the stdout prefix (`checkpoint:` / `approval_id:` / `question_id:`) instead of the bare code, or append `; exit $LASTEXITCODE` to the invocation so the real code survives.

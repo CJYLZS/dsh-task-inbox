@@ -56,7 +56,13 @@ export function defaultInboxDir(env: NodeJS.ProcessEnv = process.env): string {
 export interface InboxConfig {
   /** Configured inbox directory; empty means "none named", which `autoWatch` may still act on. */
   inboxDir: string
-  /** Watch the default inbox at load even though `inboxDir` names none. */
+  /**
+   * Watch the default inbox at load even though `inboxDir` names none.
+   *
+   * `true` by default, so a worker deployment is listening after a restart
+   * without anyone typing a command. Setting it to `false` keeps a deployment
+   * inert at load unless it names a directory or exports `DSH_INBOX_DIR`.
+   */
   autoWatch: boolean
   /** Move finished files into `archive/` once they are this many hours old; `0` disables. */
   archiveAfterHours: number
@@ -131,13 +137,14 @@ export function plainConfig(config: InboxConfigInput): InboxConfig {
 /**
  * Decide what to watch when the plugin loads.
  *
- * Three ways to ask for watching from the start: name a directory in
- * `inboxDir`, set `autoWatch`, or export `DSH_INBOX_DIR`. All three resolve
- * through {@link defaultInboxDir}, so the directory this side watches and the
- * directory the client script writes into are the same by construction rather
- * than by a second setting an operator has to keep in sync. A deployment that
- * says none of them stays inert until `/inbox on`, which is what a harness that
- * is not serving an upstream agent should do.
+ * Watching starts three ways: `autoWatch` (on unless a deployment turns it
+ * off), a directory named in `inboxDir`, or an exported `DSH_INBOX_DIR`. All
+ * three resolve through {@link defaultInboxDir}, so the directory this side
+ * watches and the directory the client script writes into are the same by
+ * construction rather than by a second setting an operator has to keep in sync.
+ * A deployment that sets `autoWatch: false` and names neither stays inert until
+ * `/inbox on`, which is what a harness that is not serving an upstream agent
+ * should do.
  * @param settings - resolved configuration.
  * @param env - environment to read `DSH_INBOX_DIR` from.
  * @returns the directory to watch at load, or `undefined` to wait for a command.
@@ -155,15 +162,17 @@ export function startupInboxDir(
 /**
  * Schema for {@link InboxConfigInput}.
  *
- * The defaults describe a plugin that watches nothing until it is told where:
- * an inbox directory that does not exist yet is not a deployment choice, so
- * naming one — or setting `autoWatch` or `DSH_INBOX_DIR` — is what starts the
- * watcher. Archiving is off by default too: moving a file the upstream has not
- * read yet is worse than a directory that grows.
+ * The defaults describe a worker that is already listening when it loads:
+ * `autoWatch` is on, so the default inbox becomes the rendezvous without anyone
+ * typing a command, and a restart is invisible to the upstream. A deployment
+ * that is not serving an upstream agent turns that off with `autoWatch: false`
+ * while naming no `inboxDir` and exporting no `DSH_INBOX_DIR`, which keeps the
+ * plugin inert until `/inbox on`. Archiving is off by default: moving a file the
+ * upstream has not read yet is worse than a directory that grows.
  */
 export const Config = z.object({
   inboxDir: z.string().default('').volatile(),
-  autoWatch: z.boolean().default(false).volatile(),
+  autoWatch: z.boolean().default(true).volatile(),
   archiveAfterHours: z.natural().default(0).volatile(),
   forwardApprovals: z.boolean().default(true).volatile(),
   forwardQuestions: z.boolean().default(true).volatile(),

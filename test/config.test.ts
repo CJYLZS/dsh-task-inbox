@@ -8,9 +8,16 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { defaultInboxDir, plainConfig, startupInboxDir, type InboxConfig, type InboxConfigInput } from '../src/config.ts'
+import {
+  Config,
+  defaultInboxDir,
+  plainConfig,
+  startupInboxDir,
+  type InboxConfig,
+  type InboxConfigInput,
+} from '../src/config.ts'
 
-/** Configuration with every switch off. */
+/** Configuration with the watcher switched off, as an inert deployment sets it. */
 const BASE: InboxConfig = {
   inboxDir: '',
   autoWatch: false,
@@ -43,6 +50,23 @@ test('a blank variable counts as unset', () => {
 
 test('nothing is watched at load when nothing asks for it', () => {
   assert.equal(startupInboxDir(BASE, {}), undefined)
+})
+
+test('the schema watches the default inbox at load unless a deployment opts out', () => {
+  const defaults = plainConfig(Config({}))
+  assert.equal(defaults.autoWatch, true)
+  // The default directory is the one the client script resolves too.
+  assert.equal(startupInboxDir(defaults, { DSH_HOME: '/srv/home' }), join('/srv/home', 'inbox'))
+  assert.equal(startupInboxDir(defaults, {}), join(homedir(), '.dsh', 'inbox'))
+})
+
+test('autoWatch: false keeps a deployment inert until a directory is named', () => {
+  const optedOut = plainConfig(Config({ autoWatch: false }))
+  assert.equal(optedOut.autoWatch, false)
+  assert.equal(startupInboxDir(optedOut, {}), undefined)
+  // Opting out of the default does not disable the two explicit ways in.
+  assert.equal(startupInboxDir({ ...optedOut, inboxDir: '/srv/tasks' }, {}), '/srv/tasks')
+  assert.equal(startupInboxDir(optedOut, { DSH_INBOX_DIR: '/srv/tasks' }), '/srv/tasks')
 })
 
 test('a named directory is watched at load', () => {

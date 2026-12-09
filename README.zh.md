@@ -70,7 +70,7 @@ dsh plugin --profile web remove dsh-task-inbox
 
 ### 1. 开启收件箱监听
 
-在任意 Harness 会话中输入斜杠命令：
+`autoWatch` 默认为 `true`，Harness 每次启动都会自动监听默认收件箱，重启后无需命令即可无缝衔接。需要调整时使用斜杠命令：
 
 ```text
 /inbox on                   # 监听默认目录（按配置 / 环境变量解析）
@@ -79,7 +79,7 @@ dsh plugin --profile web remove dsh-task-inbox
 /inbox off                  # 停止监听（正在执行的任务会被中止）
 ```
 
-> **常驻 Worker 部署推荐**：在插件设置中打开 `autoWatch: true`（或配置 `inboxDir` / 导出环境变量 `DSH_INBOX_DIR`）。这样 Harness 每次启动时都会自动开始监听，无需手工执行 `/inbox on`，重启后也能无缝衔接。
+> 设置 `autoWatch: false`（或配置 `inboxDir` / 导出环境变量 `DSH_INBOX_DIR`）可改变起点；若设为 `false` 且两处都未指定，则保持惰性，直到执行 `/inbox on`。
 
 ### 2. 为上游 Agent 安装自带 Skill
 
@@ -253,7 +253,7 @@ duration_sec: 42
 - `kind: "status"` 返回监听目录、最早仍在跑的 `running`（多任务并发时额外带 `running_ids`）、各队列汇总的 `queued` 及 `last`。
 - `kind: "task"` 返回 `state`（`unknown` / `queued` / `running` / `finished`）。
   - `finished` 时附带结果字段与正文。
-  - `running` 时附带 `progress`：`session_id`、`elapsed_sec`、`last_activity_sec_ago`、`tool_calls`、`last_tool`、`window_sec`、`omitted_entries`、`recent`（仅采助手文本，每条最多 300 字符，不采推理或工具输出）；若任务正阻塞在权限审批上，还会包含 `pending_approval: { approval_id, tool_name, reason }`；若阻塞在模型提问上，则包含 `pending_question: { question_id, question_count, first_question, intent }`。
+  - `running` 时附带 `progress`：`session_id`、`elapsed_sec`、`last_activity_sec_ago`、`phase`（`waiting_api` / `reasoning` / `responding` / `tool_args_streaming` / `tool_running` / `retrying_api`）、`last_stream_chunk_sec_ago`（尚未收到流式分片时为 `null`）、`tool_calls`、`last_tool`、`recent_tools`（最近 5 次工具调用，每次附 ≤40 字符的 `hint`——文件基名或命令前几个词，绝不含参数）、`turn_reasoning_tokens` / `turn_output_tokens`（提供方给出计数时取精确值，否则按流式字符估算）、`window_sec`、`omitted_entries`、`recent`（仅采助手文本，每条最多 300 字符，不采推理或工具输出）；若任务正阻塞在权限审批上，还会包含 `pending_approval: { approval_id, tool_name, reason }`；若阻塞在模型提问上，则包含 `pending_question: { question_id, question_count, first_question, intent }`。
 
 读不懂的查询也会写回答（`ok: "false"` + `error`）；超过 `worst_case_ms` 未见回答文件说明插件未加载或未监听该目录。
 
@@ -275,6 +275,8 @@ duration_sec: 42
 
 若请求带了 `reason`，取消结果正文会追加一行 `Reason: <reason>`。
 
+`cancelling_running` 且该回合**工具调用数为 0** 时，结果正文还会追加一段说明：该会话中留下了一个未完成的取消回合（提示词仍在会话历史里），复用前建议新开会话或传入 `--compact`（任务字段 `compact: true`）。若已有工具调用，正文则提示上游先检查工作树。
+
 ### 5. 模型提问通道：`question-<id>.md` → `question-answer-<id>.md` → `question-ack-<id>.md`
 
 当 `forwardQuestions: true`（默认）且任务触发 `user-questions/request` 时：
@@ -293,7 +295,7 @@ duration_sec: 42
 | 字段 | 默认值 | 运行时生效时机 | 含义 |
 | --- | --- | --- | --- |
 | `inboxDir` | `""` | 加载时或下一次 `/inbox on` | 指定监听的绝对目录；为空时回退至默认目录解析逻辑。 |
-| `autoWatch` | `false` | 仅加载时 | 为 `true` 时插件加载即自动监听默认收件箱。 |
+| `autoWatch` | `true` | 仅加载时 | 插件加载即自动监听默认收件箱；设为 `false` 且未指定目录时保持惰性，等待 `/inbox on`。 |
 | `archiveAfterHours` | `0` | 即时生效 | `> 0` 时按年龄将过期成品文件移入 `archive/YYYY-MM/`；`0` 关闭。 |
 | `forwardApprovals` | `true` | 即时生效 | 拦截本插件任务会话的权限审批并转发给上游；`false` 则交回宿主 GUI。 |
 | `forwardQuestions` | `true` | 即时生效 | 拦截本插件任务会话的 `ask_user_question` / 计划评审 / 审批式意图并转发给上游；`false` 则交回宿主 GUI。 |
