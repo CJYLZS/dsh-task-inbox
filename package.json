@@ -1,7 +1,7 @@
 {
   "name": "dsh-task-inbox",
-  "version": "0.1.0",
-  "description": "Turn a DeepSeek Harness conversation into a file-driven worker for another agent: tasks arrive as files, the harness does the work, and only the summary goes back.",
+  "version": "0.2.0",
+  "description": "Turn a DeepSeek Harness conversation into a local HTTP + SSE worker for another agent: tasks run in Harness, and only the concise summary comes back.",
   "license": "MIT",
   "keywords": [
     "deepseek-harness",
