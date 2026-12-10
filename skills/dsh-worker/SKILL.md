@@ -22,6 +22,9 @@ Use `scripts/dsh-inbox.mjs` (relative to this skill's directory) for all worker 
 ## Common Conventions
 
 - **Endpoint discovery** (`server.json`): `--endpoint <path>` > `$DSH_INBOX_ENDPOINT` > `--dir <dir>/server.json` > `$DSH_INBOX_DIR/server.json` > `$DSH_HOME/inbox/server.json` > `~/.dsh/inbox/server.json`.
+- **Output format**:
+  - **Default (recommended for LLMs)**: compact high-density text with a fixed first-line stage token (`ok`, `done`, `error`, `checkpoint`, `approval`, `question`, `queued`, `running`, `unknown`, `cancel`, `session`, `sessions`), pipe tables for lists, single `prog:` summary lines, and raw unescaped result bodies after `---`.
+  - **`--json`**: compact single-line JSON (deduplicated `progress` and `endpoint`), intended for scripts or lossless recovery of truncated fields (such as long approval arguments or question details).
 - **Common flags** (all commands): `--endpoint <path>`, `--dir <path>`, `--json` (`--archive` and `--probe-ms` are accepted as no-ops for backward compatibility).
 - **Checkpoint flags** (`dispatch`, `wait`, `approve --wait`, `reject --wait`, `answer --wait`): `--checkpoint <sec>` (default `300`; `--wait-sec` is an alias, passing both is refused).
 
@@ -201,4 +204,4 @@ When the runtime matters, state it explicitly in the work order (e.g. "run under
 | `4` | **Approval required** (permission details + `progress` printed) | — | — |
 | `5` | **Question required** (`ask_user_question` / plan review + `progress` printed) | — | — |
 
-> **Windows PowerShell 5.1 caveat:** an outer `powershell.exe -Command` wrapper collapses every non-zero exit code from a child command to **`1`**, so checkpoints (`3`), approvals (`4`), and questions (`5`) can all look like `Command exited with code 1`. When the caller may be PowerShell 5.1, inspect `--json`'s `stage` field (`checkpoint` / `approval` / `question`) or stdout prefixes (`checkpoint:` / `approval_id:` / `question_id:`), or append `; Write-Host "EXIT=$LASTEXITCODE"` / `; exit $LASTEXITCODE`.
+> **Windows PowerShell 5.1 caveat:** an outer `powershell.exe -Command` wrapper collapses every non-zero exit code from a child command to **`1`**, so checkpoints (`3`), approvals (`4`), and questions (`5`) can all look like `Command exited with code 1`. The default text output already starts with a fixed first-line stage token (`done` / `error` / `checkpoint` / `approval` / `question`), so you do **not** need `--json` just to tell them apart; for scripts, inspect `--json`'s `stage` field or append `; Write-Host "EXIT=$LASTEXITCODE"` / `; exit $LASTEXITCODE`.

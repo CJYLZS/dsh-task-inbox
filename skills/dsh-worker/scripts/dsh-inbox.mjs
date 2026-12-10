@@ -66,6 +66,24 @@ const LOOPBACK_URL = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?(?:\/.*
 /** Separator between two SSE frames, whatever line ending produced it. */
 const FRAME_BOUNDARY = /\r\n\r\n|\n\n|\r\r/u
 
+/** Characters one `recent:` line keeps before it is cut. */
+const RECENT_LINE_CHARS = 200
+
+/** Characters the indented `detail:` line of a question keeps. */
+const DETAIL_LINE_CHARS = 300
+
+/** Characters the compact `args:` line of an approval keeps. */
+const ARGUMENT_LINE_CHARS = 400
+
+/** Characters the `reason:` line of an approval keeps. */
+const REASON_LINE_CHARS = 300
+
+/** Characters an `err=` field keeps, so a stack trace cannot bloat the result. */
+const ERROR_LINE_CHARS = 300
+
+/** Marker appended to text a line budget had to cut. */
+const CUT_MARKER = '…'
+
 /** Options every command accepts, whatever else it needs. */
 const COMMON_OPTIONS = {
   endpoint: { type: 'string' },
@@ -684,20 +702,49 @@ async function waitForTask(client, taskId, checkpointSec) {
 }
 
 /**
- * Render the context block of a result or a progress snapshot.
+ * Flatten one value into a single line and cut it to a budget.
  *
- * One spelling for every surface — the result, the `task` answer, the
- * checkpoint report, and the request reports all print the same three lines —
- * so an orchestrator that reads one already knows how to read the rest.
- * @param {object} source - result or progress object.
- * @returns {string[]} the lines that have a value.
+ * The dense output is line-oriented: a `k=v` field or a `label:` line must not
+ * grow a second line, so internal whitespace including newlines collapses. The
+ * cut is marked, and `--json` still carries the untouched value.
+ * @param {unknown} value - text to compact.
+ * @param {number} max - characters to keep.
+ * @param {string} [hint] - marker appended when the text had to be cut.
+ * @returns {string} the compact text, or an empty string when unusable.
  */
-function formatContextLines(source) {
-  const lines = []
-  if (source.context_tokens !== undefined) lines.push(`context_tokens: ${source.context_tokens}`)
-  if (source.context_window !== undefined) lines.push(`context_window: ${source.context_window}`)
-  if (source.context_ratio !== undefined) lines.push(`context_ratio: ${source.context_ratio}`)
-  return lines
+function compactLine(value, max, hint = CUT_MARKER) {
+  if (typeof value !== 'string') return ''
+  const flat = value.replace(/\s+/gu, ' ').trim()
+  if (flat.length <= max) return flat
+  return `${flat.slice(0, max)}${hint}`
+}
+
+/**
+ * Render the value of one `ctx=` field.
+ *
+ * `k` is rounded to the nearest thousand from 1000 up, because an orchestrator
+ * acts on "roughly how full is the window" rather than the exact count; the
+ * percentage, when the host measured one, is the decision signal. A count below
+ * one thousand stays an integer so a small number does not round to `0k`.
+ * @param {object} source - result, progress snapshot, or session summary.
+ * @returns {string | undefined} `38k(4%)`, or undefined when no count is known.
+ */
+function formatContextValue(source) {
+  const tokens = numberValue(source.context_tokens)
+  if (tokens === undefined) return undefined
+  const size = tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens)
+  const ratio = numberValue(source.context_ratio)
+  return ratio === undefined ? size : `${size}(${Math.round(ratio * 100)}%)`
+}
+
+/**
+ * Render the context level as the `ctx=` field the dense lines carry.
+ * @param {object} source - result, progress snapshot, or session summary.
+ * @returns {string | undefined} the field, or undefined when nothing is known.
+ */
+function contextField(source) {
+  const value = formatContextValue(source)
+  return value === undefined ? undefined : `ctx=${value}`
 }
 
 /**
@@ -710,27 +757,60 @@ function numberValue(value) {
 }
 
 /**
- * Render the stream telemetry of a running turn.
+ * Render the value fields of one progress snapshot as `k=v` tokens.
  *
- * One line answers "is it still generating, and how much": the phase names what
- * the model call is doing, `last_chunk` says whether tokens are still arriving,
- * and the token counts show whether reasoning is running away.
+ * Only fields that carry a decision signal appear: a zero token count, an
+ * unmeasured context, or a window that was never asked for is a default, and a
+ * default costs tokens without changing what the orchestrator should do.
  * @param {object} progress - progress snapshot from the worker.
- * @returns {string[]} one line when a phase is reported, otherwise none.
+ * @returns {string[]} the fields, in the order the dense lines print them.
  */
-function formatStreamLines(progress) {
-  const phase = typeof progress.phase === 'string' ? progress.phase.trim() : ''
-  if (phase === '') return []
+function progressFields(progress) {
+  const fields = []
   const chunkSec = numberValue(progress.last_stream_chunk_sec_ago)
-  const parts = [
-    `phase: ${phase}`,
-    `last_chunk: ${chunkSec === undefined ? 'none' : `${chunkSec}s ago`}`,
-  ]
+  if (chunkSec !== undefined) fields.push(`chunk=${chunkSec}s`)
+  const calls = numberValue(progress.tool_calls)
+  if (calls !== undefined) fields.push(`calls=${calls}`)
+  const ctx = contextField(progress)
+  if (ctx !== undefined) fields.push(ctx)
   const reasoningTokens = numberValue(progress.turn_reasoning_tokens)
-  if (reasoningTokens !== undefined) parts.push(`reasoning_tokens: ${reasoningTokens}`)
+  if (reasoningTokens !== undefined && reasoningTokens > 0) fields.push(`r_tok=${reasoningTokens}`)
   const outputTokens = numberValue(progress.turn_output_tokens)
-  if (outputTokens !== undefined) parts.push(`output_tokens: ${outputTokens}`)
-  return [parts.join(', ')]
+  if (outputTokens !== undefined && outputTokens > 0) fields.push(`o_tok=${outputTokens}`)
+  const approval = progress.pending_approval
+  if (approval !== null && typeof approval === 'object' && typeof approval.approval_id === 'string') {
+    fields.push(`pending_approval=${approval.approval_id}`)
+  }
+  const question = progress.pending_question
+  if (question !== null && typeof question === 'object' && typeof question.question_id === 'string') {
+    fields.push(`pending_question=${question.question_id}`)
+  }
+  return fields
+}
+
+/**
+ * Render the phase of one progress snapshot.
+ * @param {object} progress - progress snapshot from the worker.
+ * @returns {string | undefined} the phase, or undefined when it is not reported.
+ */
+function progressPhase(progress) {
+  const phase = typeof progress.phase === 'string' ? progress.phase.trim() : ''
+  return phase === '' ? undefined : phase
+}
+
+/**
+ * Render one progress snapshot as the single `prog:` line every command shares.
+ *
+ * `125s tool_running chunk=0s calls=17 ctx=38k(4%)` answers "is it alive, what
+ * is it doing, and how much has it spent" in one line, so the same reader works
+ * on a checkpoint, a `task` query, and a blocked request.
+ * @param {object} progress - progress snapshot from the worker.
+ * @returns {string} the line.
+ */
+function formatProgressLine(progress) {
+  const elapsed = numberValue(progress.elapsed_sec) ?? 0
+  const phase = progressPhase(progress) ?? 'unknown'
+  return [`prog: ${elapsed}s ${phase}`, ...progressFields(progress)].join(' ')
 }
 
 /**
@@ -768,92 +848,89 @@ function formatToolTrail(tools) {
 }
 
 /**
- * Render one progress block as the lines every command prints.
+ * Render the optional lines that follow one progress line.
  *
- * Shared by `task`, checkpoint reports, and request reports so the same facts
- * read the same way wherever an orchestrator meets them.
+ * Two blocks, each omitted when empty: `tools:` is the collapsed call trail, one
+ * line because a repeated label is the retry loop worth cancelling; `recent:` is
+ * one line per sampled assistant message, cut to a line budget. The worker never
+ * returns more than a handful of either, so this stays a few lines on every
+ * surface.
  * @param {object} progress - progress snapshot from the worker.
- * @returns {string[]} printable lines, starting with the `progress:` summary.
+ * @returns {string[]} the extra lines, possibly none.
  */
-function formatProgressLines(progress) {
-  const lines = [
-    `progress: ${progress.elapsed_sec}s elapsed, last sign of life ${progress.last_activity_sec_ago}s ago`,
-    `session_id: ${progress.session_id ?? '(not created yet)'}`,
-    `tool_calls: ${progress.tool_calls}${progress.last_tool ? ` (last: ${progress.last_tool})` : ''}`,
-    ...formatStreamLines(progress),
-  ]
-  if (Array.isArray(progress.recent_tools) && progress.recent_tools.length > 0) {
-    const chain = formatToolTrail(progress.recent_tools)
-    if (chain !== '') lines.push(`recent_tools: ${chain}`)
-  }
-  lines.push(
-    `window_sec: ${progress.window_sec}${progress.window_sec === 0 ? ' (unlimited)' : ''}`,
-    `omitted_entries: ${progress.omitted_entries}`,
-    ...formatContextLines(progress),
-  )
-  if (progress.pending_approval) {
-    const pending = progress.pending_approval
-    lines.push(`pending_approval: ${pending.approval_id} (${pending.tool_name}${pending.reason ? `: ${pending.reason}` : ''})`)
-  }
-  if (progress.pending_question) {
-    const pending = progress.pending_question
-    lines.push(`pending_question: ${pending.question_id}`
-      + ` (${pending.question_count} question(s): ${pending.first_question})`)
-  }
+function formatProgressTrail(progress) {
+  const lines = []
+  const tools = Array.isArray(progress.recent_tools) ? progress.recent_tools : []
+  const chain = formatToolTrail(tools)
+  if (chain !== '') lines.push(`tools: ${chain}`)
   const recent = Array.isArray(progress.recent) ? progress.recent : []
-  if (recent.length === 0) {
-    lines.push('recent: (nothing said yet)')
-  } else {
-    lines.push('recent:')
-    for (const sample of recent) lines.push(`  [+${sample.at_sec}s] ${sample.text}`)
+  for (const sample of recent) {
+    const at = numberValue(sample.at_sec)
+    const text = compactLine(sample.text, RECENT_LINE_CHARS)
+    if (text === '') continue
+    lines.push(`recent: [${at === undefined ? 0 : at}s] ${text}`)
   }
   return lines
 }
 
 /**
  * Render one finished result as the lines `dispatch` and `wait` print.
+ *
+ * The head is one `k=v` line, so the stage token (`done` / `error`) is the first
+ * thing a reader sees even where PowerShell folds a non-zero exit code into 1.
+ * The body follows a `---` separator as raw text: escaping it would double every
+ * newline and quote for no gain, since nothing here is parsed as JSON.
  * @param {object} result - finished result from the worker.
  * @param {string} fallbackTaskId - task id to print when the result omits it.
  * @returns {string} printable text.
  */
 function formatResultText(result, fallbackTaskId) {
-  return [
-    `task_id: ${result.taskId ?? result.task_id ?? fallbackTaskId}`,
-    `status: ${result.status ?? 'error'}`,
-    `session_id: ${result.session_id ?? ''}`,
-    `cwd: ${result.cwd ?? ''}`,
-    `duration_sec: ${result.duration_sec ?? 0}`,
-    ...(result.error ? [`error: ${result.error}`] : []),
-    ...formatContextLines(result),
-    ...(result.compacted === undefined ? [] : [`compacted: ${result.compacted}`]),
-    '',
-    result.body ?? '',
-  ].join('\n')
+  const status = typeof result.status === 'string' ? result.status : 'error'
+  const taskId = result.taskId ?? result.task_id ?? fallbackTaskId
+  const parts = [status === 'done' ? 'done' : 'error', `task=${String(taskId)}`]
+  const sessionId = typeof result.session_id === 'string' ? result.session_id : ''
+  if (sessionId !== '') parts.push(`sid=${sessionId}`)
+  if (status !== 'done') {
+    const error = compactLine(result.error ?? 'unknown error', ERROR_LINE_CHARS)
+    parts.push(`err=${error === '' ? 'unknown error' : error}`)
+  }
+  const duration = numberValue(result.duration_sec)
+  if (duration !== undefined) parts.push(`${duration}s`)
+  const ctx = contextField(result)
+  if (ctx !== undefined) parts.push(ctx)
+  if (typeof result.compacted === 'boolean') parts.push(`compacted=${String(result.compacted)}`)
+  const body = typeof result.body === 'string' ? result.body : ''
+  return `${parts.join(' ')}\n---\n${body}`
 }
 
 /**
  * Render the status document a `status` command reads.
+ *
+ * One fixed line answers "is the worker there, and what has it done", and a
+ * second line appears only when there is something to say about running or
+ * queued work or the last result. Empty lists and a missing `last` are their own
+ * absence: printing `(idle)` and `(none)` spends tokens to say nothing.
  * @param {object} payload - `GET /v1/status` body.
- * @param {string} fallbackEndpoint - discovery file to print when the body omits it.
  * @returns {string} printable text.
  */
-function formatStatusText(payload, fallbackEndpoint) {
-  const runningIds = Array.isArray(payload.runningIds) ? payload.runningIds : []
-  const queuedIds = Array.isArray(payload.queuedIds) ? payload.queuedIds : []
+function formatStatusText(payload) {
   const stats = payload.stats !== null && typeof payload.stats === 'object' ? payload.stats : {}
-  const running = runningIds.length > 0 ? runningIds.join(', ') : (payload.running ?? '(idle)')
-  return [
-    'watching: true',
-    `endpoint: ${payload.endpointFile || fallbackEndpoint}`,
-    `url: ${payload.url ?? ''}`,
-    `pid: ${payload.pid ?? ''}`,
-    `started_at: ${payload.startedAt ?? ''}`,
-    `running: ${running}`,
-    `queued: ${queuedIds.length > 0 ? queuedIds.join(', ') : '(none)'}`,
-    `last: ${payload.last ? `${payload.last.id} (${payload.last.status})` : '(none)'}`,
-    `stats: ${stats.submitted ?? 0} submitted, ${stats.finished ?? 0} finished,`
-      + ` ${stats.cancelled ?? 0} cancelled`,
-  ].join('\n')
+  const lines = [
+    `ok ${payload.url ?? ''} pid=${String(payload.pid ?? 'unknown')}`
+      + ` stats=${String(stats.submitted ?? 0)}/${String(stats.finished ?? 0)}/${String(stats.cancelled ?? 0)}`,
+  ]
+  const fields = []
+  const runningIds = Array.isArray(payload.runningIds) ? payload.runningIds : []
+  if (runningIds.length > 0) fields.push(`running=${runningIds.join(',')}`)
+  else if (typeof payload.running === 'string' && payload.running !== '') fields.push(`running=${payload.running}`)
+  const queuedIds = Array.isArray(payload.queuedIds) ? payload.queuedIds : []
+  if (queuedIds.length > 0) fields.push(`queued=${String(queuedIds.length)}`)
+  const last = payload.last
+  if (last !== null && typeof last === 'object' && typeof last.id === 'string') {
+    fields.push(`last=${last.id}:${String(last.status ?? 'unknown')}`)
+  }
+  if (fields.length > 0) lines.push(fields.join(' '))
+  return lines.join('\n')
 }
 
 /**
@@ -863,100 +940,102 @@ function formatStatusText(payload, fallbackEndpoint) {
  * @returns {string} printable text.
  */
 function formatSessionText(view, fallbackId) {
-  return [
-    `session_id: ${view.session_id ?? fallbackId}`,
-    `state: ${view.state ?? 'unknown'}`,
-    ...formatContextLines(view),
-  ].join('\n')
+  const parts = [`session id=${String(view.session_id ?? fallbackId)}`, `state=${String(view.state ?? 'unknown')}`]
+  const ctx = contextField(view)
+  if (ctx !== undefined) parts.push(ctx)
+  if (typeof view.cwd === 'string' && view.cwd !== '') parts.push(`cwd=${view.cwd}`)
+  return parts.join(' ')
 }
 
 /**
- * Render the live-session listing.
+ * Render the live-session listing as one table.
+ *
+ * A single header row names the columns once; repeating `session_id:` per entry
+ * would spend four key names per conversation for no information. A conversation
+ * with no readable measurement shows `0` in the context column rather than an
+ * invented figure.
  * @param {readonly object[]} sessions - one summary per live conversation.
  * @returns {string} printable text.
  */
 function formatSessionsText(sessions) {
   if (sessions.length === 0) return 'sessions: (none)'
-  const lines = [`sessions: ${sessions.length}`]
+  const lines = [`sessions: ${sessions.length}`, 'id | state | ctx | cwd']
   for (const session of sessions) {
-    lines.push(
-      '',
-      `session_id: ${session.session_id ?? '(unknown)'}`,
-      `state: ${session.state ?? 'unknown'}`,
-      ...(session.cwd === undefined ? [] : [`cwd: ${session.cwd}`]),
-      ...formatContextLines(session),
-    )
+    const ctx = formatContextValue(session) ?? '0'
+    lines.push([
+      String(session.session_id ?? 'unknown'),
+      String(session.state ?? 'unknown'),
+      ctx,
+      typeof session.cwd === 'string' && session.cwd !== '' ? session.cwd : '-',
+    ].join(' | '))
   }
   return lines.join('\n')
 }
 
 /**
  * Render the answer of one `task` query.
+ *
+ * The stage token follows the state: `unknown` for an id the worker forgot,
+ * `queued` while it waits, `running` with the same progress fields a checkpoint
+ * prints, and `done` / `error` with the body once it finished.
  * @param {string} taskId - task the query named.
  * @param {object} view - `GET /v1/tasks/:id` body.
  * @returns {string} printable text.
  */
 function formatTaskQueryText(taskId, view) {
-  const lines = [`task_id: ${taskId}`, `state: ${view.state ?? 'unknown'}`]
-  const result = view.result
-  if (result !== undefined && result !== null) {
-    lines.push(
-      `status: ${result.status ?? 'error'}`,
-      `session_id: ${result.session_id ?? ''}`,
-      `cwd: ${result.cwd ?? ''}`,
-      `duration_sec: ${result.duration_sec ?? 0}`,
-      ...(result.error ? [`error: ${result.error}`] : []),
-      ...formatContextLines(result),
-      ...(result.compacted === undefined ? [] : [`compacted: ${result.compacted}`]),
-      ...(typeof result.body === 'string' && result.body !== '' ? ['', result.body] : []),
-    )
-    return lines.join('\n')
+  const state = typeof view.state === 'string' ? view.state : 'unknown'
+  if (state === 'finished') {
+    const result = view.result
+    if (result !== null && typeof result === 'object') return formatResultText(result, taskId)
+    return `unknown task=${taskId}`
   }
-  if (view.progress !== undefined && view.progress !== null) {
-    lines.push('', ...formatProgressLines(view.progress))
+  const progress = view.progress
+  if (state === 'running' && progress !== null && typeof progress === 'object') {
+    const elapsed = numberValue(progress.elapsed_sec)
+    const parts = [`running task=${taskId}`]
+    if (elapsed !== undefined) parts.push(`elapsed=${elapsed}s`)
+    const phase = progressPhase(progress)
+    if (phase !== undefined) parts.push(`phase=${phase}`)
+    parts.push(...progressFields(progress))
+    return [parts.join(' '), ...formatProgressTrail(progress)].join('\n')
   }
-  return lines.join('\n')
+  if (state === 'running') return `running task=${taskId}`
+  if (state === 'queued') return `queued task=${taskId}`
+  return `unknown task=${taskId}`
 }
 
 /**
- * Render one question's presentation so the orchestrator can answer it.
+ * Render one question as the single line an answer can be built from.
  *
- * Every field the model asked for is printed: the id the answer must echo, the
- * question, its detail and options, whether several options may be selected,
- * and any intent (a plan review or an approval card) that changes how the
- * answer should be read. Nothing here is invented from order.
- * @param {object} question - one question from the request body.
- * @returns {string[]} printable lines.
+ * `[scope] Choose target scope: (1) Tool only | (2) Full plugin | custom` carries
+ * the id the answer must echo, the prompt, and the selectable labels in one
+ * line. `multi` marks a question that accepts several labels; `custom` marks one
+ * that also takes free text, and is left out of a fixed-action approval card
+ * where only the offered labels are answerable.
+ * @param {unknown} question - one question from the request body.
+ * @returns {string[]} one line, plus the indented `detail:` line when present.
  */
 function formatQuestionItem(question) {
+  if (question === null || typeof question !== 'object') return []
   const id = typeof question.id === 'string' ? question.id : '(missing id)'
-  const lines = [`  [${id}]`]
-  if (typeof question.header === 'string' && question.header !== '') lines.push(`    header: ${question.header}`)
-  lines.push(`    question: ${typeof question.question === 'string' ? question.question : '(missing)'}`)
-  if (typeof question.detail === 'string' && question.detail !== '') {
-    lines.push('    detail:')
-    for (const line of question.detail.split('\n')) lines.push(`      ${line}`)
-  }
-  if (typeof question.multiSelect === 'boolean') lines.push(`    multi_select: ${question.multiSelect}`)
+  const prompt = typeof question.question === 'string' ? question.question : '(missing)'
   const options = Array.isArray(question.options) ? question.options : []
-  if (options.length > 0) {
-    lines.push('    options:')
-    for (const option of options) {
-      if (!option || typeof option !== 'object') continue
-      const label = typeof option.label === 'string' ? option.label : '(unlabeled)'
-      const description = typeof option.description === 'string' && option.description !== ''
-        ? ` — ${option.description}`
-        : ''
-      lines.push(`      - ${label}${description}`)
-    }
+  const labels = []
+  for (const option of options) {
+    if (option === null || typeof option !== 'object') continue
+    const label = typeof option.label === 'string' ? option.label : '(unlabeled)'
+    labels.push(`(${labels.length + 1}) ${label}`)
   }
+  const tail = [...labels]
+  if (question.multiSelect === true) tail.push('multi')
   const intent = question.intent
-  if (intent && typeof intent === 'object' && typeof intent.kind === 'string') {
-    const actions = []
-    if (typeof intent.approve === 'string') actions.push(`approve: ${intent.approve}`)
-    if (typeof intent.reject === 'string') actions.push(`reject: ${intent.reject}`)
-    if (typeof intent.always === 'string') actions.push(`always: ${intent.always}`)
-    lines.push(`    intent: ${intent.kind}${actions.length === 0 ? '' : ` (${actions.join(', ')})`}`)
+  const fixedActions = intent !== null && typeof intent === 'object' && intent.kind === 'approval'
+  if (labels.length > 0 && !fixedActions) tail.push('custom')
+  const lines = [tail.length === 0
+    ? `[${id}] ${compactLine(prompt, DETAIL_LINE_CHARS)}`
+    : `[${id}] ${compactLine(prompt, DETAIL_LINE_CHARS)}: ${tail.join(' | ')}`]
+  if (typeof question.detail === 'string' && question.detail.trim() !== '') {
+    lines.push(`  detail: ${compactLine(question.detail, DETAIL_LINE_CHARS, `${CUT_MARKER}(use --json for full detail)`)}`)
   }
   return lines
 }
@@ -981,7 +1060,7 @@ function emitResult(result, context) {
       stage: status === 'done' ? 'done' : 'error',
       taskId: result.taskId ?? context.taskId,
       ...result,
-    }, null, 2))
+    }))
   } else {
     console.log(formatResultText(result, context.taskId))
   }
@@ -989,18 +1068,37 @@ function emitResult(result, context) {
 }
 
 /**
+ * Copy one object without one nested field.
+ *
+ * Used by the `--json` documents that would otherwise carry the same block
+ * twice: the approval and question payloads embed the running task's progress,
+ * which is also a top-level field of the document.
+ * @param {unknown} value - object to copy.
+ * @param {string} key - field to drop.
+ * @returns {unknown} the copy, or the value unchanged when it is not an object.
+ */
+function stripField(value, key) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+  const copy = { ...value }
+  delete copy[key]
+  return copy
+}
+
+/**
  * Print a checkpoint report and return its exit code.
  *
- * The task was not touched. Everything here exists so the orchestrator can
- * judge the progress itself: elapsed time, time since the last sign of life,
- * what the model call is doing, how many tools ran, and recent assistant text.
+ * The task was not touched: this is the progress of the window just watched, so
+ * the head line reuses the same fields a `running` task query prints, and the
+ * `tools:` / `recent:` block follows only when the worker reported one. Nothing
+ * here cancels anything; the orchestrator decides what happens next.
  * @param {object} outcome - the wait outcome carrying the progress.
  * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
  * @returns {number} always 3, the checkpoint exit code.
  */
 function reportCheckpoint(outcome, context) {
   const { taskId, checkpointSec, json } = context
-  const state = outcome.state ?? 'unknown'
+  const state = typeof outcome.state === 'string' ? outcome.state : 'unknown'
+  const progress = outcome.progress ?? null
   if (json) {
     console.log(JSON.stringify({
       ok: false,
@@ -1009,44 +1107,122 @@ function reportCheckpoint(outcome, context) {
       taskId,
       checkpointSec,
       state,
-      progress: outcome.progress ?? null,
-    }, null, 2))
+      progress,
+    }))
     return EXIT_CHECKPOINT
   }
-  const lines = [
-    `checkpoint: waited ${checkpointSec}s for task ${taskId}; the task is still ${state}.`,
-    'It was NOT interrupted. This report is the progress of the window just watched.',
-    '',
-    `task_id: ${taskId}`,
-    `state: ${state}`,
-  ]
-  if (outcome.progress !== undefined && outcome.progress !== null) {
-    lines.push('', ...formatProgressLines(outcome.progress))
+  const parts = [`checkpoint task=${taskId}`]
+  const reported = progress !== null && typeof progress === 'object'
+  if (reported) {
+    const elapsed = numberValue(progress.elapsed_sec)
+    if (elapsed !== undefined) parts.push(`elapsed=${elapsed}s`)
+    const phase = progressPhase(progress)
+    if (phase !== undefined) parts.push(`phase=${phase}`)
+    parts.push(...progressFields(progress))
   } else {
-    lines.push('', 'progress: (not reported)')
+    parts.push(`state=${state}`)
   }
-  lines.push(
-    '',
-    'next:',
-    `  dsh-inbox.mjs wait ${taskId} --checkpoint ${checkpointSec}    # keep waiting, task untouched`,
-    `  dsh-inbox.mjs cancel ${taskId} --reason "..."                 # stop it if this progress is wrong`,
-  )
+  const lines = [parts.join(' ')]
+  if (reported) lines.push(...formatProgressTrail(progress))
   console.log(lines.join('\n'))
   return EXIT_CHECKPOINT
+}
+
+/**
+ * Render the reason one approval is blocked on.
+ *
+ * The host's `reason` and its localized `displayReason` say the same thing in
+ * two spellings; the compact report prints one of them, so the reader never pays
+ * for the echo. `displayReason` is only a fallback for a request that carried no
+ * plain reason at all.
+ * @param {object} approval - pending approval payload.
+ * @returns {string | undefined} the reason line body, or undefined when none.
+ */
+function approvalReason(approval) {
+  const reason = compactLine(approval.reason, REASON_LINE_CHARS)
+  if (reason !== '') return reason
+  const display = compactLine(approval.displayReason, REASON_LINE_CHARS)
+  return display === '' ? undefined : display
+}
+
+/**
+ * Read the first non-empty string from one object under several spellings.
+ * @param {object} source - object to read.
+ * @param {readonly string[]} names - field names to try, in order.
+ * @returns {string | undefined} the value, or undefined when none is usable.
+ */
+function firstStringField(source, names) {
+  for (const name of names) {
+    const value = source[name]
+    if (typeof value === 'string' && value.trim() !== '') return value
+  }
+  return undefined
+}
+
+/**
+ * Render the arguments of one approval as the single line worth reading.
+ *
+ * A shell call's `command` and a file tool's `path` are the whole story; printing
+ * the enclosing JSON object for them spends tokens on punctuation and escapes
+ * `"` and `\n` a second time. Anything else falls back to compact JSON, and only
+ * a cut line points at `--json`, where the untouched arguments still live.
+ * @param {unknown} raw - `toolArguments` from the approval payload.
+ * @returns {string | undefined} `cmd: ...`, `target: ...`, `args: ...`, or none.
+ */
+function formatToolArguments(raw) {
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    if (text === '') return undefined
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return `args: ${compactLine(text, ARGUMENT_LINE_CHARS, `${CUT_MARKER}(use --json for full args)`)}`
+    }
+    return describeArguments(parsed)
+  }
+  if (raw === undefined || raw === null) return undefined
+  return describeArguments(raw)
+}
+
+/**
+ * Render one already-decoded arguments value as the compact argument line.
+ * @param {unknown} value - decoded JSON value from `toolArguments`.
+ * @returns {string} the line.
+ */
+function describeArguments(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const command = firstStringField(value, ['command', 'cmd'])
+    if (command !== undefined) {
+      return `cmd: ${compactLine(command, ARGUMENT_LINE_CHARS, `${CUT_MARKER}(use --json for full args)`)}`
+    }
+    const target = firstStringField(value, ['path', 'file_path'])
+    if (target !== undefined) {
+      return `target: ${compactLine(target, ARGUMENT_LINE_CHARS, `${CUT_MARKER}(use --json for full args)`)}`
+    }
+  }
+  let text = ''
+  try {
+    text = JSON.stringify(value) ?? ''
+  } catch {
+    text = ''
+  }
+  return `args: ${compactLine(text, ARGUMENT_LINE_CHARS, `${CUT_MARKER}(use --json for full args)`)}`
 }
 
 /**
  * Print one pending approval and return its exit code.
  *
  * The request already carries the running task's progress, so this report needs
- * no extra query: the orchestrator sees what the turn was doing, which tool is
- * asking, and the arguments that triggered the question.
+ * no extra query. The head names the decision target, one `reason:` line says
+ * why the host is asking, the arguments line says what it wanted to do, and one
+ * `prog:` line says what the turn was doing at that moment.
  * @param {object} approval - pending approval payload.
  * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
  * @returns {number} always 4, the approval exit code.
  */
 function reportApproval(approval, context) {
-  const { taskId, checkpointSec, json } = context
+  const { taskId, json } = context
   const approvalId = typeof approval.approvalId === 'string' ? approval.approvalId : ''
   const owningTask = typeof approval.taskId === 'string' && approval.taskId !== '' ? approval.taskId : taskId
   const progress = approval.progress ?? null
@@ -1057,44 +1233,40 @@ function reportApproval(approval, context) {
       stage: 'approval',
       taskId: owningTask,
       approvalId,
-      approval,
+      approval: stripField(approval, 'progress'),
       progress,
-    }, null, 2))
+    }))
     return EXIT_APPROVAL
   }
   const lines = [
-    `approval required: ${approvalId}`,
-    `task_id: ${owningTask}`,
-    `session_id: ${approval.sessionId || '(unknown)'}`,
-    `tool_name: ${approval.toolName || '(unknown)'}`,
+    `approval id=${approvalId} task=${owningTask}`
+      + ` tool=${typeof approval.toolName === 'string' && approval.toolName !== '' ? approval.toolName : 'unknown'}`,
   ]
-  if (approval.callId) lines.push(`call_id: ${approval.callId}`)
-  if (approval.reason) lines.push(`reason: ${approval.reason}`)
-  if (approval.displayReason && approval.displayReason !== approval.reason) {
-    lines.push(`display_reason: ${approval.displayReason}`)
+  const reason = approvalReason(approval)
+  if (reason !== undefined) lines.push(`reason: ${reason}`)
+  const args = formatToolArguments(approval.toolArguments)
+  if (args !== undefined) lines.push(args)
+  if (progress !== null && typeof progress === 'object') {
+    lines.push(formatProgressLine(progress), ...formatProgressTrail(progress))
   }
-  if (approval.toolArguments !== undefined) lines.push('tool_arguments:', approval.toolArguments)
-  if (progress) lines.push('', ...formatProgressLines(progress))
-  else lines.push('', 'progress: (not reported)')
-  lines.push(
-    '',
-    'next:',
-    `  dsh-inbox.mjs approve ${approvalId} --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs reject ${approvalId} --wait --checkpoint ${checkpointSec} --reason "..."`,
-    `  dsh-inbox.mjs cancel ${owningTask} --reason "..."`,
-  )
   console.log(lines.join('\n'))
   return EXIT_APPROVAL
 }
 
 /**
  * Print one pending question and return its exit code.
+ *
+ * The head names the request, the intent when the model declared one, and
+ * `timed=true` only when the host's own foreground wait is limited (the absence
+ * of `timed` already says it is not). Each question is one line; the running
+ * turn's progress follows once, so the reader sees what the task was doing when
+ * it stopped to ask.
  * @param {object} question - pending question payload.
  * @param {{taskId: string, checkpointSec: number, json: boolean}} context - command context.
  * @returns {number} always 5, the question exit code.
  */
 function reportQuestion(question, context) {
-  const { taskId, checkpointSec, json } = context
+  const { taskId, json } = context
   const questionId = typeof question.questionId === 'string' ? question.questionId : ''
   const owningTask = typeof question.taskId === 'string' && question.taskId !== '' ? question.taskId : taskId
   const progress = question.progress ?? null
@@ -1107,37 +1279,20 @@ function reportQuestion(question, context) {
       taskId: owningTask,
       questionId,
       timed: question.timed === true,
-      question,
+      question: stripField(question, 'progress'),
       questions,
       progress,
-    }, null, 2))
+    }))
     return EXIT_QUESTION
   }
-  const lines = [
-    `question required: ${questionId}`,
-    `task_id: ${owningTask}`,
-    `session_id: ${question.sessionId || '(unknown)'}`,
-    `timed: ${question.timed === true}`,
-    `question_count: ${questions.length}`,
-  ]
-  if (question.callId) lines.push(`call_id: ${question.callId}`)
-  lines.push('questions:')
-  if (questions.length === 0) {
-    lines.push('  (the request carried no readable questions)')
-  } else {
-    for (const item of questions) lines.push(...formatQuestionItem(item))
+  const parts = [`question id=${questionId} task=${owningTask}`]
+  if (typeof question.intent === 'string' && question.intent !== '') parts.push(`intent=${question.intent}`)
+  if (question.timed === true) parts.push('timed=true')
+  const lines = [parts.join(' ')]
+  for (const item of questions) lines.push(...formatQuestionItem(item))
+  if (progress !== null && typeof progress === 'object') {
+    lines.push(formatProgressLine(progress), ...formatProgressTrail(progress))
   }
-  if (progress) lines.push('', ...formatProgressLines(progress))
-  else lines.push('', 'progress: (not reported)')
-  lines.push(
-    '',
-    'next:',
-    `  dsh-inbox.mjs answer ${questionId} --select "<label>" --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs answer ${questionId} --answers-file answers.json --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs answer ${questionId} --skip --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs answer ${questionId} --cancel --reason "..." --wait --checkpoint ${checkpointSec}`,
-    `  dsh-inbox.mjs cancel ${owningTask} --reason "..."`,
-  )
   console.log(lines.join('\n'))
   return EXIT_QUESTION
 }
@@ -1155,7 +1310,7 @@ function reportUnreachable(message, context = { json: false }) {
       stage: 'unreachable',
       ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
       error: message,
-    }, null, 2))
+    }))
   } else {
     console.error(message)
   }
@@ -1228,25 +1383,6 @@ function parseAnswersJson(text, source) {
     }
   }
   return batch
-}
-
-/**
- * Explain one cancel outcome in the words the orchestrator needs.
- * @param {string} outcome - outcome reported by the worker.
- * @param {string} target - task id the request named.
- * @returns {string} one sentence describing what the outcome means.
- */
-function cancelOutcomeText(outcome, target) {
-  switch (outcome) {
-    case 'cancelled_queued':
-      return `dequeued before it started; task ${target} now has an error/cancelled result`
-    case 'cancelling_running':
-      return `asked the running turn to stop; the result for ${target} arrives shortly`
-    case 'already_finished':
-      return `already finished; the result for ${target} was left untouched`
-    default:
-      return 'the worker never saw that task id'
-  }
 }
 
 /** @returns {string} the command-line grammar, shown by `--help`. */
@@ -1345,13 +1481,15 @@ async function cmdStatus(argv) {
   }
   const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
   if (values.json) {
+    // `endpointFile` and the client's own `endpoint` name the same path; the
+    // document keeps one of them so a parser is not handed two copies.
     console.log(JSON.stringify({
       ok: true,
       endpoint: client.endpoint.path,
-      ...payload,
-    }, null, 2))
+      ...stripField(payload, 'endpointFile'),
+    }))
   } else {
-    console.log(formatStatusText(payload, client.endpoint.path))
+    console.log(formatStatusText(payload))
   }
   return EXIT_OK
 }
@@ -1378,7 +1516,7 @@ async function cmdSessions(argv) {
   const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
   const sessions = Array.isArray(payload.sessions) ? payload.sessions : []
   if (values.json) {
-    console.log(JSON.stringify({ ok: true, sessions }, null, 2))
+    console.log(JSON.stringify({ ok: true, sessions }))
   } else {
     console.log(formatSessionsText(sessions))
   }
@@ -1414,7 +1552,7 @@ async function cmdSession(argv) {
   }
   const view = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
   if (values.json) {
-    console.log(JSON.stringify({ ok: true, ...view }, null, 2))
+    console.log(JSON.stringify({ ok: true, ...view }))
   } else {
     console.log(formatSessionText(view, target))
   }
@@ -1458,7 +1596,7 @@ async function cmdTask(argv) {
   }
   const view = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
   if (values.json) {
-    console.log(JSON.stringify({ ok: true, taskId: target, ...view }, null, 2))
+    console.log(JSON.stringify({ ok: true, taskId: target, ...view }))
   } else {
     console.log(formatTaskQueryText(target, view))
   }
@@ -1564,9 +1702,11 @@ async function cmdDispatch(argv) {
         taskId,
         state,
         endpoint: client.endpoint.path,
-      }, null, 2))
+      }))
     } else {
-      console.log(`task_id: ${taskId}\nstate: ${state}`)
+      // `queued` is the caller's point of view: a task acknowledged without a
+      // wait is work the worker owns now, whatever lane it landed in.
+      console.log(sessionId === '' ? `queued task=${taskId}` : `queued task=${taskId} sid=${sessionId}`)
     }
     return EXIT_OK
   }
@@ -1649,13 +1789,9 @@ async function cmdCancel(argv) {
       taskId: target,
       outcome,
       ...(error === undefined ? {} : { error }),
-    }, null, 2))
+    }))
   } else {
-    console.log([
-      `task_id: ${target}`,
-      `outcome: ${outcome}`,
-      cancelOutcomeText(outcome, target),
-    ].join('\n'))
+    console.log(`cancel task=${target} outcome=${outcome}`)
     if (!ok) console.error(`error: ${error ?? 'cancel request failed'}`)
   }
   return ok ? EXIT_OK : EXIT_TASK_ERROR
@@ -1708,7 +1844,7 @@ async function cmdApproval(argv, decision) {
         decision: wireDecision,
         ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
         error: message,
-      }, null, 2))
+      }))
     } else {
       console.error(message)
     }
@@ -1723,22 +1859,22 @@ async function cmdApproval(argv, decision) {
     decision: wireDecision,
     outcome,
   }
-  if (!values.wait || taskId === '') {
+  // JSON mode with `--wait` prints only the final document, so a parser sees
+  // exactly one; text mode always prints the receipt, which is the only place
+  // the decision itself is acknowledged before the task resolves.
+  if (!values.wait || taskId === '' || !values.json) {
     if (values.json) {
-      console.log(JSON.stringify(receipt, null, 2))
+      console.log(JSON.stringify(receipt))
     } else {
       console.log([
-        `approval_id: ${approvalId}`,
-        `task_id: ${taskId || '(unknown)'}`,
-        `decision: ${wireDecision}`,
-        `outcome: ${outcome}`,
-      ].join('\n'))
+        `approval id=${approvalId}`,
+        `task=${taskId === '' ? 'unknown' : taskId}`,
+        `decision=${decision}`,
+        `outcome=${outcome}`,
+      ].join(' '))
     }
-    return EXIT_OK
   }
-  // Text mode gets one line of context before the task output; JSON mode prints
-  // only the final document, so a parser sees exactly one.
-  if (!values.json) console.log(`approval ${outcome} for task ${taskId}; continuing to wait for its result...`)
+  if (!values.wait || taskId === '') return EXIT_OK
   const waitOutcome = await waitForTask(client, taskId, checkpointSec)
   return await reportWaitOutcome(waitOutcome, { taskId, checkpointSec, json: values.json })
 }
@@ -1832,7 +1968,7 @@ async function cmdAnswer(argv) {
           questionId,
           ...(pending.status === 404 ? { code: 'not_found' } : {}),
           error: message,
-        }, null, 2))
+        }))
       } else {
         console.error(message)
       }
@@ -1882,7 +2018,7 @@ async function cmdAnswer(argv) {
         ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
         error: message,
         pending: true,
-      }, null, 2))
+      }))
     } else {
       console.error(`error: ${message}`)
       if (action === 'answer') console.error('the question is still pending; correct the answers and answer it again')
@@ -1892,7 +2028,7 @@ async function cmdAnswer(argv) {
   if (response.status === 404) {
     const message = failureMessage(response, `no question with id ${JSON.stringify(questionId)} is pending`)
     if (values.json) {
-      console.log(JSON.stringify({ ok: false, stage: 'error', questionId, action, code: 'not_found', error: message }, null, 2))
+      console.log(JSON.stringify({ ok: false, stage: 'error', questionId, action, code: 'not_found', error: message }))
     } else {
       console.error(message)
     }
@@ -1906,7 +2042,9 @@ async function cmdAnswer(argv) {
   }
   const outcome = typeof payload.outcome === 'string' ? payload.outcome : 'unknown'
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : ''
-  if (!values.wait || taskId === '') {
+  // Same rule as an approval decision: text always shows the receipt, JSON with
+  // `--wait` stays a single document describing the task outcome.
+  if (!values.wait || taskId === '' || !values.json) {
     if (values.json) {
       console.log(JSON.stringify({
         ok: true,
@@ -1914,18 +2052,17 @@ async function cmdAnswer(argv) {
         taskId,
         action,
         outcome,
-      }, null, 2))
+      }))
     } else {
       console.log([
-        `question_id: ${questionId}`,
-        `task_id: ${taskId || '(unknown)'}`,
-        `action: ${action}`,
-        `outcome: ${outcome}`,
-      ].join('\n'))
+        `question id=${questionId}`,
+        `task=${taskId === '' ? 'unknown' : taskId}`,
+        `action=${action}`,
+        `outcome=${outcome}`,
+      ].join(' '))
     }
-    return EXIT_OK
   }
-  if (!values.json) console.log(`question ${outcome} for task ${taskId}; continuing to wait for its result...`)
+  if (!values.wait || taskId === '') return EXIT_OK
   const waitOutcome = await waitForTask(client, taskId, checkpointSec)
   return await reportWaitOutcome(waitOutcome, { taskId, checkpointSec, json: values.json })
 }
@@ -1968,7 +2105,7 @@ async function main() {
   } catch (error) {
     if (error instanceof CliError) {
       if (json) {
-        console.log(JSON.stringify({ ok: false, stage: error.stage, error: error.message }, null, 2))
+        console.log(JSON.stringify({ ok: false, stage: error.stage, error: error.message }))
       } else {
         console.error(error.message)
       }

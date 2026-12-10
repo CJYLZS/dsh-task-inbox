@@ -349,12 +349,29 @@ function taskState(harness: Harness, taskId: string): string {
 }
 
 /**
- * Parse one JSON document from CLI stdout.
+ * Parse the one compact JSON document a `--json` invocation prints.
+ *
+ * The default text output is dense, and so is the machine output: a document is
+ * one line with no indentation, so parsing it is still `JSON.parse` while the
+ * transport pays for no whitespace.
  * @param output - the invocation.
  * @returns the decoded value.
  */
 function jsonOf(output: CliOutput): Record<string, unknown> {
-  return JSON.parse(output.stdout) as Record<string, unknown>
+  const text = output.stdout.trim()
+  assert.ok(text.startsWith('{') && text.endsWith('}'), `expected one JSON document, got ${JSON.stringify(text)}`)
+  assert.doesNotMatch(text, /\n/u, 'a --json document must be a single line')
+  return JSON.parse(text) as Record<string, unknown>
+}
+
+/**
+ * Count how many times one token appears in some text.
+ * @param text - text to search.
+ * @param needle - literal token.
+ * @returns the number of occurrences.
+ */
+function countOf(text: string, needle: string): number {
+  return text.split(needle).length - 1
 }
 
 test('status reports a listening worker and exits 2 when nothing is listening', async () => {
@@ -362,19 +379,19 @@ test('status reports a listening worker and exits 2 when nothing is listening', 
 
   const online = await runCli(['status', '--endpoint', harness.endpointFile])
   assert.equal(online.code, 0, online.stderr)
-  assert.match(online.stdout, /^watching: true$/mu)
-  assert.match(online.stdout, /^running: \(idle\)$/mu)
-  assert.match(online.stdout, /^queued: \(none\)$/mu)
-  assert.match(online.stdout, /^last: \(none\)$/mu)
-  assert.match(online.stdout, /^stats: 0 submitted, 0 finished, 0 cancelled$/mu)
-  assert.match(online.stdout, /^url: http:\/\/127\.0\.0\.1:\d+$/mu)
-  assert.match(online.stdout, new RegExp(`^endpoint: ${escapeRegExp(harness.endpointFile)}$`, 'mu'))
+  assert.match(online.stdout, /^ok http:\/\/127\.0\.0\.1:\d+ pid=\d+ stats=0\/0\/0$/mu)
+  // An idle worker has nothing to say about running, queued, or last work, and
+  // the dense format says it by leaving those fields out rather than printing
+  // `(idle)` and `(none)`.
+  assert.doesNotMatch(online.stdout, /^running=/mu)
+  assert.doesNotMatch(online.stdout, /^queued=/mu)
+  assert.doesNotMatch(online.stdout, /^last=/mu)
 
   // The discovery file is also resolved from the environment variable, which is
   // how an operator configures a shell once instead of on every call.
   const fromEnv = await runCli(['status'], undefined, { DSH_INBOX_ENDPOINT: harness.endpointFile })
   assert.equal(fromEnv.code, 0, fromEnv.stderr)
-  assert.match(fromEnv.stdout, /^watching: true$/mu)
+  assert.match(fromEnv.stdout, /^ok http:\/\/127\.0\.0\.1:\d+ pid=\d+ stats=0\/0\/0$/mu)
 
   const json = await runCli(['status', '--endpoint', harness.endpointFile, '--json'])
   assert.equal(json.code, 0, json.stderr)
@@ -382,6 +399,10 @@ test('status reports a listening worker and exits 2 when nothing is listening', 
   assert.equal(parsed.ok, true)
   assert.equal(parsed.pid, process.pid)
   assert.deepEqual(parsed.stats, { submitted: 0, finished: 0, cancelled: 0 })
+  // The document names the discovery file once: `endpointFile` would repeat the
+  // path the client already reports as `endpoint`.
+  assert.equal(parsed.endpoint, harness.endpointFile)
+  assert.equal(parsed.endpointFile, undefined)
 
   const empty = await makeCwd()
   const offline = await runCli(['status', '--dir', empty])
@@ -403,7 +424,7 @@ test('status reports a listening worker and exits 2 when nothing is listening', 
     '--probe-ms', '100',
   ])
   assert.equal(legacy.code, 0, legacy.stderr)
-  assert.match(legacy.stdout, /^watching: true$/mu)
+  assert.match(legacy.stdout, /^ok http:\/\/127\.0\.0\.1:\d+ pid=\d+ stats=0\/0\/0$/mu)
 
   // A discovery file an interrupted write left half-finished is refused by name
   // instead of being parsed into a connection to nowhere.
@@ -425,7 +446,7 @@ test('sessions lists live conversations and session reads one measurement', asyn
   port.statuses.set('s1', 'idle')
   port.measurement = { contextTokens: 1000, contextWindow: 4000 }
   port.summaries = [
-    { session_id: 's1', state: 'idle', cwd: '/work' },
+    { session_id: 's1', state: 'idle', cwd: '/work', context_tokens: 338_000, context_window: 1_000_000, context_ratio: 0.34 },
     { session_id: 's2', state: 'running' },
   ]
   const harness = await startServer(port)
@@ -433,17 +454,16 @@ test('sessions lists live conversations and session reads one measurement', asyn
   const listing = await runCli(['sessions', '--endpoint', harness.endpointFile])
   assert.equal(listing.code, 0, listing.stderr)
   assert.match(listing.stdout, /^sessions: 2$/mu)
-  assert.match(listing.stdout, /^session_id: s1$/mu)
-  assert.match(listing.stdout, /^cwd: \/work$/mu)
-  assert.match(listing.stdout, /^session_id: s2$/mu)
+  // One header row names the columns once; each conversation is one row. A
+  // conversation with no readable measurement shows `0`, not an invented count.
+  assert.match(listing.stdout, /^id \| state \| ctx \| cwd$/mu)
+  assert.match(listing.stdout, /^s1 \| idle \| 338k\(34%\) \| \/work$/mu)
+  assert.match(listing.stdout, /^s2 \| running \| 0 \| -$/mu)
+  assert.equal(listing.stdout.trim().split('\n').length, 4)
 
   const one = await runCli(['session', 's1', '--endpoint', harness.endpointFile])
   assert.equal(one.code, 0, one.stderr)
-  assert.match(one.stdout, /^session_id: s1$/mu)
-  assert.match(one.stdout, /^state: idle$/mu)
-  assert.match(one.stdout, /^context_tokens: 1000$/mu)
-  assert.match(one.stdout, /^context_window: 4000$/mu)
-  assert.match(one.stdout, /^context_ratio: 0\.25$/mu)
+  assert.equal(one.stdout.trim(), 'session id=s1 state=idle ctx=1k(25%)')
 
   // A conversation this process holds no Agent for is reported cold, with no
   // invented measurement.
@@ -454,12 +474,15 @@ test('sessions lists live conversations and session reads one measurement', asyn
   assert.equal(jsonOf(cold).state, 'cold')
   assert.equal(jsonOf(cold).context_tokens, undefined)
 
+  const coldText = await runCli(['session', 's1', '--endpoint', harness.endpointFile])
+  assert.equal(coldText.stdout.trim(), 'session id=s1 state=cold')
+
   const missing = await runCli(['session', '--endpoint', harness.endpointFile])
   assert.equal(missing.code, 2)
   assert.match(missing.stderr, /requires a <session-id>/u)
 })
 
-test('dispatch waits for a done task and reports its session, cwd, and body', async () => {
+test('dispatch waits for a done task and prints a dense head with the raw body', async () => {
   const port = new FakePort()
   const harness = await startServer(port)
   const cwd = await makeCwd()
@@ -474,11 +497,13 @@ test('dispatch waits for a done task and reports its session, cwd, and body', as
     '--checkpoint', '10',
   ])
   assert.equal(result.code, 0, result.stderr)
-  assert.match(result.stdout, /^task_id: a1$/mu)
-  assert.match(result.stdout, /^status: done$/mu)
-  assert.match(result.stdout, /^session_id: session-1$/mu)
-  assert.match(result.stdout, new RegExp(`^cwd: ${escapeRegExp(cwd)}$`, 'mu'))
-  assert.match(result.stdout, /Summary: all checks passed\./u)
+  // The head is one `k=v` line with the stage token first, and the body follows
+  // `---` as raw text: no JSON escaping, no repeated key names.
+  assert.match(result.stdout, /^done task=a1 sid=session-1 \d+s$/mu)
+  assert.match(result.stdout, /^---$/mu)
+  assert.ok(result.stdout.endsWith('Summary: all checks passed.\n'), result.stdout)
+  assert.doesNotMatch(result.stdout, /^task_id:/mu)
+  assert.doesNotMatch(result.stdout, /\\n/u)
 
   // The mode reaches the port as the enforcement hint, and the work order is
   // composed around the body rather than replacing it.
@@ -522,8 +547,10 @@ test('dispatch exits 1 with the error message when the turn fails', async () => 
     '--checkpoint', '10',
   ])
   assert.equal(result.code, 1)
-  assert.match(result.stdout, /^status: error$/mu)
-  assert.match(result.stdout, /^error: provider exploded$/mu)
+  // The failure reason rides on the head line, before the duration, so the
+  // verdict is readable without parsing the body.
+  assert.match(result.stdout, /^error task=bad sid=session-1 err=provider exploded \d+s$/mu)
+  assert.match(result.stdout, /^---$/mu)
   assert.match(result.stdout, /The build failed before anything changed\./u)
 
   const json = await runCli([
@@ -554,13 +581,11 @@ test('dispatch --no-wait prints the task id and wait then blocks for it', async 
     '--no-wait',
   ])
   assert.equal(dispatched.code, 0, dispatched.stderr)
-  assert.match(dispatched.stdout, /^task_id: later$/mu)
-  assert.match(dispatched.stdout, /^state: (queued|running)$/mu)
+  assert.equal(dispatched.stdout.trim(), 'queued task=later')
 
   const waited = await runCli(['wait', 'later', '--endpoint', harness.endpointFile, '--checkpoint', '10'])
   assert.equal(waited.code, 0, waited.stderr)
-  assert.match(waited.stdout, /^task_id: later$/mu)
-  assert.match(waited.stdout, /^status: done$/mu)
+  assert.match(waited.stdout, /^done task=later sid=session-1 \d+s$/mu)
   assert.match(waited.stdout, /Summary: all checks passed\./u)
 
   const jsonDispatch = await runCli([
@@ -604,14 +629,18 @@ test('a checkpoint reports progress instead of killing the task and exits 3', as
     '--checkpoint', '1',
   ])
   assert.equal(result.code, 3, result.stderr)
-  assert.match(result.stdout, /checkpoint: waited 1s for task slow; the task is still running\./u)
-  assert.match(result.stdout, /It was NOT interrupted/u)
-  assert.match(result.stdout, /phase: reasoning/u)
-  assert.match(result.stdout, /last_chunk: \d+s ago/u)
-  assert.match(result.stdout, /reasoning_tokens: 1200/u)
-  assert.match(result.stdout, /output_tokens: 340/u)
-  assert.match(result.stdout, /recent_tools: read\(a\.py\) -> edit\(a\.py\) -> pwsh\(python -m unittest\) x3/u)
-  assert.match(result.stdout, /dsh-inbox\.mjs wait slow --checkpoint 1/u)
+  // One line carries every progress field; empty defaults (`window_sec`, `ctx`
+  // before a measurement) are simply absent.
+  assert.match(
+    result.stdout,
+    /^checkpoint task=slow elapsed=\d+s phase=reasoning chunk=\d+s calls=5 r_tok=1200 o_tok=340$/mu,
+  )
+  assert.match(result.stdout, /^tools: read\(a\.py\) -> edit\(a\.py\) -> pwsh\(python -m unittest\) x3$/mu)
+  // The report is a state, not advice: no `next:` block and no prose. The
+  // `recent:` samples are windowed to the checkpoint length, so a sample from
+  // the first second may fall outside it; the unwindowed `task` query below is
+  // where that line is asserted.
+  assert.doesNotMatch(result.stdout, /^next:$/mu)
 
   // The task was not touched: it is still inside its turn.
   assert.equal(taskState(harness, 'slow'), 'running')
@@ -649,10 +678,31 @@ test('a checkpoint reports progress instead of killing the task and exits 3', as
   assert.equal(viewProgress.window_sec, 0)
   assert.equal((viewProgress.recent_tools as unknown[]).length, 5)
 
+  // The same running state in text mode reuses the checkpoint progress fields
+  // with a `running` stage token instead of the checkpoint one.
+  const queriedText = await runCli([
+    'task', 'slow',
+    '--endpoint', harness.endpointFile,
+    '--limit', '3',
+    '--window-sec', '0',
+  ])
+  assert.equal(queriedText.code, 0, queriedText.stderr)
+  assert.match(
+    queriedText.stdout,
+    /^running task=slow elapsed=\d+s phase=reasoning chunk=\d+s calls=5 r_tok=1200 o_tok=340$/mu,
+  )
+  assert.match(queriedText.stdout, /^tools: read\(a\.py\) -> /mu)
+  assert.match(queriedText.stdout, /^recent: \[0s\] Reading the parser before editing it\.$/mu)
+
+  // An id the worker never saw is its own stage, not an error.
+  const unknownText = await runCli(['task', 'never-asked', '--endpoint', harness.endpointFile])
+  assert.equal(unknownText.code, 0, unknownText.stderr)
+  assert.equal(unknownText.stdout.trim(), 'unknown task=never-asked')
+
   port.releaseAll()
   const finished = await runCli(['wait', 'slow', '--endpoint', harness.endpointFile, '--checkpoint', '10'])
   assert.equal(finished.code, 0, finished.stderr)
-  assert.match(finished.stdout, /^status: done$/mu)
+  assert.match(finished.stdout, /^done task=slow sid=session-1 \d+s$/mu)
 })
 
 test('dispatch wakes on a pending approval at 4 and approve --wait finishes the task', async () => {
@@ -676,20 +726,22 @@ test('dispatch wakes on a pending approval at 4 and approve --wait finishes the 
     '--checkpoint', '10',
   ])
   assert.equal(blocked.code, 4, blocked.stderr)
-  assert.match(blocked.stdout, /approval required: ap-[0-9a-f]+/u)
-  assert.match(blocked.stdout, /^task_id: asking$/mu)
-  assert.match(blocked.stdout, /^tool_name: bash$/mu)
-  assert.match(blocked.stdout, /^call_id: call-1$/mu)
+  assert.match(blocked.stdout, /^approval id=ap-[0-9a-f]+ task=asking tool=bash$/mu)
+  // One reason, not the `reason` / `displayReason` echo, and the JSON `command`
+  // is unwrapped instead of being printed as an escaped blob.
   assert.match(blocked.stdout, /^reason: wants to run the tests$/mu)
-  assert.match(blocked.stdout, /^display_reason: Run the test suite$/mu)
-  assert.match(blocked.stdout, /\{"command":"pnpm test"\}/u)
-  assert.match(blocked.stdout, /^progress: /mu)
-  const approvalId = /approval required: (\S+)/u.exec(blocked.stdout)?.[1]
+  assert.doesNotMatch(blocked.stdout, /display_reason|Run the test suite/u)
+  assert.match(blocked.stdout, /^cmd: pnpm test$/mu)
+  assert.doesNotMatch(blocked.stdout, /\{"command":/u)
+  // The progress block appears once, whatever the payload carries internally.
+  assert.equal(countOf(blocked.stdout, 'prog:'), 1)
+  const approvalId = /^approval id=(\S+)/mu.exec(blocked.stdout)?.[1]
   assert.ok(approvalId !== undefined)
   if (approvalId === undefined) return
 
   // The blocking event is also the JSON stage, so a parser need not read the
-  // exit code that PowerShell 5.1 may fold into 1.
+  // exit code that PowerShell 5.1 may fold into 1. The embedded payload's own
+  // `progress` is dropped: the top-level field is the same snapshot.
   const asJson = await runCli(['wait', 'asking', '--endpoint', harness.endpointFile, '--json'])
   assert.equal(asJson.code, 4, asJson.stderr)
   const approvalPayload = jsonOf(asJson)
@@ -697,6 +749,11 @@ test('dispatch wakes on a pending approval at 4 and approve --wait finishes the 
   assert.equal(approvalPayload.approvalRequired, true)
   assert.equal(approvalPayload.approvalId, approvalId)
   assert.equal(approvalPayload.taskId, 'asking')
+  assert.equal(countOf(asJson.stdout, '"progress"'), 1)
+  const nestedApproval = approvalPayload.approval as Record<string, unknown>
+  assert.equal(nestedApproval.progress, undefined)
+  assert.equal(typeof approvalPayload.progress, 'object')
+  assert.equal((approvalPayload.progress as Record<string, unknown>).phase, 'waiting_api')
 
   const approved = await runCli([
     'approve', approvalId,
@@ -705,8 +762,8 @@ test('dispatch wakes on a pending approval at 4 and approve --wait finishes the 
     '--checkpoint', '10',
   ])
   assert.equal(approved.code, 0, approved.stderr)
-  assert.match(approved.stdout, /approval applied for task asking; continuing to wait for its result\.\.\./u)
-  assert.match(approved.stdout, /^status: done$/mu)
+  assert.match(approved.stdout, new RegExp(`^approval id=${escapeRegExp(approvalId)} task=asking decision=allow outcome=applied$`, 'mu'))
+  assert.match(approved.stdout, /^done task=asking sid=session-1 \d+s$/mu)
   assert.deepEqual(port.approvalAnswers, ['allowed-once'])
 })
 
@@ -725,17 +782,22 @@ test('approve prints a receipt and exits 0 when --wait is omitted', async () => 
     '--checkpoint', '10',
   ])
   assert.equal(blocked.code, 4, blocked.stderr)
-  const approvalId = /approval required: (\S+)/u.exec(blocked.stdout)?.[1]
+  const approvalId = /^approval id=(\S+)/mu.exec(blocked.stdout)?.[1]
   assert.ok(approvalId !== undefined)
   if (approvalId === undefined) return
 
   const receipt = await runCli(['approve', approvalId, '--endpoint', harness.endpointFile])
   assert.equal(receipt.code, 0, receipt.stderr)
-  assert.match(receipt.stdout, /^approval_id: ap-[0-9a-f]+$/mu)
-  assert.match(receipt.stdout, /^task_id: receipt$/mu)
-  assert.match(receipt.stdout, /^decision: allowed-once$/mu)
-  assert.match(receipt.stdout, /^outcome: applied$/mu)
+  // One receipt line: the `allow` / `reject` spelling the command line uses,
+  // not the wire decision, plus the outcome the worker reported.
+  assert.match(receipt.stdout, new RegExp(`^approval id=${escapeRegExp(approvalId)} task=receipt decision=allow outcome=applied$`, 'mu'))
   await waitUntil(() => taskState(harness, 'receipt') === 'finished', 'the approved task to finish')
+
+  const receiptJson = await runCli(['approve', approvalId, '--endpoint', harness.endpointFile, '--json'])
+  // The approval is no longer pending: the second decision is refused, which is
+  // still one compact document.
+  assert.equal(receiptJson.code, 1)
+  assert.equal(jsonOf(receiptJson).stage, 'error')
 })
 
 test('reject --wait records the decision and still waits for the task', async () => {
@@ -753,7 +815,7 @@ test('reject --wait records the decision and still waits for the task', async ()
     '--checkpoint', '10',
   ])
   assert.equal(blocked.code, 4, blocked.stderr)
-  const approvalId = /approval required: (\S+)/u.exec(blocked.stdout)?.[1]
+  const approvalId = /^approval id=(\S+)/mu.exec(blocked.stdout)?.[1]
   assert.ok(approvalId !== undefined)
   if (approvalId === undefined) return
 
@@ -765,8 +827,8 @@ test('reject --wait records the decision and still waits for the task', async ()
     '--checkpoint', '10',
   ])
   assert.equal(rejected.code, 0, rejected.stderr)
-  assert.match(rejected.stdout, /approval applied for task denied; continuing to wait for its result\.\.\./u)
-  assert.match(rejected.stdout, /^status: done$/mu)
+  assert.match(rejected.stdout, new RegExp(`^approval id=${escapeRegExp(approvalId)} task=denied decision=reject outcome=applied$`, 'mu'))
+  assert.match(rejected.stdout, /^done task=denied sid=session-1 \d+s$/mu)
   assert.deepEqual(port.approvalAnswers, ['rejected'])
 
   // A decision on an id that is not pending is refused, not retried forever.
@@ -800,17 +862,21 @@ test('a question wakes dispatch at 5, an invalid batch stays pending, and --sele
     '--checkpoint', '10',
   ])
   assert.equal(blocked.code, 5, blocked.stderr)
-  assert.match(blocked.stdout, /question required: q-[0-9a-f]+/u)
-  assert.match(blocked.stdout, /^timed: true$/mu)
-  assert.match(blocked.stdout, /^question_count: 1$/mu)
-  assert.match(blocked.stdout, /\[scope\]/u)
-  assert.match(blocked.stdout, /Which scope should the refactor cover\?/u)
-  assert.match(blocked.stdout, /- Tool only — Only the CLI/u)
-  assert.match(blocked.stdout, /- Whole repo/u)
-  const questionId = /question required: (\S+)/u.exec(blocked.stdout)?.[1]
+  assert.match(blocked.stdout, /^question id=q-[0-9a-f]+ task=uncertain timed=true$/mu)
+  // One line per question: the id the answer echoes, the prompt, and the
+  // numbered labels, with `custom` because the CLI can answer with free text.
+  assert.match(
+    blocked.stdout,
+    /^\[scope\] Which scope should the refactor cover\?: \(1\) Tool only \| \(2\) Whole repo \| custom$/mu,
+  )
+  assert.match(blocked.stdout, /^  detail: Pick exactly one\.$/mu)
+  assert.equal(countOf(blocked.stdout, 'prog:'), 1)
+  const questionId = /^question id=(\S+)/mu.exec(blocked.stdout)?.[1]
   assert.ok(questionId !== undefined)
   if (questionId === undefined) return
 
+  // The JSON document keeps one `progress` as well: the embedded request copy
+  // is dropped in favour of the top-level field.
   const asJson = await runCli(['wait', 'uncertain', '--endpoint', harness.endpointFile, '--json'])
   assert.equal(asJson.code, 5, asJson.stderr)
   const questionPayload = jsonOf(asJson)
@@ -818,6 +884,9 @@ test('a question wakes dispatch at 5, an invalid batch stays pending, and --sele
   assert.equal(questionPayload.questionRequired, true)
   assert.equal(questionPayload.timed, true)
   assert.equal((questionPayload.questions as unknown[]).length, 1)
+  assert.equal(countOf(asJson.stdout, '"progress"'), 1)
+  assert.equal((questionPayload.question as Record<string, unknown>).progress, undefined)
+  assert.equal(typeof questionPayload.progress, 'object')
 
   // A batch naming an unknown question is refused, and the question must remain
   // answerable under the same id.
@@ -841,8 +910,8 @@ test('a question wakes dispatch at 5, an invalid batch stays pending, and --sele
     '--checkpoint', '10',
   ])
   assert.equal(answered.code, 0, answered.stderr)
-  assert.match(answered.stdout, /question answered for task uncertain; continuing to wait for its result\.\.\./u)
-  assert.match(answered.stdout, /^status: done$/mu)
+  assert.match(answered.stdout, new RegExp(`^question id=${escapeRegExp(questionId)} task=uncertain action=answer outcome=answered$`, 'mu'))
+  assert.match(answered.stdout, /^done task=uncertain sid=session-1 \d+s$/mu)
   assert.deepEqual(port.questionAnswers, [
     { kind: 'answered', answers: [{ id: 'scope', selected: ['Tool only'] }] },
   ])
@@ -863,7 +932,9 @@ test('answer --cancel withdraws a question and --wait resumes waiting', async ()
     '--checkpoint', '10',
   ])
   assert.equal(blocked.code, 5, blocked.stderr)
-  const questionId = /question required: (\S+)/u.exec(blocked.stdout)?.[1]
+  // A question with no options is still one line: `[q1] Proceed?`.
+  assert.match(blocked.stdout, /^\[q1\] Proceed\?$/mu)
+  const questionId = /^question id=(\S+)/mu.exec(blocked.stdout)?.[1]
   assert.ok(questionId !== undefined)
   if (questionId === undefined) return
 
@@ -876,8 +947,8 @@ test('answer --cancel withdraws a question and --wait resumes waiting', async ()
     '--checkpoint', '10',
   ])
   assert.equal(cancelled.code, 0, cancelled.stderr)
-  assert.match(cancelled.stdout, /question cancelled for task withdrawn/u)
-  assert.match(cancelled.stdout, /^status: done$/mu)
+  assert.match(cancelled.stdout, new RegExp(`^question id=${escapeRegExp(questionId)} task=withdrawn action=cancel outcome=cancelled$`, 'mu'))
+  assert.match(cancelled.stdout, /^done task=withdrawn sid=session-1 \d+s$/mu)
   assert.deepEqual(port.questionAnswers, [{ kind: 'cancelled', reason: 'plan changed' }])
 })
 
@@ -901,7 +972,9 @@ test('single-question flags refuse a multi-question batch before answering', asy
     '--checkpoint', '10',
   ])
   assert.equal(blocked.code, 5, blocked.stderr)
-  const questionId = /question required: (\S+)/u.exec(blocked.stdout)?.[1]
+  assert.match(blocked.stdout, /^\[one\] First\?$/mu)
+  assert.match(blocked.stdout, /^\[two\] Second\?$/mu)
+  const questionId = /^question id=(\S+)/mu.exec(blocked.stdout)?.[1]
   assert.ok(questionId !== undefined)
   if (questionId === undefined) return
 
@@ -922,10 +995,7 @@ test('single-question flags refuse a multi-question batch before answering', asy
     '--answers-json', '{"answers":[{"id":"one","selected":["a"]},{"id":"two","selected":[]}]}',
   ])
   assert.equal(answered.code, 0, answered.stderr)
-  assert.match(answered.stdout, /^question_id: q-[0-9a-f]+$/mu)
-  assert.match(answered.stdout, /^task_id: two-questions$/mu)
-  assert.match(answered.stdout, /^action: answer$/mu)
-  assert.match(answered.stdout, /^outcome: answered$/mu)
+  assert.match(answered.stdout, new RegExp(`^question id=${escapeRegExp(questionId)} task=two-questions action=answer outcome=answered$`, 'mu'))
   assert.equal(port.questionAnswers[0]?.kind, 'answered')
   await waitUntil(() => taskState(harness, 'two-questions') === 'finished', 'the answered task to finish')
 })
@@ -946,6 +1016,7 @@ test('cancel reports a queued branch, a running branch, and an unknown id', asyn
     '--no-wait',
   ])
   assert.equal(first.code, 0, first.stderr)
+  assert.equal(first.stdout.trim(), 'queued task=a sid=s1')
   const second = await runCli([
     'dispatch',
     '--endpoint', harness.endpointFile,
@@ -956,8 +1027,23 @@ test('cancel reports a queued branch, a running branch, and an unknown id', asyn
     '--no-wait',
   ])
   assert.equal(second.code, 0, second.stderr)
+  assert.equal(second.stdout.trim(), 'queued task=b sid=s1')
   await waitUntil(() => taskState(harness, 'a') === 'running', 'the first task to start')
   assert.equal(taskState(harness, 'b'), 'queued')
+
+  // A busy worker says so on the second `status` line, and each task query
+  // answers with its own stage token.
+  const busy = await runCli(['status', '--endpoint', harness.endpointFile])
+  assert.equal(busy.code, 0, busy.stderr)
+  assert.match(busy.stdout, /^running=a queued=1$/mu)
+
+  const queuedView = await runCli(['task', 'b', '--endpoint', harness.endpointFile])
+  assert.equal(queuedView.code, 0, queuedView.stderr)
+  assert.equal(queuedView.stdout.trim(), 'queued task=b')
+
+  const runningView = await runCli(['task', 'a', '--endpoint', harness.endpointFile])
+  assert.equal(runningView.code, 0, runningView.stderr)
+  assert.match(runningView.stdout, /^running task=a elapsed=\d+s phase=waiting_api calls=0$/mu)
 
   const dequeued = await runCli([
     'cancel', 'b',
@@ -965,8 +1051,7 @@ test('cancel reports a queued branch, a running branch, and an unknown id', asyn
     '--reason', 'not needed',
   ])
   assert.equal(dequeued.code, 0, dequeued.stderr)
-  assert.match(dequeued.stdout, /^task_id: b$/mu)
-  assert.match(dequeued.stdout, /^outcome: cancelled_queued$/mu)
+  assert.equal(dequeued.stdout.trim(), 'cancel task=b outcome=cancelled_queued')
   assert.match(harness.server.worker?.getTask('b').result?.body ?? '', /Reason: not needed/u)
 
   const stopping = await runCli([
@@ -975,13 +1060,18 @@ test('cancel reports a queued branch, a running branch, and an unknown id', asyn
     '--reason', 'stop it',
   ])
   assert.equal(stopping.code, 0, stopping.stderr)
-  assert.match(stopping.stdout, /^outcome: cancelling_running$/mu)
+  assert.equal(stopping.stdout.trim(), 'cancel task=a outcome=cancelling_running')
   await waitUntil(() => taskState(harness, 'a') === 'finished', 'the running task to settle')
   assert.match(harness.server.worker?.getTask('a').result?.body ?? '', /Reason: stop it/u)
 
+  // Nothing runs and nothing queues, so only the most recent result is left.
+  const settled = await runCli(['status', '--endpoint', harness.endpointFile])
+  assert.equal(settled.code, 0, settled.stderr)
+  assert.equal(settled.stdout.trim().split('\n')[1], 'last=a:error')
+
   const unknown = await runCli(['cancel', 'never', '--endpoint', harness.endpointFile])
   assert.equal(unknown.code, 1)
-  assert.match(unknown.stdout, /^outcome: unknown$/mu)
+  assert.equal(unknown.stdout.trim(), 'cancel task=never outcome=unknown')
   assert.match(unknown.stderr, /never saw that task id|no task or finished result/u)
 })
 
@@ -1002,8 +1092,16 @@ test('cancel reports already_finished without overwriting the stored result', as
 
   const again = await runCli(['cancel', 'done-already', '--endpoint', harness.endpointFile])
   assert.equal(again.code, 0, again.stderr)
-  assert.match(again.stdout, /^outcome: already_finished$/mu)
+  assert.equal(again.stdout.trim(), 'cancel task=done-already outcome=already_finished')
   assert.equal(harness.server.worker?.getTask('done-already').result?.status, 'done')
+
+  // The stored result is still readable through `task`, in the same form a
+  // `dispatch` that waited would have printed.
+  const view = await runCli(['task', 'done-already', '--endpoint', harness.endpointFile])
+  assert.equal(view.code, 0, view.stderr)
+  assert.match(view.stdout, /^done task=done-already sid=session-1 \d+s$/mu)
+  assert.match(view.stdout, /^---$/mu)
+  assert.match(view.stdout, /^Summary: all checks passed\.$/mu)
 })
 
 test('a malformed command line exits 2 without touching the worker', async () => {
