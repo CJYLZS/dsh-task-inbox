@@ -298,7 +298,10 @@ export function createExecPort(ctx: Context): ExecPort {
     const timeoutMs = input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS
     const startedAt = Date.now()
     const spec = await shell.resolve({
-      command: input.command,
+      // Normalize Windows CRLF/CR to LF so multi-line scripts piped from
+      // PowerShell or read from Windows files run cleanly on POSIX remote bash
+      // (and PowerShell accepts LF natively too).
+      command: input.command.replace(/\r\n?/gu, '\n'),
       workdir: input.cwd,
       timeoutMs,
       ...(input.signal === undefined ? {} : { signal: input.signal }),

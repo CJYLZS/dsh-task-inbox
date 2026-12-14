@@ -763,3 +763,29 @@ test('GET /v1/remotes and POST /v1/exec refuse the wrong method', async () => {
   assert.equal((await callJson(harness, 'POST', '/v1/remotes', {})).status, 405)
   assert.equal((await callJson(harness, 'GET', '/v1/exec')).status, 405)
 })
+
+test('createExecPort normalizes Windows CRLF/CR line endings to LF before shell.resolve', async () => {
+  const seenCommands: string[] = []
+  const fakeShell = {
+    async resolve(req: { command: string; workdir?: string; timeoutMs?: number }) {
+      seenCommands.push(req.command)
+      return { command: req.command, workdir: req.workdir ?? '/', timeoutMs: req.timeoutMs ?? 30_000 }
+    },
+    async execute() {
+      return {
+        async result() {
+          return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdout: 'ok\n', stderr: '' }
+        },
+      }
+    },
+  }
+  const fakeCtx = {
+    get(key: string) {
+      return key === 'shell' ? fakeShell : undefined
+    },
+  }
+  const port = createExecPort(fakeCtx as never)
+  const result = await port.execute({ cwd: '/work', command: 'uname -a\r\nwhoami\rpwd\r\n' })
+  assert.equal(result.ok, true)
+  assert.deepEqual(seenCommands, ['uname -a\nwhoami\npwd\n'])
+})
