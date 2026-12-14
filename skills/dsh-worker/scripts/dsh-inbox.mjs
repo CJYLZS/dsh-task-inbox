@@ -194,6 +194,27 @@ function parseNonNegativeInt(raw, flagName) {
 }
 
 /**
+ * Split one `--remote` value into its machine query and remote path.
+ *
+ * The separator is the first `:/`, so `build-box:/srv/app`,
+ * `root@1.2.3.4:/srv/app`, and `root@1.2.3.4:2222:/srv/app` all split the same
+ * way: everything before it is the machine query (an id, a name, or SSH
+ * coordinates), everything from the slash on is the absolute remote path.
+ * @param {string} spec - raw flag value.
+ * @returns {{machine: string, path: string}} the target.
+ */
+function parseRemoteSpec(spec) {
+  const index = spec.indexOf(':/')
+  if (index < 1) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `--remote must be <machine>:<remote-path> (for example build-box:/srv/app), got ${JSON.stringify(spec)}`,
+    )
+  }
+  return { machine: spec.slice(0, index), path: spec.slice(index + 1) }
+}
+
+/**
  * Test whether one string can name a task.
  * @param {string} id - candidate task id.
  * @returns {boolean} true when the worker would accept it.
@@ -944,7 +965,150 @@ function formatSessionText(view, fallbackId) {
   const ctx = contextField(view)
   if (ctx !== undefined) parts.push(ctx)
   if (typeof view.cwd === 'string' && view.cwd !== '') parts.push(`cwd=${view.cwd}`)
+  if (typeof view.remote === 'string' && view.remote !== '') parts.push(`remote=${view.remote}`)
   return parts.join(' ')
+}
+
+/**
+ * Render one machine's SSH target.
+ *
+ * Port `22` is the default and is left out; any other port is spelled out so
+ * the coordinates stay unambiguous.
+ * @param {object} machine - one machine summary.
+ * @returns {string} `user@host`, or `user@host:port`.
+ */
+function formatMachineTarget(machine) {
+  const username = typeof machine.username === 'string' && machine.username !== '' ? machine.username : '-'
+  const host = typeof machine.host === 'string' && machine.host !== '' ? machine.host : '-'
+  return machine.port === 22 || machine.port === undefined
+    ? `${username}@${host}`
+    : `${username}@${host}:${String(machine.port)}`
+}
+
+/**
+ * Render one anchor's remote target.
+ * @param {object} anchor - one anchor summary.
+ * @returns {string} `user@host:/path`, or `user@host:port:/path`.
+ */
+function formatAnchorTarget(anchor) {
+  const username = typeof anchor.username === 'string' && anchor.username !== '' ? anchor.username : '-'
+  const host = typeof anchor.host === 'string' && anchor.host !== '' ? anchor.host : '-'
+  const path = typeof anchor.remotePath === 'string' && anchor.remotePath !== '' ? anchor.remotePath : '-'
+  return anchor.port === 22 || anchor.port === undefined
+    ? `${username}@${host}:${path}`
+    : `${username}@${host}:${String(anchor.port)}:${path}`
+}
+
+/**
+ * Render the `GET /v1/remotes` document as two small tables.
+ *
+ * One header row per table names the columns once. An unmounted remote
+ * service is one line — `remotes: unavailable` — because there is nothing
+ * else true to say; `--json` carries the structured answer either way.
+ * @param {object} payload - `GET /v1/remotes` body.
+ * @returns {string} printable text.
+ */
+function formatRemotesText(payload) {
+  if (payload.available !== true) return 'remotes: unavailable'
+  const machines = Array.isArray(payload.machines) ? payload.machines : []
+  const anchors = Array.isArray(payload.anchors) ? payload.anchors : []
+  const cell = (value) => (typeof value === 'string' && value !== '' ? value : '-')
+  const lines = []
+  if (machines.length === 0) {
+    lines.push('machines: (none)')
+  } else {
+    lines.push(`machines: ${machines.length}`, 'id | name | target | workspace')
+    for (const entry of machines) {
+      const machine = entry !== null && typeof entry === 'object' ? entry : {}
+      lines.push([
+        cell(machine.id),
+        cell(machine.name),
+        formatMachineTarget(machine),
+        cell(machine.workspace),
+      ].join(' | '))
+    }
+  }
+  if (anchors.length === 0) {
+    lines.push('anchors: (none)')
+  } else {
+    lines.push(`anchors: ${anchors.length}`, 'target | dir')
+    for (const entry of anchors) {
+      const anchor = entry !== null && typeof entry === 'object' ? entry : {}
+      lines.push([formatAnchorTarget(anchor), cell(anchor.dir)].join(' | '))
+    }
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Render an exec duration in the seconds form the dense lines carry.
+ * @param {unknown} durationMs - `durationMs` of an exec result.
+ * @returns {string} `1.2s`.
+ */
+function formatExecDuration(durationMs) {
+  const ms = numberValue(durationMs) ?? 0
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+/** Default cap on the rendered exec text, in characters (`--max-chars`). */
+const DEFAULT_EXEC_MAX_CHARS = 16000
+
+/**
+ * Cap one rendered exec text to a character budget, head and tail preserved.
+ *
+ * The verdict head is at the front and a command's last lines are usually
+ * where its conclusion is, so an over-budget rendering keeps the head of the
+ * text and its tail (roughly two thirds / one third of what fits) joined by
+ * a marker that names the way back to the full output. The marker counts
+ * inside the budget, so the result never exceeds `maxChars` — and `--json`
+ * never comes through here at all, which keeps that mode lossless.
+ * @param {string} text - complete rendered text.
+ * @param {number} maxChars - character budget for the rendering.
+ * @returns {string} the text, capped when it is over budget.
+ */
+function capExecText(text, maxChars) {
+  if (text.length <= maxChars) return text
+  const marker = `\n…[truncated, pass --max-chars ${String(maxChars)} or --json for full output]`
+  const budget = maxChars - marker.length
+  if (budget < 0) return text.slice(0, maxChars)
+  const headLength = Math.floor(budget * 2 / 3)
+  const tailLength = budget - headLength
+  const head = text.slice(0, headLength)
+  const tail = tailLength === 0 ? '' : text.slice(text.length - tailLength)
+  return `${head}${marker}${tail}`
+}
+
+/**
+ * Render one `POST /v1/exec` result.
+ *
+ * The head is one line — verdict, exit code, duration, and the timeout /
+ * aborted / remote facts, in that order — and the streams follow a `---`
+ * separator as raw text. stdout is never escaped: a command's own output is
+ * the payload, and doubling it into JSON escapes would only make it harder
+ * to read. stderr is labelled so the two streams cannot be confused. The
+ * combined rendering is capped at `maxChars` (see {@link capExecText});
+ * `--json` bypasses this function entirely and stays lossless.
+ * @param {object} result - `POST /v1/exec` body.
+ * @param {number} [maxChars] - rendered-text budget; defaults to 16000.
+ * @returns {string} printable text.
+ */
+function formatExecText(result, maxChars = DEFAULT_EXEC_MAX_CHARS) {
+  const ok = result.ok === true
+  const exitCode = result.exitCode === null || result.exitCode === undefined
+    ? 'null'
+    : String(result.exitCode)
+  const parts = [ok ? 'ok' : 'error', `exit=${exitCode}`, formatExecDuration(result.durationMs)]
+  if (result.timedOut === true) parts.push('timed_out')
+  if (result.aborted === true) parts.push('aborted')
+  if (typeof result.remote === 'string' && result.remote !== '') parts.push(`[remote=${result.remote}]`)
+  const lines = [parts.join(' '), '---']
+  const stdout = typeof result.stdout === 'string' ? result.stdout : ''
+  const stderr = typeof result.stderr === 'string' ? result.stderr : ''
+  if (stdout !== '') lines.push(stdout)
+  if (result.stdoutTruncated === true) lines.push('[stdout truncated]')
+  if (stderr !== '') lines.push(`[stderr]\n${stderr}`)
+  if (result.stderrTruncated === true) lines.push('[stderr truncated]')
+  return capExecText(lines.join('\n'), maxChars)
 }
 
 /**
@@ -962,11 +1126,17 @@ function formatSessionsText(sessions) {
   const lines = [`sessions: ${sessions.length}`, 'id | state | ctx | cwd']
   for (const session of sessions) {
     const ctx = formatContextValue(session) ?? '0'
+    // A conversation rooted in a remote anchor shows where its work runs —
+    // the remote target — in place of the local anchor path it maps from.
+    // (`--json` still carries both fields untouched.)
+    const place = typeof session.remote === 'string' && session.remote !== ''
+      ? session.remote
+      : (typeof session.cwd === 'string' && session.cwd !== '' ? session.cwd : '-')
     lines.push([
       String(session.session_id ?? 'unknown'),
       String(session.state ?? 'unknown'),
       ctx,
-      typeof session.cwd === 'string' && session.cwd !== '' ? session.cwd : '-',
+      place,
     ].join(' | '))
   }
   return lines.join('\n')
@@ -1401,6 +1571,8 @@ function printUsage() {
     '  reject <approval-id>   Deny it; the task continues without that operation',
     '  answer <question-id>   Answer a user question or plan review a blocked task is waiting on',
     '  dispatch               Submit a task and wait for its result',
+    '  remotes                List the remote machines and anchors the worker can reach',
+    '  exec                   Run one command directly, without a model turn',
     '',
     'Discovery options (every command):',
     '  --endpoint <path>      Discovery file written by the worker',
@@ -1421,7 +1593,8 @@ function printUsage() {
     '  --wait-sec <sec>       Alias of --checkpoint',
     '',
     'Dispatch options:',
-    '  --cwd <abs-path>       Absolute working directory for the worker (required)',
+    '  --cwd <abs-path>       Absolute working directory for the worker (required, unless --remote)',
+    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app',
     '  --mode <mode>          read-only (default), edit, or full-access',
     '  --session <id>         Continue an existing DSH conversation; omit for a new one',
     '  --compact              Compact that conversation before the task starts',
@@ -1433,6 +1606,15 @@ function printUsage() {
     '  --no-wait              Submit the task and exit immediately without waiting',
     '  --checkpoint <sec>     Seconds to block before reporting progress (default: 300)',
     '  --wait-sec <sec>       Alias of --checkpoint',
+    '',
+    'Exec options:',
+    '  --cwd <abs-path>       Absolute working directory (required, unless --remote)',
+    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app',
+    '  --mode <mode>          read-only (default), edit, or full-access',
+    '  --timeout <sec>        Command timeout in seconds (default: 30)',
+    '  --command-file <path>  Read the command/script from a UTF-8 file',
+    '  --max-chars <n>        Cap rendered stdout/stderr in text mode (default: 16000)',
+    '                         The command comes from stdin or --command-file, never inline',
     '',
     'Cancel options:',
     '  --reason <text>        Why the task is abandoned, recorded in its result',
@@ -1560,6 +1742,38 @@ async function cmdSession(argv) {
 }
 
 /**
+ * List the remote machines and anchors the worker can reach.
+ *
+ * A composition with no remote-development service is a normal answer
+ * (`remotes: unavailable`), not a failure: the command exits 0 either way,
+ * because the question it asks — "what remotes are there?" — was answered.
+ * @param {string[]} argv - arguments after the `remotes` subcommand.
+ * @returns {Promise<number>} exit code: 0 listed, 2 unreachable.
+ */
+async function cmdRemotes(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: { ...COMMON_OPTIONS },
+    allowPositionals: false,
+  })
+  const client = await connect(values)
+  const response = await client.get('/v1/remotes')
+  if (!response.ok) {
+    return reportUnreachable(
+      `the worker refused GET /v1/remotes: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
+  }
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  if (values.json) {
+    console.log(JSON.stringify({ ok: true, ...payload }))
+  } else {
+    console.log(formatRemotesText(payload))
+  }
+  return EXIT_OK
+}
+
+/**
  * Query the state (and result) of one task.
  * @param {string[]} argv - arguments after the `task` subcommand.
  * @returns {Promise<number>} exit code: 0 answered, 2 unreachable.
@@ -1614,6 +1828,7 @@ async function cmdDispatch(argv) {
     options: {
       ...COMMON_OPTIONS,
       cwd: { type: 'string' },
+      remote: { type: 'string' },
       mode: { type: 'string', default: 'read-only' },
       session: { type: 'string', default: '' },
       compact: { type: 'boolean', default: false },
@@ -1629,7 +1844,15 @@ async function cmdDispatch(argv) {
   })
 
   const cwd = values.cwd?.trim() ?? ''
-  if (cwd === '' || !isAbsolute(cwd)) {
+  const remoteSpec = values.remote?.trim() ?? ''
+  if ((cwd !== '') === (remoteSpec !== '')) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'dispatch requires exactly one of --cwd <abs-path> or --remote <machine>:<remote-path>',
+    )
+  }
+  const remote = remoteSpec === '' ? undefined : parseRemoteSpec(remoteSpec)
+  if (remote === undefined && !isAbsolute(cwd)) {
     throw new CliError(EXIT_UNREACHABLE, `--cwd must be an absolute path, got ${JSON.stringify(cwd)}`)
   }
   const mode = values.mode.trim()
@@ -1673,7 +1896,7 @@ async function cmdDispatch(argv) {
   const client = await connect(values)
   const submitted = await client.post('/v1/tasks', {
     ...(requestedId === undefined || requestedId === '' ? {} : { id: requestedId }),
-    cwd,
+    ...(remote === undefined ? { cwd } : { remote }),
     mode,
     body,
     ...(sessionId === '' ? {} : { session_id: sessionId }),
@@ -1713,6 +1936,123 @@ async function cmdDispatch(argv) {
 
   const outcome = await waitForTask(client, taskId, checkpointSec)
   return await reportWaitOutcome(outcome, { taskId, checkpointSec, json: values.json })
+}
+
+/**
+ * Run one command directly through the worker, with no model turn.
+ *
+ * The command is never taken from the argument list: an inline command is
+ * flattened by every shell that carries it (quotes, pipes, and newlines
+ * arrive mangled), so the script arrives whole or not at all — from stdin
+ * (a heredoc, a PowerShell here-string) or from `--command-file`. The exit
+ * code mirrors the command: `0` when it succeeded, `1` when it ran and
+ * failed, `2` when the call itself could not be made — wrong flag
+ * combinations, no command supplied, an unreachable worker, or a refused
+ * exec (no shell service, an unresolvable remote, an operational failure
+ * the worker reports as `502 exec_failed`).
+ * @param {string[]} argv - arguments after the `exec` subcommand.
+ * @returns {Promise<number>} the exit code described above.
+ */
+async function cmdExec(argv) {
+  // `--command` stays recognisable only to be refused by name: `parseArgs`
+  // would otherwise report it as an unknown option, which tells the caller
+  // nothing about where the command should have come from instead.
+  if (argv.some(argument => argument === '--command' || argument.startsWith('--command='))) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'exec does not take an inline --command; pass the command via stdin or --command-file <path>',
+    )
+  }
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...COMMON_OPTIONS,
+      cwd: { type: 'string' },
+      remote: { type: 'string' },
+      mode: { type: 'string', default: 'read-only' },
+      timeout: { type: 'string' },
+      'command-file': { type: 'string' },
+      'max-chars': { type: 'string' },
+    },
+    allowPositionals: true,
+  })
+  if (positionals.length > 0) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `exec does not take positional command arguments (${positionals.join(' ')});`
+        + ' pass the command via stdin or --command-file <path>',
+    )
+  }
+
+  const cwd = values.cwd?.trim() ?? ''
+  const remoteSpec = values.remote?.trim() ?? ''
+  if ((cwd !== '') === (remoteSpec !== '')) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'exec requires exactly one of --cwd <abs-path> or --remote <machine>:<remote-path>',
+    )
+  }
+  const remote = remoteSpec === '' ? undefined : parseRemoteSpec(remoteSpec)
+  if (remote === undefined && !isAbsolute(cwd)) {
+    throw new CliError(EXIT_UNREACHABLE, `--cwd must be an absolute path, got ${JSON.stringify(cwd)}`)
+  }
+  const mode = values.mode.trim()
+  if (!TASK_MODES.has(mode)) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `--mode must be one of "read-only", "edit", or "full-access", got ${JSON.stringify(mode)}`,
+    )
+  }
+  const timeoutMs = values.timeout === undefined
+    ? undefined
+    : Math.round(parsePositiveNumber(values.timeout, '--timeout') * 1000)
+  const maxChars = values['max-chars'] === undefined
+    ? DEFAULT_EXEC_MAX_CHARS
+    : parsePositiveInt(values['max-chars'], '--max-chars')
+
+  let command
+  if (values['command-file'] !== undefined) {
+    try {
+      command = await readFile(values['command-file'], 'utf8')
+    } catch (error) {
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `cannot read --command-file ${JSON.stringify(values['command-file'])}: ${describe(error)}`,
+      )
+    }
+  } else if (!process.stdin.isTTY) {
+    command = await readStdin()
+  } else {
+    command = ''
+  }
+  if (command.trim() === '') {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'exec requires a command; pass it via stdin (for example a heredoc)'
+        + ' or --command-file <path>',
+    )
+  }
+
+  const client = await connect(values)
+  const response = await client.post('/v1/exec', {
+    command,
+    mode,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(remote === undefined ? { cwd } : { remote }),
+  })
+  if (response.status !== 200 || response.payload === null || typeof response.payload !== 'object') {
+    return reportUnreachable(
+      `the worker refused the exec: ${failureMessage(response, `HTTP ${response.status}`)}`,
+      { json: values.json },
+    )
+  }
+  const result = response.payload
+  if (values.json) {
+    console.log(JSON.stringify(result))
+  } else {
+    console.log(formatExecText(result, maxChars))
+  }
+  return result.ok === true ? EXIT_OK : EXIT_TASK_ERROR
 }
 
 /**
@@ -2097,6 +2437,10 @@ async function main() {
       process.exitCode = await cmdWait(rest)
     } else if (command === 'dispatch') {
       process.exitCode = await cmdDispatch(rest)
+    } else if (command === 'remotes') {
+      process.exitCode = await cmdRemotes(rest)
+    } else if (command === 'exec') {
+      process.exitCode = await cmdExec(rest)
     } else {
       console.error(`Unknown command: ${command}`)
       printUsage()

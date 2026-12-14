@@ -31,6 +31,17 @@ import type { ContextMeasurement } from '../src/measure.ts'
 import type { ProgressEvent } from '../src/progress.ts'
 import type { AskUserQuestionItem } from '../src/question.ts'
 import { WorkerEngine, type WorkerEngineConfig } from '../src/worker-engine.ts'
+import type {
+  ExecCommandInput,
+  ExecCommandResult,
+  ExecPort,
+} from '../src/exec.ts'
+import type {
+  EnsureAnchorResult,
+  RemoteAnchorSummary,
+  RemoteDevelopmentPort,
+  RemoteMachineSummary,
+} from '../src/remote.ts'
 
 /** The CLI under test. */
 const CLI_PATH = resolve(import.meta.dirname, '..', 'skills', 'dsh-worker', 'scripts', 'dsh-inbox.mjs')
@@ -216,6 +227,106 @@ class FakePort implements SessionPort {
   }
 }
 
+/** Machines the fake remote service starts configured with. */
+const FAKE_MACHINES: readonly RemoteMachineSummary[] = [
+  { id: 'build-box', name: 'Build Box', host: '1.2.3.4', port: 22, username: 'root', workspace: '/srv', color: '#888888' },
+  { id: 'gpu', name: 'GPU', host: 'gpu.local', port: 2222, username: 'dev', workspace: '/home/dev', color: '#ff0000' },
+]
+
+/** A remote-development fake: anchors are `/anchors/<machine-id><remote-path>`. */
+class FakeRemote implements RemoteDevelopmentPort {
+  readonly machines: readonly RemoteMachineSummary[] = FAKE_MACHINES
+  private readonly anchorsByDir = new Map<string, RemoteAnchorSummary>()
+
+  /**
+   * @returns the configured machines.
+   */
+  listMachines(): RemoteMachineSummary[] {
+    return [...this.machines]
+  }
+
+  /**
+   * @returns the anchors ensured so far.
+   */
+  listAnchors(): RemoteAnchorSummary[] {
+    return [...this.anchorsByDir.values()]
+  }
+
+  /**
+   * @param machineQuery - machine id, name, `user@host`, or host.
+   * @param remotePath - absolute remote directory.
+   * @returns the anchor directory and machine summary.
+   */
+  ensureAnchor(machineQuery: string, remotePath: string): EnsureAnchorResult {
+    const machine = this.machines.find(candidate => candidate.id === machineQuery
+      || candidate.name === machineQuery
+      || `${candidate.username}@${candidate.host}:${String(candidate.port)}` === machineQuery
+      || `${candidate.username}@${candidate.host}` === machineQuery
+      || candidate.host === machineQuery)
+    if (machine === undefined) throw new Error(`unknown remote machine "${machineQuery}"`)
+    const dir = `/anchors/${machine.id}${remotePath}`
+    if (!this.anchorsByDir.has(dir)) {
+      this.anchorsByDir.set(dir, {
+        dir,
+        host: machine.host,
+        port: machine.port,
+        username: machine.username,
+        remotePath,
+        machineId: machine.id,
+        machineName: machine.name,
+      })
+    }
+    return { dir, remotePath, machine }
+  }
+
+  /**
+   * @param localPath - local path to classify.
+   * @returns the longest matching anchor, with the subpath mapped across.
+   */
+  anchorForPath(localPath: string): RemoteAnchorSummary | null {
+    let best: RemoteAnchorSummary | undefined
+    for (const anchor of this.anchorsByDir.values()) {
+      if (localPath === anchor.dir || localPath.startsWith(`${anchor.dir}/`)) {
+        if (best === undefined || anchor.dir.length > best.dir.length) best = anchor
+      }
+    }
+    if (best === undefined) return null
+    const suffix = localPath.slice(best.dir.length)
+    return { ...best, remotePath: suffix === '' ? best.remotePath : `${best.remotePath}${suffix}` }
+  }
+}
+
+/** An exec fake whose answers a test controls per call. */
+class FakeExec implements ExecPort {
+  readonly calls: ExecCommandInput[] = []
+  /** When set, produces the result for each call. */
+  respond: ((input: ExecCommandInput) => ExecCommandResult) | undefined
+  /** When set, the execution itself fails with this operational error. */
+  failWith: Error | undefined
+
+  /**
+   * @param input - the command requested.
+   * @returns a successful echo unless `respond` says otherwise.
+   */
+  async execute(input: ExecCommandInput): Promise<ExecCommandResult> {
+    this.calls.push(input)
+    if (this.failWith !== undefined) throw this.failWith
+    if (this.respond !== undefined) return this.respond(input)
+    return {
+      ok: true,
+      cwd: input.cwd,
+      ...(input.remote === undefined ? {} : { remote: input.remote }),
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      aborted: false,
+      durationMs: 1200,
+      stdout: 'hello\n',
+      stderr: '',
+    }
+  }
+}
+
 /** One running server plus the fake behind it. */
 interface Harness {
   readonly server: InboxHttpServer
@@ -229,12 +340,21 @@ interface Harness {
  * @param options - heartbeat override for tests that must observe pings.
  * @returns the server, its discovery file, and the fake.
  */
-async function startServer(port: FakePort, options: { pingIntervalMs?: number } = {}): Promise<Harness> {
+async function startServer(
+  port: FakePort,
+  options: { pingIntervalMs?: number; remote?: FakeRemote; exec?: FakeExec } = {},
+): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-skill-cli-'))
   created.push(dir)
   const endpointFile = join(dir, 'server.json')
   const server = new InboxHttpServer({
-    createEngine: () => new WorkerEngine({ port, config: () => TEST_CONFIG, logger }),
+    createEngine: () => new WorkerEngine({
+      port,
+      config: () => TEST_CONFIG,
+      logger,
+      ...(options.remote === undefined ? {} : { remoteDevelopment: options.remote }),
+      ...(options.exec === undefined ? {} : { exec: options.exec }),
+    }),
     endpointFile: () => endpointFile,
     logger,
     ...(options.pingIntervalMs === undefined ? {} : { pingIntervalMs: options.pingIntervalMs }),
@@ -1202,6 +1322,372 @@ test('dispatch reads a multi-line work order from stdin', async () => {
   assert.equal(result.code, 0, result.stderr)
   assert.match(port.prompts[0]?.prompt ?? '', /First line\.\nSecond line\./u)
   assert.equal(port.prompts[0]?.mode, 'read-only')
+})
+
+test('remotes lists machines and anchors as tables, and reports unavailable plainly', async () => {
+  const bare = await startServer(new FakePort())
+  const unavailable = await runCli(['remotes', '--endpoint', bare.endpointFile])
+  assert.equal(unavailable.code, 0, unavailable.stderr)
+  assert.equal(unavailable.stdout.trim(), 'remotes: unavailable')
+  const unavailableJson = await runCli(['remotes', '--endpoint', bare.endpointFile, '--json'])
+  assert.equal(unavailableJson.code, 0, unavailableJson.stderr)
+  const barePayload = jsonOf(unavailableJson)
+  assert.equal(barePayload.available, false)
+  assert.deepEqual(barePayload.machines, [])
+  assert.deepEqual(barePayload.anchors, [])
+
+  const remote = new FakeRemote()
+  remote.ensureAnchor('build-box', '/srv/app')
+  const harness = await startServer(new FakePort(), { remote })
+  const listing = await runCli(['remotes', '--endpoint', harness.endpointFile])
+  assert.equal(listing.code, 0, listing.stderr)
+  assert.match(listing.stdout, /^machines: 2$/mu)
+  assert.match(listing.stdout, /^id \| name \| target \| workspace$/mu)
+  assert.match(listing.stdout, /^build-box \| Build Box \| root@1\.2\.3\.4 \| \/srv$/mu)
+  assert.match(listing.stdout, /^gpu \| GPU \| dev@gpu\.local:2222 \| \/home\/dev$/mu)
+  assert.match(listing.stdout, /^anchors: 1$/mu)
+  assert.match(listing.stdout, /^target \| dir$/mu)
+  assert.match(listing.stdout, /^root@1\.2\.3\.4:\/srv\/app \| \/anchors\/build-box\/srv\/app$/mu)
+
+  const asJson = await runCli(['remotes', '--endpoint', harness.endpointFile, '--json'])
+  assert.equal(asJson.code, 0, asJson.stderr)
+  const payload = jsonOf(asJson)
+  assert.equal(payload.available, true)
+  assert.equal((payload.machines as unknown[]).length, 2)
+  assert.equal((payload.anchors as unknown[]).length, 1)
+})
+
+test('dispatch --remote runs in the ensured anchor and refuses flag combinations', async () => {
+  const port = new FakePort()
+  const remote = new FakeRemote()
+  const harness = await startServer(port, { remote })
+  const cwd = await makeCwd()
+
+  const result = await runCli([
+    'dispatch',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'build-box:/srv/app',
+    '--mode', 'edit',
+    '--body', 'Work on the remote tree.',
+    '--task-id', 'remote-1',
+    '--checkpoint', '10',
+  ])
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /^done task=remote-1 sid=session-1 \d+s$/mu)
+  assert.deepEqual(port.created, ['/anchors/build-box/srv/app'])
+
+  // The SSH-coordinate spelling splits at the first `:/` just the same.
+  const byCoordinate = await runCli([
+    'dispatch',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'root@1.2.3.4:22:/srv/other',
+    '--body', 'Another remote directory.',
+    '--task-id', 'remote-2',
+    '--no-wait',
+  ])
+  assert.equal(byCoordinate.code, 0, byCoordinate.stderr)
+  await waitUntil(() => taskState(harness, 'remote-2') === 'finished', 'the coordinate task to finish')
+  assert.deepEqual(port.created, ['/anchors/build-box/srv/app', '/anchors/build-box/srv/other'])
+
+  const both = await runCli([
+    'dispatch',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--remote', 'build-box:/srv/app',
+    '--body', 'Ambiguous.',
+  ])
+  assert.equal(both.code, 2)
+  assert.match(both.stderr, /exactly one of --cwd/u)
+
+  const neither = await runCli([
+    'dispatch',
+    '--endpoint', harness.endpointFile,
+    '--body', 'Nowhere.',
+  ])
+  assert.equal(neither.code, 2)
+  assert.match(neither.stderr, /exactly one of --cwd/u)
+
+  const malformed = await runCli([
+    'dispatch',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'no-slash-after-colon',
+    '--body', 'Malformed.',
+  ])
+  assert.equal(malformed.code, 2)
+  assert.match(malformed.stderr, /--remote must be/u)
+  assert.equal(port.created.length, 2)
+})
+
+test('exec prints the verdict line and raw streams, and mirrors the exit code', async () => {
+  const exec = new FakeExec()
+  const harness = await startServer(new FakePort(), { exec })
+  const cwd = await makeCwd()
+
+  const ran = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+  ], 'echo hello')
+  assert.equal(ran.code, 0, ran.stderr)
+  assert.match(ran.stdout, /^ok exit=0 1\.2s$/mu)
+  assert.match(ran.stdout, /^---$/mu)
+  assert.ok(ran.stdout.includes('hello\n'), ran.stdout)
+  assert.equal(exec.calls[0]?.command, 'echo hello')
+  assert.equal(exec.calls[0]?.mode, 'read-only')
+  assert.equal(exec.calls[0]?.timeoutMs, 30_000)
+
+  const script = join(cwd, 'script.sh')
+  await writeFile(script, 'echo hello world\n', 'utf8')
+  const fromFile = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--mode', 'edit',
+    '--timeout', '5',
+    '--command-file', script,
+  ])
+  assert.equal(fromFile.code, 0, fromFile.stderr)
+  assert.equal(exec.calls[1]?.command, 'echo hello world\n')
+  assert.equal(exec.calls[1]?.mode, 'edit')
+  assert.equal(exec.calls[1]?.timeoutMs, 5000)
+
+  exec.respond = input => ({
+    ok: false,
+    cwd: input.cwd,
+    exitCode: 3,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    durationMs: 250,
+    stdout: '',
+    stderr: 'boom\n',
+  })
+  const failed = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+  ], 'false')
+  assert.equal(failed.code, 1)
+  assert.match(failed.stdout, /^error exit=3 0\.3s$/mu)
+  assert.match(failed.stdout, /^\[stderr\]$/mu)
+  assert.ok(failed.stdout.includes('boom'), failed.stdout)
+
+  exec.respond = undefined
+  const asJson = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--json',
+  ], 'echo hello')
+  assert.equal(asJson.code, 0, asJson.stderr)
+  const payload = jsonOf(asJson)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.exitCode, 0)
+  assert.equal(payload.stdout, 'hello\n')
+})
+
+test('exec --remote annotates the verdict line with the remote target', async () => {
+  const remote = new FakeRemote()
+  const exec = new FakeExec()
+  const harness = await startServer(new FakePort(), { remote, exec })
+
+  const ran = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'dev@gpu.local:/home/dev/app',
+  ], 'pwd')
+  assert.equal(ran.code, 0, ran.stderr)
+  assert.match(ran.stdout, /^ok exit=0 1\.2s \[remote=dev@gpu\.local:2222:\/home\/dev\/app\]$/mu)
+  assert.equal(exec.calls[0]?.cwd, '/anchors/gpu/home/dev/app')
+
+  const asJson = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'build-box:/srv/app',
+    '--json',
+  ], 'pwd')
+  assert.equal(asJson.code, 0, asJson.stderr)
+  const payload = jsonOf(asJson)
+  assert.equal(payload.remote, 'root@1.2.3.4:/srv/app')
+  assert.equal(payload.cwd, '/anchors/build-box/srv/app')
+})
+
+test('exec refuses malformed command lines with exit 2 before any command runs', async () => {
+  const exec = new FakeExec()
+  const harness = await startServer(new FakePort(), { exec })
+  const cwd = await makeCwd()
+
+  const neither = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+  ], 'echo hi')
+  assert.equal(neither.code, 2)
+  assert.match(neither.stderr, /exactly one of --cwd/u)
+
+  const both = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--remote', 'build-box:/srv/app',
+  ], 'echo hi')
+  assert.equal(both.code, 2)
+  assert.match(both.stderr, /exactly one of --cwd/u)
+
+  const noCommand = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+  ])
+  assert.equal(noCommand.code, 2)
+  assert.match(noCommand.stderr, /requires a command/u)
+  assert.match(noCommand.stderr, /stdin|--command-file/u)
+
+  const badMode = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--mode', 'god',
+  ], 'echo hi')
+  assert.equal(badMode.code, 2)
+  assert.match(badMode.stderr, /--mode must be one of/u)
+
+  // Inline commands are refused whatever spelling carried them: the script
+  // must arrive whole, via stdin or a file, never flattened by a shell.
+  const positional = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--',
+    'echo',
+    'hi',
+  ], 'echo hi')
+  assert.equal(positional.code, 2)
+  assert.match(positional.stderr, /stdin|--command-file/u)
+
+  const inline = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--command', 'echo hi',
+  ])
+  assert.equal(inline.code, 2)
+  assert.match(inline.stderr, /stdin|--command-file/u)
+
+  const missingFile = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--command-file', join(cwd, 'no-such-script.sh'),
+  ])
+  assert.equal(missingFile.code, 2)
+  assert.match(missingFile.stderr, /--command-file/u)
+  assert.deepEqual(exec.calls, [])
+})
+
+test('exec --max-chars caps text output with a hint while --json stays lossless', async () => {
+  const exec = new FakeExec()
+  const long = 'x'.repeat(20_000)
+  exec.respond = input => ({
+    ok: true,
+    cwd: input.cwd,
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    durationMs: 10,
+    stdout: long,
+    stderr: '',
+  })
+  const harness = await startServer(new FakePort(), { exec })
+  const cwd = await makeCwd()
+
+  const capped = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+  ], 'echo long')
+  assert.equal(capped.code, 0, capped.stderr)
+  assert.match(capped.stdout, /^ok exit=0 /mu)
+  assert.ok(
+    capped.stdout.includes('…[truncated, pass --max-chars 16000 or --json for full output]'),
+    capped.stdout.slice(0, 200),
+  )
+  assert.ok(capped.stdout.trim().length <= 16000, String(capped.stdout.trim().length))
+  assert.ok(!capped.stdout.includes(long))
+
+  const small = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--max-chars', '2000',
+  ], 'echo long')
+  assert.equal(small.code, 0, small.stderr)
+  assert.ok(small.stdout.includes('pass --max-chars 2000 or --json'), small.stdout.slice(0, 200))
+  assert.ok(small.stdout.trim().length <= 2000, String(small.stdout.trim().length))
+
+  const asJson = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--json',
+  ], 'echo long')
+  assert.equal(asJson.code, 0, asJson.stderr)
+  assert.equal(jsonOf(asJson).stdout, long)
+})
+
+test('exec surfaces a 502 exec_failed operational error and exits 2', async () => {
+  const exec = new FakeExec()
+  exec.failWith = new Error("cannot use remote working directory '/missing': No such file or directory")
+  const harness = await startServer(new FakePort(), { exec })
+  const cwd = await makeCwd()
+
+  const ran = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+  ], 'echo hi')
+  assert.equal(ran.code, 2)
+  assert.match(ran.stderr, /cannot use remote working directory/u)
+
+  const asJson = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--cwd', cwd,
+    '--json',
+  ], 'echo hi')
+  assert.equal(asJson.code, 2)
+  const payload = jsonOf(asJson)
+  assert.equal(payload.stage, 'unreachable')
+  assert.match(String(payload.error), /cannot use remote working directory/u)
+})
+
+test('sessions shows the remote target in place of the anchor cwd', async () => {
+  const port = new FakePort()
+  port.statuses.set('s1', 'idle')
+  port.measurement = { contextTokens: 1000, contextWindow: 4000 }
+  const remote = new FakeRemote()
+  const ensured = remote.ensureAnchor('build-box', '/srv/app')
+  port.summaries = [
+    { session_id: 's1', state: 'idle', cwd: ensured.dir },
+    { session_id: 's2', state: 'idle', cwd: '/work/local' },
+  ]
+  const harness = await startServer(port, { remote })
+
+  const listing = await runCli(['sessions', '--endpoint', harness.endpointFile])
+  assert.equal(listing.code, 0, listing.stderr)
+  assert.match(listing.stdout, /^s1 \| idle \| 0 \| root@1\.2\.3\.4:\/srv\/app$/mu)
+  assert.match(listing.stdout, /^s2 \| idle \| 0 \| \/work\/local$/mu)
+
+  const asJson = await runCli(['sessions', '--endpoint', harness.endpointFile, '--json'])
+  assert.equal(asJson.code, 0, asJson.stderr)
+  const sessions = jsonOf(asJson).sessions as Record<string, unknown>[]
+  assert.equal(sessions[0]?.remote, 'root@1.2.3.4:/srv/app')
+  assert.equal(sessions[0]?.cwd, '/anchors/build-box/srv/app')
+  assert.equal(sessions[1]?.remote, undefined)
+
+  const one = await runCli(['session', 's1', '--endpoint', harness.endpointFile])
+  assert.equal(one.code, 0, one.stderr)
+  assert.match(one.stdout, /remote=root@1\.2\.3\.4:\/srv\/app/u)
 })
 
 /**

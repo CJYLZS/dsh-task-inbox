@@ -46,9 +46,16 @@ node <skill-dir>/scripts/dsh-inbox.mjs dispatch \
   --mode edit \
   --checkpoint 300 \
   --body-file /path/to/task.txt
+
+# Or target a remote workspace managed by dsh-remote-development (auto-resolves/creates anchor):
+node <skill-dir>/scripts/dsh-inbox.mjs dispatch \
+  --remote "build-box:/srv/app" \
+  --mode edit \
+  --checkpoint 300 \
+  --body-file /path/to/task.txt
 ```
 
-- `--cwd <abs-path>` (**required**): absolute working directory and sandbox boundary for `read-only` / `edit`.
+- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (**one required**, mutually exclusive): absolute local working directory (and sandbox boundary for `read-only` / `edit`), or `<machine>:<remotePath>` resolved via `dsh-remote-development` (`machine` matches id, name, `user@host:port`, `user@host`, or unique host; `<remotePath>` must start with `/`).
 - `--mode read-only|edit|full-access` (default: `read-only`): enforced both in prompt and DSH session sandbox:
   - `read-only` → `read-only` (no writes).
   - `edit` → `workspace-write` (writes confined to `--cwd`).
@@ -69,12 +76,13 @@ node <skill-dir>/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
 
 Subscribes to the task's SSE stream without creating a new task. Use after `--no-wait` or after a checkpoint (`3`) when you decide to keep waiting. If the task already finished, returns the final result immediately (`0`/`1`).
 
-### 4. Query tasks and sessions (read-only)
+### 4. Query tasks, sessions, and remotes (read-only)
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs task <task-id> [--limit 5] [--window-sec 0]
 node <skill-dir>/scripts/dsh-inbox.mjs sessions
 node <skill-dir>/scripts/dsh-inbox.mjs session <session-id>
+node <skill-dir>/scripts/dsh-inbox.mjs remotes
 ```
 
 - `task`: reports `unknown`, `queued`, `running` (with `progress`), or `finished` (with result fields, context level, and body). While `running`, `progress` carries:
@@ -86,10 +94,39 @@ node <skill-dir>/scripts/dsh-inbox.mjs session <session-id>
   - `window_sec`, `omitted_entries`, and `recent`: sampled assistant text only (never reasoning or tool output), capped at 300 chars/entry.
   - Live `context_tokens` / `context_window` / `context_ratio` when measurable, and `pending_approval` / `pending_question` while blocked on one.
   - `--limit` caps samples (default `5`, max `20`); `--window-sec` restricts to the last N seconds (`0` = whole turn).
-- `sessions`: lists active/known sessions on the worker with status, `cwd`, and context usage.
-- `session <session-id>`: probes one session's live state (`idle`, `running`, or `cold`) and context usage without waking a cold session.
+- `sessions`: lists active/known sessions on the worker with status, `cwd` (showing `user@host:remotePath` for remote anchors), and context usage.
+- `session <session-id>`: probes one session's live state (`idle`, `running`, or `cold`), context usage, and `remote` target (when on a remote anchor) without waking a cold session.
+- `remotes`: lists SSH machines and existing remote anchors exposed by `dsh-remote-development` (or `remotes: unavailable` if not installed).
 
-### 5. Answer a permission approval
+### 5. Direct command execution without LLM (`exec`)
+
+```sh
+# POSIX shell (bash / zsh) — batch related checks in one call via heredoc:
+node <skill-dir>/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app" <<'EOF'
+git status -s
+git log -n 5 --oneline
+EOF
+
+# PowerShell — use a single-quoted here-string (@' ... '@) piped to stdin:
+@'
+git status -s
+git log -n 5 --oneline
+'@ | node <skill-dir>/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app"
+
+# Or read a script file (works identically on any shell):
+node <skill-dir>/scripts/dsh-inbox.mjs exec --cwd "/abs/path/to/repo" --mode edit --timeout 60 --command-file check.sh
+```
+
+Runs a command directly through DSH's `ctx.shell` with zero LLM cost — ideal for remote reconnaissance before dispatching or independent verification (`git diff`, tests, builds) in workspaces managed by `dsh-remote-development`.
+
+- **Command input (stdin or `--command-file <path>` only)**: inline command args are intentionally unsupported to avoid shell quoting issues; batch multiple related read-only checks into one multi-line script instead of running many single-command round-trips.
+- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive).
+- `--mode read-only|edit|full-access` (default: `read-only`).
+- `--timeout <sec>` (default: `30`, range `1`–`600`).
+- `--max-chars <n>` (default: `16000`): truncates combined `stdout`/`stderr` in default text output to protect context (`--json` always returns lossless full output).
+- Exits `0` if command exited `0`, `1` on non-zero exit / timeout / abort, `2` on unreachable, `exec_failed` (e.g. SSH connect or remote `cd` failure), or CLI usage error.
+
+### 6. Answer a permission approval
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs approve <approval-id> --wait
@@ -99,7 +136,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs reject <approval-id> --wait --reason "out
 - `--wait`: once accepted, immediately resume waiting on the task's SSE stream (`0`/`1`/`3`/`4`/`5`).
 - `--reason <text>`: recorded on the decision.
 
-### 6. Answer a user question or plan review
+### 7. Answer a user question or plan review
 
 ```sh
 # Single-question shortcuts (auto-resolves question id via GET /v1/questions/<id>):
@@ -118,7 +155,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --cancel --reason "p
 - Every question ID must be answered once. Invalid batches exit `1` and keep the question pending, so fix and retry the same `<question-id>`.
 - `--wait` resumes waiting on the task's SSE stream (`0`/`1`/`3`/`4`/`5`).
 
-### 7. Cancel a task
+### 8. Cancel a task
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs cancel <task-id> --reason "off track: editing wrong module"

@@ -26,6 +26,20 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { dirname } from 'node:path'
 import type { AskUserQuestionAnswerItem } from './question.ts'
+import { TASK_MODES, type TaskMode } from './protocol.ts'
+import {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS,
+  MIN_EXEC_TIMEOUT_MS,
+  isShellUnavailableError,
+  type ExecCommandInput,
+  type ExecCommandResult,
+} from './exec.ts'
+import {
+  formatRemoteTarget,
+  isRemoteDevelopmentUnavailable,
+  type RemoteTargetInput,
+} from './remote.ts'
 import type {
   ApprovalDecisionInput,
   EngineApprovalDecision,
@@ -576,6 +590,16 @@ export class InboxHttpServer {
         if (!methodAllowed(res, method, ['GET'])) return
         sendJson(res, 200, this.statusPayload())
         return
+      case 'remotes':
+        if (segments.length !== 2) break
+        if (!methodAllowed(res, method, ['GET'])) return
+        sendJson(res, 200, await engine.listRemotes())
+        return
+      case 'exec':
+        if (segments.length !== 2) break
+        if (!methodAllowed(res, method, ['POST'])) return
+        await this.exec(engine, req, res)
+        return
       case 'tasks':
         await this.taskRoute(engine, req, res, segments, url)
         return
@@ -838,12 +862,167 @@ export class InboxHttpServer {
       sendJson(res, 400, { ok: false, code: 'invalid_request', error: 'body must be a JSON object describing a task' })
       return
     }
-    const result = engine.submitTask(body.value as unknown as SubmitTaskInput)
+    // A `remote` target is resolved here, before submission, because this
+    // surface can await the anchor while `submitTask` is synchronous: the
+    // engine then receives the anchor directory as an ordinary `cwd` and
+    // validates it exactly like a directly named one. A body naming both
+    // `cwd` and `remote` is left for the engine to refuse, in one place.
+    let input = body.value as unknown as SubmitTaskInput
+    if (body.value.remote !== undefined && body.value.cwd === undefined) {
+      const remote = body.value.remote as RemoteTargetInput
+      try {
+        const ensured = await engine.ensureRemoteAnchor(remote)
+        const { remote: _named, ...rest } = input
+        input = { ...rest, cwd: ensured.dir }
+      } catch (error) {
+        if (isRemoteDevelopmentUnavailable(error)) {
+          sendJson(res, 400, { ok: false, code: 'remote-development-unavailable', error: describe(error) })
+          return
+        }
+        sendJson(res, 400, { ok: false, code: 'invalid_request', error: describe(error) })
+        return
+      }
+    }
+    const result = engine.submitTask(input)
     if (result.ok) {
       sendJson(res, 202, { taskId: result.taskId, state: result.state })
       return
     }
     sendJson(res, result.code === 'duplicate_task_id' ? 409 : 400, result)
+  }
+
+  /**
+   * Run one command directly, with no model turn.
+   *
+   * Validation runs before any host is touched, and in an order a caller can
+   * act on: exactly one of `cwd` / `remote`, a non-empty command, a known
+   * mode, a timeout inside the accepted range. Only then is a remote target
+   * resolved to its anchor directory, the directory annotated with its remote
+   * target when it sits under an anchor, and the command executed through the
+   * engine's exec port. A mounted-shell absence is the one `503` here; every
+   * refusal caused by the request itself is a `400`.
+   * @param engine - worker to execute through.
+   * @param req - incoming request.
+   * @param res - response to write.
+   */
+  private async exec(engine: WorkerEngine, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const invalid = (error: string): void => {
+      sendJson(res, 400, { ok: false, code: 'invalid_request', error })
+    }
+    const body = await this.readJson(req)
+    if (!body.ok) {
+      sendJson(res, body.status, { error: body.error })
+      return
+    }
+    if (!isRecord(body.value)) {
+      invalid('body must be a JSON object describing a command execution')
+      return
+    }
+    const value = body.value
+    const hasCwd = value.cwd !== undefined
+    const hasRemote = value.remote !== undefined
+    if (hasCwd === hasRemote) {
+      invalid('exactly one of "cwd" or "remote" is required; they are mutually exclusive')
+      return
+    }
+    if (hasCwd && (typeof value.cwd !== 'string' || value.cwd.trim() === '')) {
+      invalid('"cwd" must be a non-empty string')
+      return
+    }
+    let remote: RemoteTargetInput | undefined
+    if (hasRemote) {
+      if (!isRecord(value.remote) || typeof value.remote.machine !== 'string'
+        || value.remote.machine.trim() === '' || typeof value.remote.path !== 'string'
+        || value.remote.path.trim() === '') {
+        invalid('"remote" must be an object with non-empty string "machine" and "path"')
+        return
+      }
+      remote = { machine: value.remote.machine, path: value.remote.path }
+    }
+    if (typeof value.command !== 'string' || value.command.trim() === '') {
+      invalid('"command" must be a non-empty string')
+      return
+    }
+    let mode: TaskMode = 'read-only'
+    if (value.mode !== undefined) {
+      if (typeof value.mode !== 'string' || !TASK_MODES.some(candidate => candidate === value.mode)) {
+        invalid(`"mode" must be one of ${TASK_MODES.join(' | ')}, got ${JSON.stringify(value.mode)}`)
+        return
+      }
+      mode = value.mode as TaskMode
+    }
+    let timeoutMs = DEFAULT_EXEC_TIMEOUT_MS
+    if (value.timeoutMs !== undefined) {
+      if (typeof value.timeoutMs !== 'number' || !Number.isFinite(value.timeoutMs)
+        || !Number.isInteger(value.timeoutMs)
+        || value.timeoutMs < MIN_EXEC_TIMEOUT_MS || value.timeoutMs > MAX_EXEC_TIMEOUT_MS) {
+        invalid(
+          `"timeoutMs" must be an integer from ${String(MIN_EXEC_TIMEOUT_MS)} to ${String(MAX_EXEC_TIMEOUT_MS)},`
+          + ` got ${JSON.stringify(value.timeoutMs)}`,
+        )
+        return
+      }
+      timeoutMs = value.timeoutMs
+    }
+
+    let cwd = hasCwd ? value.cwd as string : ''
+    let ensuredRemote: string | undefined
+    if (remote !== undefined) {
+      try {
+        const ensured = await engine.ensureRemoteAnchor(remote)
+        cwd = ensured.dir
+        ensuredRemote = formatRemoteTarget({
+          username: ensured.machine.username,
+          host: ensured.machine.host,
+          port: ensured.machine.port,
+          remotePath: ensured.remotePath,
+        })
+      } catch (error) {
+        if (isRemoteDevelopmentUnavailable(error)) {
+          sendJson(res, 400, { ok: false, code: 'remote-development-unavailable', error: describe(error) })
+          return
+        }
+        invalid(describe(error))
+        return
+      }
+    }
+    const annotated = engine.remoteTargetForPath(cwd) ?? ensuredRemote
+    // A client that gives up mid-command abandons the execution with it,
+    // exactly as a session read abandons its measurement.
+    const attempt = new AbortController()
+    res.on('close', () => { attempt.abort() })
+    let result: ExecCommandResult
+    try {
+      const input: ExecCommandInput = {
+        cwd,
+        command: value.command,
+        mode,
+        timeoutMs,
+        ...(annotated === undefined ? {} : { remote: annotated }),
+        signal: attempt.signal,
+      }
+      result = await engine.runExec(input)
+    } catch (error) {
+      if (isShellUnavailableError(error)) {
+        sendJson(res, 503, { ok: false, code: 'shell-unavailable', error: describe(error) })
+        return
+      }
+      // A client that has already gone away cannot be answered, and the
+      // abort it triggered is why the execution failed: there is nobody to
+      // report to, and logging a dead client's disconnect as a failure
+      // would only bury real ones.
+      if (res.writableEnded || res.destroyed) return
+      // Every other failure here is operational, not internal: an SSH
+      // connect timeout, an auth or host-key refusal, a remote directory
+      // that does not exist, a machine that is not configured. The caller
+      // can act on the real cause, so it is passed through as the refused
+      // exec's reason instead of a generic internal error.
+      this.options.logger.warn(`dsh-task-inbox: exec failed: ${describe(error)}`)
+      sendJson(res, 502, { ok: false, code: 'exec_failed', error: describe(error) })
+      return
+    }
+    if (res.writableEnded || res.destroyed) return
+    sendJson(res, 200, result)
   }
 
   /**

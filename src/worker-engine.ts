@@ -56,6 +56,22 @@ import {
   type AskUserQuestionItem,
 } from './question.ts'
 import { TaskQueue } from './queue.ts'
+import {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  ShellUnavailableError,
+  type ExecCommandInput,
+  type ExecCommandResult,
+  type ExecPort,
+} from './exec.ts'
+import {
+  RemoteDevelopmentUnavailableError,
+  formatRemoteTarget,
+  type EnsureAnchorResult,
+  type RemoteAnchorSummary,
+  type RemoteDevelopmentPort,
+  type RemoteMachineSummary,
+  type RemoteTargetInput,
+} from './remote.ts'
 
 /** Finished results a worker keeps when configuration does not say. */
 export const DEFAULT_MAX_FINISHED_TASKS = 200
@@ -118,6 +134,21 @@ export interface WorkerEngineOptions {
   readonly config: () => WorkerEngineConfig
   /** Non-fatal problem reporting. */
   readonly logger: WorkerEngineLogger
+  /**
+   * Remote-development capabilities, when the composition mounts them.
+   *
+   * Optional because the service is a sibling plugin's, not this one's: absent
+   * means `GET /v1/remotes` reports unavailable and a task or exec naming a
+   * `remote` is refused, while local work is unaffected.
+   */
+  readonly remoteDevelopment?: RemoteDevelopmentPort
+  /**
+   * Direct command execution, when the composition mounts a shell service.
+   *
+   * Optional for the same reason: absent means `POST /v1/exec` answers `503`
+   * while dispatched tasks keep running through the session port.
+   */
+  readonly exec?: ExecPort
 }
 
 /**
@@ -130,8 +161,20 @@ export interface WorkerEngineOptions {
 export interface SubmitTaskInput {
   /** Task identity; a safe file-id-shaped id is generated when omitted. */
   readonly id?: string
-  /** Absolute directory the work happens in; the session's sandbox boundary. */
-  readonly cwd: string
+  /**
+   * Absolute directory the work happens in; the session's sandbox boundary.
+   *
+   * Required unless `remote` is given instead — exactly one of the two names
+   * where the work happens.
+   */
+  readonly cwd?: string
+  /**
+   * Remote machine and path to work on, as an alternative to `cwd`.
+   *
+   * The anchor the remote-development service ensures for that target becomes
+   * the task's `cwd`; naming both `cwd` and `remote` is refused.
+   */
+  readonly remote?: RemoteTargetInput
   /** Exact conversation to continue, or empty/absent to open a new one. */
   readonly session_id?: string
   /** Requested behaviour: carried into the prompt and applied as the sandbox mode. */
@@ -143,7 +186,7 @@ export interface SubmitTaskInput {
 }
 
 /** Why a submission was refused before it reached a lane. */
-export type SubmitTaskFailureCode = 'duplicate_task_id' | 'invalid_request'
+export type SubmitTaskFailureCode = 'duplicate_task_id' | 'invalid_request' | 'remote-development-unavailable'
 
 /** What became of one submission. */
 export type SubmitTaskResult =
@@ -224,12 +267,27 @@ export interface SessionView {
   readonly session_id: string
   /** Live turn state, or `cold` when this process holds no Agent for it. */
   readonly state: 'idle' | 'running' | 'cold'
+  /**
+   * Remote target (`user@host:/path`) when the conversation's directory sits
+   * under a remote anchor; absent for every local conversation.
+   */
+  readonly remote?: string
   /** Estimated tokens the next request would cost. */
   readonly context_tokens?: number
   /** Routed context-window capacity, when known. */
   readonly context_window?: number
   /** How full the window is, as a three-decimal fraction, when both figures are known. */
   readonly context_ratio?: number
+}
+
+/** What `GET /v1/remotes` reports: whether remotes exist, and what they are. */
+export interface RemotesResult {
+  /** Whether a remote-development service is mounted in this composition. */
+  readonly available: boolean
+  /** Configured machines, secret-free; empty when unavailable. */
+  readonly machines: readonly RemoteMachineSummary[]
+  /** Anchors ensured so far, joined with their machines; empty when unavailable. */
+  readonly anchors: readonly RemoteAnchorSummary[]
 }
 
 /** One permission request waiting for the orchestrator. */
@@ -607,9 +665,11 @@ export class WorkerEngine {
     const tokens = measurement?.contextTokens
     const window = measurement?.contextWindow
     const ratio = contextRatio(tokens, window)
+    const remote = this.remoteTargetForSession(sessionId)
     return {
       session_id: sessionId,
       state: live ?? 'cold',
+      ...(remote === undefined ? {} : { remote }),
       ...(tokens === undefined ? {} : { context_tokens: tokens }),
       ...(window === undefined ? {} : { context_window: window }),
       ...(ratio === undefined ? {} : { context_ratio: ratio }),
@@ -621,10 +681,165 @@ export class WorkerEngine {
    *
    * A port with no enumeration has none; the empty list is the honest answer for
    * a deployment that cannot see its own live sessions, not a failure.
+   *
+   * A conversation rooted under a remote anchor carries that anchor's remote
+   * target, derived from its recorded `cwd` on every listing so a hot-reloaded
+   * remote service is never stale.
    * @returns one summary per live conversation.
    */
   listSessions(): readonly SessionSummary[] {
-    return this.options.port.listSessions?.() ?? []
+    const summaries = this.options.port.listSessions?.() ?? []
+    return summaries.map((summary) => {
+      if (summary.remote !== undefined || summary.cwd === undefined) return summary
+      const remote = this.remoteTargetForPath(summary.cwd)
+      return remote === undefined ? summary : { ...summary, remote }
+    })
+  }
+
+  /**
+   * Report the configured remote machines and anchors.
+   *
+   * Unavailable is a normal answer, not a failure: a composition without the
+   * remote-development plugin has no remotes, and a caller asking is told so
+   * once, in one boolean, rather than by an error it must special-case.
+   * @returns whether remotes exist, and their secret-free summaries.
+   */
+  listRemotes(): RemotesResult {
+    const port = this.options.remoteDevelopment
+    if (port === undefined || port.isAvailable?.() === false) {
+      return { available: false, machines: [], anchors: [] }
+    }
+    const machines = port.listMachines()
+    const anchors = port.listAnchors()
+    return {
+      available: true,
+      machines: Array.isArray(machines) ? machines : [],
+      anchors: Array.isArray(anchors) ? anchors : [],
+    }
+  }
+
+  /**
+   * Ensure the anchor for one remote target and report where it landed.
+   *
+   * Awaited even though the service is synchronous, so a transport resolving
+   * a `remote` target before submission accepts either shape. An unmounted
+   * service is a {@link RemoteDevelopmentUnavailableError}, which the transport
+   * answers as its own refusal rather than a generic invalid request.
+   * @param remote - machine query and absolute remote path.
+   * @returns the ensured anchor: local directory, remote path, and machine.
+   * @throws when the target is malformed, no service is mounted, or the
+   *   service refuses the machine or path.
+   */
+  async ensureRemoteAnchor(remote: RemoteTargetInput): Promise<EnsureAnchorResult> {
+    const machine = typeof remote?.machine === 'string' ? remote.machine.trim() : ''
+    const path = typeof remote?.path === 'string' ? remote.path.trim() : ''
+    if (machine === '' || path === '') {
+      throw new Error('remote must name a non-empty "machine" and a non-empty "path"')
+    }
+    const port = this.options.remoteDevelopment
+    if (port === undefined || port.isAvailable?.() === false) {
+      throw new RemoteDevelopmentUnavailableError(
+        'remote-development-unavailable: the remote-development service'
+        + ' (dsh-remote-development) is not mounted in this composition',
+      )
+    }
+    const ensured = await port.ensureAnchor(machine, path)
+    if (ensured === null || typeof ensured !== 'object'
+      || typeof ensured.dir !== 'string' || ensured.dir === '') {
+      throw new Error('remote-development ensureAnchor did not return an anchor directory')
+    }
+    return ensured
+  }
+
+  /**
+   * Map a local directory to the remote anchor it sits under, when it does.
+   *
+   * Every failure — no service mounted, a refusing port, a path under no
+   * anchor — reads as `null`: the callers ask only to annotate a local path,
+   * and an annotation that cannot be made must never break the read asking
+   * for it.
+   * @param localPath - local directory to classify.
+   * @returns the anchor summary, or `null` when the path is not remote.
+   */
+  anchorForPath(localPath: string): RemoteAnchorSummary | null {
+    const port = this.options.remoteDevelopment
+    if (port === undefined || port.isAvailable?.() === false) return null
+    try {
+      const anchor = port.anchorForPath(localPath)
+      if (anchor === null || typeof anchor !== 'object') return null
+      if (typeof anchor.username !== 'string' || typeof anchor.host !== 'string'
+        || typeof anchor.remotePath !== 'string' || typeof anchor.port !== 'number') return null
+      return anchor
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Render the remote target for a local directory, when it is under an anchor.
+   * @param localPath - local directory to classify.
+   * @returns `user@host:/path` text, or `undefined` for a local directory.
+   */
+  remoteTargetForPath(localPath: string): string | undefined {
+    const anchor = this.anchorForPath(localPath)
+    return anchor === null ? undefined : formatRemoteTarget(anchor)
+  }
+
+  /**
+   * Run one command directly through the exec port, with no model turn.
+   *
+   * The caller's defaults are completed here — `read-only` mode, the default
+   * exec timeout — so every port behind this one sees a fully specified
+   * request. A result that omits its directory is credited with the requested
+   * one, and a result with no remote target of its own gains the anchor target
+   * for the directory it ran in.
+   * @param input - command, directory, and limits.
+   * @returns how the command ended.
+   * @throws {@link ShellUnavailableError} when no shell service is mounted.
+   */
+  async runExec(input: ExecCommandInput): Promise<ExecCommandResult> {
+    const port = this.options.exec
+    if (port === undefined || port.isAvailable?.() === false) {
+      throw new ShellUnavailableError(
+        'shell-unavailable: cannot execute a command because no shell service'
+        + ' (@deepseek-ai/dsh-shell) is mounted in this composition',
+      )
+    }
+    const request: ExecCommandInput = {
+      cwd: input.cwd,
+      command: input.command,
+      mode: input.mode ?? 'read-only',
+      timeoutMs: input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
+      ...(input.remote === undefined ? {} : { remote: input.remote }),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    }
+    const result = typeof port.execute === 'function'
+      ? await port.execute(request)
+      : await (port.exec as NonNullable<ExecPort['exec']>)(request)
+    const remote = result.remote ?? input.remote ?? this.remoteTargetForPath(input.cwd)
+    return {
+      ...result,
+      cwd: typeof result.cwd === 'string' && result.cwd !== '' ? result.cwd : input.cwd,
+      exitCode: result.exitCode ?? null,
+      signal: result.signal ?? null,
+      timedOut: result.timedOut === true,
+      aborted: result.aborted === true,
+      durationMs: typeof result.durationMs === 'number' && Number.isFinite(result.durationMs)
+        ? result.durationMs
+        : 0,
+      stdout: typeof result.stdout === 'string' ? result.stdout : '',
+      stderr: typeof result.stderr === 'string' ? result.stderr : '',
+      ...(remote === undefined ? {} : { remote }),
+    }
+  }
+
+  /**
+   * Alias of {@link WorkerEngine.runExec} under the exec surface's own verb.
+   * @param input - command, directory, and limits.
+   * @returns how the command ended.
+   */
+  async execCommand(input: ExecCommandInput): Promise<ExecCommandResult> {
+    return await this.runExec(input)
   }
 
   /**
@@ -835,9 +1050,61 @@ export class WorkerEngine {
    * @returns the accepted task, or the refusal.
    */
   private validateSubmission(input: SubmitTaskInput): SubmissionValidation {
-    const cwd = input.cwd
-    if (typeof cwd !== 'string' || cwd === '') {
-      return { ok: false, code: 'invalid_request', error: 'cwd is required and must be a non-empty string' }
+    const hasCwd = input.cwd !== undefined
+    const hasRemote = input.remote !== undefined
+    if (hasCwd && hasRemote) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        error: 'cwd and remote are mutually exclusive; pass exactly one of them',
+      }
+    }
+    let cwd: string
+    if (hasRemote) {
+      // Resolved synchronously because the remote service is: the anchor it
+      // ensures is the local directory the task then runs in, validated below
+      // exactly like a directly named `cwd`. A transport that resolves the
+      // anchor itself (the HTTP surface, which can await) passes only `cwd`.
+      const remote = input.remote as RemoteTargetInput
+      const machine = typeof remote?.machine === 'string' ? remote.machine : ''
+      const remotePath = typeof remote?.path === 'string' ? remote.path : ''
+      if (machine.trim() === '' || remotePath.trim() === '') {
+        return {
+          ok: false,
+          code: 'invalid_request',
+          error: 'remote must name a non-empty "machine" and a non-empty "path"',
+        }
+      }
+      const port = this.options.remoteDevelopment
+      if (port === undefined || port.isAvailable?.() === false) {
+        return {
+          ok: false,
+          code: 'remote-development-unavailable',
+          error: 'remote-development-unavailable: this task names a remote machine but the'
+            + ' remote-development service (dsh-remote-development) is not mounted in this composition',
+        }
+      }
+      let dir: unknown
+      try {
+        const ensured = port.ensureAnchor(machine, remotePath) as EnsureAnchorResult | null
+        dir = ensured?.dir
+      } catch (error) {
+        return { ok: false, code: 'invalid_request', error: describe(error) }
+      }
+      if (typeof dir !== 'string' || dir === '') {
+        return {
+          ok: false,
+          code: 'invalid_request',
+          error: 'remote-development ensureAnchor did not return an anchor directory',
+        }
+      }
+      cwd = dir
+    } else {
+      const given = input.cwd
+      if (typeof given !== 'string' || given === '') {
+        return { ok: false, code: 'invalid_request', error: 'cwd is required and must be a non-empty string' }
+      }
+      cwd = given
     }
     if (cwd.includes('\0')) {
       return { ok: false, code: 'invalid_request', error: 'cwd must not contain NUL' }
@@ -1107,6 +1374,33 @@ export class WorkerEngine {
     } catch {
       return undefined
     }
+  }
+
+  /**
+   * Render the remote target one conversation was rooted under, when it was.
+   *
+   * The directory comes from the port's own per-session read when it has one,
+   * else from its listing — either way without waking a cold conversation —
+   * and a port that refuses both reads simply leaves the session unannotated.
+   * @param sessionId - conversation to classify.
+   * @returns `user@host:/path` text, or `undefined` for a local conversation.
+   */
+  private remoteTargetForSession(sessionId: string): string | undefined {
+    let cwd: string | undefined
+    try {
+      cwd = this.options.port.sessionCwd?.(sessionId)
+    } catch {
+      cwd = undefined
+    }
+    if (cwd === undefined) {
+      try {
+        const summaries = this.options.port.listSessions?.() ?? []
+        cwd = summaries.find(summary => summary.session_id === sessionId)?.cwd
+      } catch {
+        cwd = undefined
+      }
+    }
+    return cwd === undefined ? undefined : this.remoteTargetForPath(cwd)
   }
 
   /**

@@ -46,6 +46,7 @@ import {
 } from './dispatch.ts'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from './question.ts'
 import { NO_COMPACTION_BACKEND_MESSAGE, compactionFor } from './compaction.ts'
+import { createRemotePort, formatRemoteTarget } from './remote.ts'
 import { contextRatio, liveContextLevel, measureSession, type ContextMeasurement } from './measure.ts'
 import type { TaskMode } from './protocol.ts'
 import { PROGRESS_TOOL_HINT_CHARS, type StreamPhase } from './progress.ts'
@@ -464,11 +465,18 @@ export function createSessionPort(ctx: Context): SessionPort {
     liveContext(sessionId: string): ContextMeasurement | undefined {
       return liveContextLevel(ctx, sessionId)
     },
+    sessionCwd(sessionId: string): string | undefined {
+      return ctx.agents.get(sessionId as SessionId)?.session.header.cwd
+    },
     listSessions(): readonly SessionSummary[] {
       // Only live agents are enumerated: `list()` never resumes a cold
       // conversation, which is what keeps a listing from waking the whole
       // profile just to describe it. The measurement is the synchronous meter
       // read, so one listing cannot cost a projection round trip per session.
+      // The remote port is rebuilt per listing, so `ctx.get` is read now —
+      // never at composition time — and resolves however the remote plugin
+      // is currently mounted.
+      const remotePort = createRemotePort(ctx)
       return ctx.agents.list().map((agent) => {
         const sessionId = agent.session.id
         const measurement = liveContextLevel(ctx, sessionId)
@@ -476,10 +484,21 @@ export function createSessionPort(ctx: Context): SessionPort {
         const window = measurement?.contextWindow
         const ratio = contextRatio(tokens, window)
         const cwd = agent.session.header.cwd
+        let remote: string | undefined
+        if (cwd !== undefined) {
+          try {
+            const anchor = remotePort.anchorForPath(cwd)
+            if (anchor !== null) remote = formatRemoteTarget(anchor)
+          } catch {
+            // An annotation that cannot be made must not break the listing.
+            remote = undefined
+          }
+        }
         return {
           session_id: sessionId,
           state: agent.status,
           ...(cwd === undefined ? {} : { cwd }),
+          ...(remote === undefined ? {} : { remote }),
           ...(tokens === undefined ? {} : { context_tokens: tokens }),
           ...(window === undefined ? {} : { context_window: window }),
           ...(ratio === undefined ? {} : { context_ratio: ratio }),

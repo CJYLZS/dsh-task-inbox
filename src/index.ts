@@ -38,6 +38,8 @@ import {
 import { InboxHttpServer } from './http-server.ts'
 import { inboxCommand } from './command.ts'
 import { createSessionPort } from './session-port.ts'
+import { createExecPort } from './exec.ts'
+import { createRemotePort } from './remote.ts'
 import { WorkerEngine } from './worker-engine.ts'
 
 export { Config, defaultEndpointFile, plainConfig, resolveEndpointFile } from './config.ts'
@@ -66,6 +68,7 @@ export type {
   PendingApprovalPayload,
   PendingQuestionPayload,
   QuestionAnswerInput,
+  RemotesResult,
   SessionView,
   SubmitTaskFailureCode,
   SubmitTaskInput,
@@ -149,6 +152,39 @@ export type {
   SessionStatus,
   SessionSummary,
 } from './dispatch.ts'
+export {
+  RemoteDevelopmentUnavailableError,
+  createRemotePort,
+  formatRemoteTarget,
+  isRemoteDevelopmentUnavailable,
+} from './remote.ts'
+export type {
+  EnsureAnchorResult,
+  RemoteAnchorSummary,
+  RemoteDevelopmentPort,
+  RemoteMachineSummary,
+  RemoteTargetInput,
+} from './remote.ts'
+export {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS,
+  MIN_EXEC_TIMEOUT_MS,
+  ShellUnavailableError,
+  createExecPort,
+  isShellUnavailableError,
+} from './exec.ts'
+export type {
+  ExecCommandInput,
+  ExecCommandResult,
+  ExecPort,
+  ShellCollectedOutputLike,
+  ShellExecutionLike,
+  ShellExecPort,
+  ShellExecRequestLike,
+  ShellExecSpecLike,
+  ShellRunResultLike,
+  ShellSandboxPolicyLike,
+} from './exec.ts'
 
 /** Plugin identity in cordis diagnostics. */
 export const name = 'task-inbox'
@@ -188,6 +224,11 @@ export function apply(ctx: Context, config: InboxConfigInput): void {
       port: createSessionPort(ctx),
       config: resolve,
       logger,
+      // Both ports read their service through `ctx.get` on every call, so
+      // mounting, unloading, or hot-reloading either sibling plugin after
+      // this one loads never leaves a stale service behind.
+      remoteDevelopment: createRemotePort(ctx),
+      exec: createExecPort(ctx),
     }),
     endpointFile: () => resolveEndpointFile(resolve()),
     logger,

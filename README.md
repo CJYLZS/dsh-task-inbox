@@ -109,16 +109,25 @@ DSH opens a session under the matching workspace, runs the turn, and returns the
 # Worker status, running/queued tasks, and stats
 node skills/dsh-worker/scripts/dsh-inbox.mjs status
 
+# List configured SSH machines & anchors (when dsh-remote-development is installed)
+node skills/dsh-worker/scripts/dsh-inbox.mjs remotes
+
 # List active/known sessions or probe one session's live state & context usage
 node skills/dsh-worker/scripts/dsh-inbox.mjs sessions
 node skills/dsh-worker/scripts/dsh-inbox.mjs session <session-id>
 
-# Dispatch a task (--body / --body-file / stdin; --mode read-only|edit|full-access)
+# Dispatch a task (--cwd or --remote <machine>:<remotePath>; --mode read-only|edit|full-access)
 node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
   --cwd "/abs/path/to/repo" \
   --mode edit \
   --checkpoint 300 \
   --body-file task.txt
+
+# Run a direct non-LLM verification command (stdin or --command-file; supports --cwd / --remote, --max-chars)
+node skills/dsh-worker/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app" <<'EOF'
+git status -s
+git diff --stat
+EOF
 
 # Wait on an already-dispatched task via SSE (after --no-wait or checkpoint exit)
 node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
@@ -215,7 +224,9 @@ Security rules enforced on every request:
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /v1/status` | Server liveness, bound URL, `running`, `runningIds`, `queuedIds`, `last`, and counters. |
-| `POST /v1/tasks` | Submit a task (`202`). Body: `{ cwd, body, taskId?, sessionId?, mode?, compact? }`. |
+| `GET /v1/remotes` | List SSH machines and anchors exposed by `dsh-remote-development` (`available: false` when absent). |
+| `POST /v1/tasks` | Submit a task (`202`). Body: `{ cwd \| remote: { machine, path }, body, taskId?, sessionId?, mode?, compact? }`. |
+| `POST /v1/exec` | Execute a command directly via `ctx.shell` without invoking an LLM (default `read-only`). Body: `{ cwd \| remote, command, mode?, timeoutMs? }`; returns `503` if `shell` is unavailable, `502` (`exec_failed`) on SSH/runtime errors. |
 | `GET /v1/tasks/:id` | Read task state (`unknown` / `queued` / `running` with `progress` / `finished` with result). Supports `?progress_limit=&progress_window_sec=`. |
 | `GET /v1/tasks/:id/events` | SSE stream. Immediately emits `snapshot` (or `finished` if already settled), then `progress`, `approval_required`, `question_required`, `finished`, plus `: ping` every 15s. |
 | `POST /v1/tasks/:id/cancel` | Cancel a task. Body: `{ reason? }`. Returns `outcome`: `cancelled_queued`, `cancelling_running`, `already_finished`, or `unknown`. |

@@ -38,6 +38,13 @@ export interface SessionSummary {
   readonly state: SessionStatus
   /** Absolute working directory the conversation was created in, when recorded. */
   readonly cwd?: string
+  /**
+   * Remote target (`user@host:/path`) when `cwd` sits under a remote anchor.
+   *
+   * Attached by whoever can see the anchor mapping; absent for every local
+   * conversation, so a listing without remotes is byte-identical to before.
+   */
+  readonly remote?: string
   /** Estimated tokens its next request would cost. */
   readonly context_tokens?: number
   /** Upper bound of the routed model's context window. */
@@ -269,6 +276,18 @@ export interface SessionPort {
    * @returns one summary per live conversation, in registration order.
    */
   listSessions?(): readonly SessionSummary[]
+
+  /**
+   * Read the directory one live conversation was created in, without waking it.
+   *
+   * Optional for the same reason {@link SessionPort.listSessions} is: a fake
+   * port need not model it, and the worker falls back to the listing's `cwd`
+   * when it is missing. The worker uses it to recognise a conversation rooted
+   * in a remote anchor.
+   * @param sessionId - session identity.
+   * @returns the recorded directory, or `undefined` when none is readable.
+   */
+  sessionCwd?(sessionId: string): string | undefined
 }
 
 /** One finished attempt, ready to be written as a result file. */

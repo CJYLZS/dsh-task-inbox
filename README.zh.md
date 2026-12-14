@@ -113,16 +113,25 @@ DSH 会在对应工作区开启会话执行，完成后返回精简摘要与 `se
 # 查看 Worker 状态、运行中与排队中任务
 node skills/dsh-worker/scripts/dsh-inbox.mjs status
 
+# 列出已配置的远程机器与锚点（需配合 dsh-remote-development）
+node skills/dsh-worker/scripts/dsh-inbox.mjs remotes
+
 # 列出活跃/已知会话，或探测单个会话的实时状态与上下文占用
 node skills/dsh-worker/scripts/dsh-inbox.mjs sessions
 node skills/dsh-worker/scripts/dsh-inbox.mjs session <session-id>
 
-# 派单（--body / --body-file / stdin；--mode read-only|edit|full-access）
+# 派单（--cwd 或 --remote <machine>:<remotePath> 二选一；--mode read-only|edit|full-access）
 node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
   --cwd "/abs/path/to/repo" \
   --mode edit \
   --checkpoint 300 \
   --body-file task.txt
+
+# 不经 LLM 直通执行验收命令（通过 stdin 或 --command-file 传参；支持 --cwd / --remote 与 --max-chars）
+node skills/dsh-worker/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app" <<'EOF'
+git status -s
+git diff --stat
+EOF
 
 # 通过 SSE 挂起等待已有任务（用于 --no-wait 或检查点返回后继续等待）
 node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
@@ -222,7 +231,9 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求�
 | 方法与路径 | 用途 |
 | --- | --- |
 | `GET /v1/status` | 服务活性、监听地址、`running`、`runningIds`、`queuedIds`、`last` 与统计计数。 |
-| `POST /v1/tasks` | 提交任务（`202`）。Body：`{ cwd, body, taskId?, sessionId?, mode?, compact? }`。 |
+| `GET /v1/remotes` | 列出 `dsh-remote-development` 已配置的远程机器与锚点（未安装时 `available: false`）。 |
+| `POST /v1/tasks` | 提交任务（`202`）。Body：`{ cwd \| remote: { machine, path }, body, taskId?, sessionId?, mode?, compact? }`。 |
+| `POST /v1/exec` | 不经 LLM 直通 `ctx.shell` 执行命令（默认 `read-only`）。Body：`{ cwd \| remote, command, mode?, timeoutMs? }`；宿主无 `shell` 时返回 `503`，SSH/运行时错误返回 `502`（`exec_failed`）。 |
 | `GET /v1/tasks/:id` | 查询任务状态（`unknown` / `queued` / `running` 含 `progress` / `finished` 含结果）。支持 `?progress_limit=&progress_window_sec=`。 |
 | `GET /v1/tasks/:id/events` | SSE 事件流。连接建立立即推送 `snapshot`（若已结束则推 `finished` 并关闭），后续推送 `progress`、`approval_required`、`question_required`、`finished`，每 15 秒发 `: ping` 心跳。 |
 | `POST /v1/tasks/:id/cancel` | 取消任务。Body：`{ reason? }`。返回 `outcome`：`cancelled_queued` / `cancelling_running` / `already_finished` / `unknown`。 |

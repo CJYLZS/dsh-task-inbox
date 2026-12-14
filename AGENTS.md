@@ -41,6 +41,7 @@
 ## 宿主能力
 
 - **建会话/投提示一律走 `ctx.sessionController`**（`create` / `prompt`），不做硬注入：`ctx.get('sessionController')` 缺失时该任务报 `error`，不阻塞插件加载。
+- **远程开发与直通执行按需懒解析**：`ctx.get('remoteDevelopment')`（由 `dsh-remote-development` 提供）与 `ctx.get('shell')`（供 `POST /v1/exec` 直通执行）均在每次调用时懒读取，使用 duck-typed 接口，不引入 `@deepseek-ai/*` 运行时依赖，也不受插件加载顺序影响。
 - **新会话必须挂到任务 `cwd` 对应的工作区**（`ctx.get('workspaceRegistry').create(cwd)`，先 `mkdir`）；没有 `workspaceRegistry` 时退回 `create({ cwd })`。
 - **`commands` 与 `agents` 是硬注入。** `listSessions()` 通过 `ctx.agents.list()` 汇总会话列表。
 - **发现文件路径解析顺序固定**：插件 `endpointFile` 非空 → 直接使用；否则 `DSH_INBOX_ENDPOINT` > `$DSH_INBOX_DIR/server.json` > `$DSH_HOME/inbox/server.json` > `~/.dsh/inbox/server.json`。该顺序必须与 `skills/dsh-worker/scripts/dsh-inbox.mjs` 保持一致。
