@@ -126,6 +126,34 @@ Runs a command directly through DSH's `ctx.shell` with zero LLM cost — ideal f
 - `--max-chars <n>` (default: `16000`): truncates combined `stdout`/`stderr` in default text output to protect context (`--json` always returns lossless full output).
 - Exits `0` if command exited `0`, `1` on non-zero exit / timeout / abort, `2` on unreachable, `exec_failed` (e.g. SSH connect or remote `cd` failure), or CLI usage error.
 
+### 5b. Direct file read / edit / write without LLM (`read` / `edit` / `write`)
+
+Use these for small targeted file reads or edits (e.g. 1–20 lines in remote configs/scripts) instead of spawning an LLM turn or hand-crafting `sed`/`python` one-liners over `exec`. All three go directly through DSH's `ctx.fs` (local or SFTP via `dsh-remote-development`), with zero shell parsing:
+
+```sh
+# Read a line-paginated slice (returns line numbers + version token):
+node <skill-dir>/scripts/dsh-inbox.mjs read --remote "build-box:/srv/app" config.yaml --start 1 --end 120
+
+# Edit with exact-match JSON (stdin or --file; supports {"target","replacement"} or {"edits":[...]}):
+# POSIX shell (bash / zsh):
+node <skill-dir>/scripts/dsh-inbox.mjs edit --remote "build-box:/srv/app" config.yaml <<'EOF'
+{"edits":[{"target":"port: 8000","replacement":"port: 9000"}]}
+EOF
+
+# PowerShell:
+@'
+{"edits":[{"target":"port: 8000","replacement":"port: 9000"}]}
+'@ | node <skill-dir>/scripts/dsh-inbox.mjs edit --remote "build-box:/srv/app" config.yaml
+
+# Write / create a new UTF-8 file (stdin or --file; add --create-only to fail if it exists):
+node <skill-dir>/scripts/dsh-inbox.mjs write --remote "build-box:/srv/app" scripts/check.sh --create-only --file local-check.sh
+```
+
+- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive).
+- `edit` validates every target in memory before writing (atomic all-or-nothing) and returns a compact unified diff.
+- `edit` / `write` default to `--mode edit` (`workspace-write`, confined to the target directory); pass `--expected-version <v>` from `read` for optimistic concurrency.
+- Exits `0` on success, `1` on file/edit refusal (`FS_NOT_FOUND`, `FS_EDIT_NOT_FOUND`, `FS_AMBIGUOUS_EDIT`, `FS_SANDBOX_DENIED`, `FS_STALE_VERSION`, `FS_NOT_OBSERVED`), `2` on unreachable or `fs-unavailable`.
+
 ### 6. Answer a permission approval
 
 ```sh

@@ -133,6 +133,11 @@ git status -s
 git diff --stat
 EOF
 
+# 不经 LLM 直通读写/精确编辑文件（走 ctx.fs，本地或远端 SFTP，零 shell 转义）
+node skills/dsh-worker/scripts/dsh-inbox.mjs read --remote "build-box:/srv/app" config.yaml --start 1 --end 100
+node skills/dsh-worker/scripts/dsh-inbox.mjs edit --remote "build-box:/srv/app" config.yaml --file edits.json
+node skills/dsh-worker/scripts/dsh-inbox.mjs write --remote "build-box:/srv/app" new.sh --create-only --file new.sh
+
 # 通过 SSE 挂起等待已有任务（用于 --no-wait 或检查点返回后继续等待）
 node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
 
@@ -234,6 +239,9 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "需求�
 | `GET /v1/remotes` | 列出 `dsh-remote-development` 已配置的远程机器与锚点（未安装时 `available: false`）。 |
 | `POST /v1/tasks` | 提交任务（`202`）。Body：`{ cwd \| remote: { machine, path }, body, taskId?, sessionId?, mode?, compact? }`。 |
 | `POST /v1/exec` | 不经 LLM 直通 `ctx.shell` 执行命令（默认 `read-only`）。Body：`{ cwd \| remote, command, mode?, timeoutMs? }`；宿主无 `shell` 时返回 `503`，SSH/运行时错误返回 `502`（`exec_failed`）。 |
+| `POST /v1/fs/read` | 不经 LLM 通过 `ctx.fs` 按行分页读取文件（本地或远端 SFTP）。Body：`{ cwd \| remote, path, startLine?, endLine?, maxChars? }`。 |
+| `POST /v1/fs/edit` | 通过 `ctx.fs` 原子应用精确替换并返回紧凑 unified diff。Body：`{ cwd \| remote, path, edits: [{ target, replacement, replaceAll? }], mode?, expectedVersion? }`。 |
+| `POST /v1/fs/write` | 通过 `ctx.fs` 创建或覆写 UTF-8 文本文件。Body：`{ cwd \| remote, path, content, mode?, createOnly?, expectedVersion? }`。 |
 | `GET /v1/tasks/:id` | 查询任务状态（`unknown` / `queued` / `running` 含 `progress` / `finished` 含结果）。支持 `?progress_limit=&progress_window_sec=`。 |
 | `GET /v1/tasks/:id/events` | SSE 事件流。连接建立立即推送 `snapshot`（若已结束则推 `finished` 并关闭），后续推送 `progress`、`approval_required`、`question_required`、`finished`，每 15 秒发 `: ping` 心跳。 |
 | `POST /v1/tasks/:id/cancel` | 取消任务。Body：`{ reason? }`。返回 `outcome`：`cancelled_queued` / `cancelling_running` / `already_finished` / `unknown`。 |

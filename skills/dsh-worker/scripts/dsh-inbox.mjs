@@ -224,19 +224,33 @@ function isTaskId(id) {
 }
 
 /**
- * Read task instructions from stdin.
+ * Strip a leading UTF-8 BOM (`\uFEFF`) if present.
+ *
+ * Windows PowerShell 5.1 pipes and BOM-encoded files emit `EF BB BF` at the
+ * start of UTF-8 streams, which breaks remote POSIX shells and JSON parsers.
+ * @param {string} text - decoded UTF-8 text.
+ * @returns {string} text without a leading BOM.
+ */
+function stripLeadingBom(text) {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text
+}
+
+/**
+ * Read task instructions or payload text from stdin.
  *
  * A terminal means nobody piped anything in, and blocking on it would hang the
- * command; only a non-terminal stdin is read.
+ * command; only a non-terminal stdin is read. Chunks are concatenated as raw
+ * buffers before UTF-8 decoding so multibyte characters split across chunk
+ * boundaries are never corrupted, and any leading UTF-8 BOM is stripped.
  * @returns {Promise<string>} the text, or an empty string.
  */
 async function readStdin() {
   if (process.stdin.isTTY) return ''
   const chunks = []
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk)
   }
-  return chunks.join('')
+  return stripLeadingBom(Buffer.concat(chunks).toString('utf8'))
 }
 
 /**
@@ -1573,6 +1587,9 @@ function printUsage() {
     '  dispatch               Submit a task and wait for its result',
     '  remotes                List the remote machines and anchors the worker can reach',
     '  exec                   Run one command directly, without a model turn',
+    '  read <path>            Read a line-paginated file directly via ctx.fs (no shell)',
+    '  edit <path>            Apply exact-match JSON edits via ctx.fs and return a diff',
+    '  write <path>           Create or overwrite a UTF-8 file directly via ctx.fs',
     '',
     'Discovery options (every command):',
     '  --endpoint <path>      Discovery file written by the worker',
@@ -1615,6 +1632,18 @@ function printUsage() {
     '  --command-file <path>  Read the command/script from a UTF-8 file',
     '  --max-chars <n>        Cap rendered stdout/stderr in text mode (default: 16000)',
     '                         The command comes from stdin or --command-file, never inline',
+    '',
+    'File options (read / edit / write):',
+    '  --cwd <abs-path>       Absolute working directory (required, unless --remote)',
+    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app',
+    '  --start <n>            read: 1-based start line (default: 1)',
+    '  --end <n>              read: 1-based inclusive end line (default: start + 199)',
+    '  --max-chars <n>        read: character budget (default: 16000)',
+    '  --mode <mode>          edit / write: edit (default, workspace-write) or full-access',
+    '  --file <path>          edit / write: read JSON edits or file content from a local file',
+    '                         (alternative to piping via stdin)',
+    '  --expected-version <v> edit / write: optimistic-concurrency version guard',
+    '  --create-only          write: fail with 409 if the target file already exists',
     '',
     'Cancel options:',
     '  --reason <text>        Why the task is abandoned, recorded in its result',
@@ -1883,7 +1912,7 @@ async function cmdDispatch(argv) {
 
   let body = ''
   if (values.body !== undefined) body = values.body
-  else if (values['body-file'] !== undefined) body = await readFile(values['body-file'], 'utf8')
+  else if (values['body-file'] !== undefined) body = stripLeadingBom(await readFile(values['body-file'], 'utf8'))
   else body = await readStdin()
   body = body.trim()
   if (body === '') {
@@ -2013,7 +2042,7 @@ async function cmdExec(argv) {
   let command
   if (values['command-file'] !== undefined) {
     try {
-      command = await readFile(values['command-file'], 'utf8')
+      command = stripLeadingBom(await readFile(values['command-file'], 'utf8'))
     } catch (error) {
       throw new CliError(
         EXIT_UNREACHABLE,
@@ -2053,6 +2082,334 @@ async function cmdExec(argv) {
     console.log(formatExecText(result, maxChars))
   }
   return result.ok === true ? EXIT_OK : EXIT_TASK_ERROR
+}
+
+/**
+ * Parse the shared `--cwd` / `--remote` target flags for file commands.
+ * @param {string} commandName - subcommand name for error text.
+ * @param {{cwd?: string, remote?: string}} values - parsed CLI options.
+ * @returns {{cwd?: string, remote?: {machine: string, path: string}}}
+ */
+function parseFsTargetFlags(commandName, values) {
+  const cwd = values.cwd?.trim() ?? ''
+  const remoteSpec = values.remote?.trim() ?? ''
+  if ((cwd !== '') === (remoteSpec !== '')) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `${commandName} requires exactly one of --cwd <abs-path> or --remote <machine>:<remote-path>`,
+    )
+  }
+  const remote = remoteSpec === '' ? undefined : parseRemoteSpec(remoteSpec)
+  if (remote === undefined && !isAbsolute(cwd)) {
+    throw new CliError(EXIT_UNREACHABLE, `--cwd must be an absolute path, got ${JSON.stringify(cwd)}`)
+  }
+  return remote === undefined ? { cwd } : { remote }
+}
+
+/**
+ * Format one `POST /v1/fs/read` result as compact line-numbered text.
+ * @param {Record<string, unknown>} result - parsed server payload.
+ * @returns {string} compact text output.
+ */
+function formatFsReadText(result) {
+  const displayPath = typeof result.path === 'string' ? result.path : '<unknown>'
+  const totalLines = typeof result.totalLines === 'number' ? result.totalLines : 0
+  const startLine = typeof result.startLine === 'number' ? result.startLine : 0
+  const endLine = typeof result.endLine === 'number' ? result.endLine : 0
+  const truncated = result.truncated === true
+  const version = typeof result.version === 'string' && result.version !== '' ? result.version : undefined
+  const remote = typeof result.remote === 'string' && result.remote !== '' ? result.remote : undefined
+  const header = [
+    'ok',
+    displayPath,
+    totalLines === 0 ? 'empty' : `L${startLine}-${endLine}/${totalLines}`,
+    ...(truncated ? ['truncated'] : []),
+    ...(version === undefined ? [] : [`v=${version}`]),
+    ...(remote === undefined ? [] : [`[remote=${remote}]`]),
+  ].join(' ')
+  const content = typeof result.content === 'string' ? result.content : ''
+  if (totalLines === 0 || content === '') return header
+  const lines = content.split('\n')
+  const width = String(endLine).length
+  const numbered = lines.map((line, index) => `${String(startLine + index).padStart(width, ' ')}| ${line}`)
+  return `${header}\n${numbered.join('\n')}`
+}
+
+/**
+ * Format one `POST /v1/fs/edit` result as compact header + unified diff.
+ * @param {Record<string, unknown>} result - parsed server payload.
+ * @returns {string} compact text output.
+ */
+function formatFsEditText(result) {
+  const displayPath = typeof result.path === 'string' ? result.path : '<unknown>'
+  const editsApplied = typeof result.editsApplied === 'number' ? result.editsApplied : 1
+  const version = typeof result.version === 'string' && result.version !== '' ? result.version : undefined
+  const remote = typeof result.remote === 'string' && result.remote !== '' ? result.remote : undefined
+  const header = [
+    'ok',
+    displayPath,
+    `edits=${editsApplied}`,
+    ...(version === undefined ? [] : [`v=${version}`]),
+    ...(remote === undefined ? [] : [`[remote=${remote}]`]),
+  ].join(' ')
+  const diff = typeof result.diff === 'string' ? result.diff : ''
+  return diff === '' ? header : `${header}\n${diff}`
+}
+
+/**
+ * Format one `POST /v1/fs/write` result as a single compact summary line.
+ * @param {Record<string, unknown>} result - parsed server payload.
+ * @returns {string} compact text output.
+ */
+function formatFsWriteText(result) {
+  const op = typeof result.operation === 'string' ? result.operation : 'write'
+  const displayPath = typeof result.path === 'string' ? result.path : '<unknown>'
+  const bytes = typeof result.bytes === 'number' ? result.bytes : 0
+  const lines = typeof result.lines === 'number' ? result.lines : 0
+  const version = typeof result.version === 'string' && result.version !== '' ? result.version : undefined
+  const remote = typeof result.remote === 'string' && result.remote !== '' ? result.remote : undefined
+  return [
+    'ok',
+    op,
+    displayPath,
+    `${bytes}B`,
+    `${lines}L`,
+    ...(version === undefined ? [] : [`v=${version}`]),
+    ...(remote === undefined ? [] : [`[remote=${remote}]`]),
+  ].join(' ')
+}
+
+/**
+ * Report one refused `/v1/fs/*` response.
+ * @param {string} action - `read`, `edit`, or `write`.
+ * @param {{status: number, payload: unknown}} response - HTTP response.
+ * @param {{json: boolean}} options - output mode.
+ * @returns {number} exit code (`1` for domain/file refusals, `2` for transport/service unavailable).
+ */
+function reportFsFailure(action, response, options) {
+  const payload = response.payload !== null && typeof response.payload === 'object' ? response.payload : {}
+  const code = typeof payload.code === 'string' ? payload.code : undefined
+  const message = failureMessage(response, `HTTP ${response.status}`)
+  const exitCode = response.status === 503 || response.status === 502 ? EXIT_UNREACHABLE : EXIT_TASK_ERROR
+  if (options.json) {
+    console.log(JSON.stringify({
+      ok: false,
+      stage: exitCode === EXIT_UNREACHABLE ? 'unreachable' : 'error',
+      action,
+      ...(code === undefined ? {} : { code }),
+      error: message,
+    }))
+  } else {
+    console.error(`error: ${code === undefined ? '' : `[${code}] `}${message}`)
+  }
+  return exitCode
+}
+
+/**
+ * Read a line-paginated slice of a local or remote file directly via `ctx.fs`.
+ * @param {string[]} argv - arguments after `read`.
+ * @returns {Promise<number>} exit code: 0 read, 1 file refusal, 2 unreachable.
+ */
+async function cmdRead(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...COMMON_OPTIONS,
+      cwd: { type: 'string' },
+      remote: { type: 'string' },
+      start: { type: 'string' },
+      end: { type: 'string' },
+      'max-chars': { type: 'string' },
+    },
+    allowPositionals: true,
+  })
+  const filePath = positionals[0]?.trim() ?? ''
+  if (filePath === '' || positionals.length > 1) {
+    throw new CliError(EXIT_UNREACHABLE, 'read requires exactly one <path> positional argument')
+  }
+  const target = parseFsTargetFlags('read', values)
+  const startLine = values.start === undefined ? undefined : parsePositiveInt(values.start, '--start')
+  const endLine = values.end === undefined ? undefined : parsePositiveInt(values.end, '--end')
+  const maxChars = values['max-chars'] === undefined ? undefined : parsePositiveInt(values['max-chars'], '--max-chars')
+
+  const client = await connect(values)
+  const response = await client.post('/v1/fs/read', {
+    ...target,
+    path: filePath,
+    ...(startLine === undefined ? {} : { startLine }),
+    ...(endLine === undefined ? {} : { endLine }),
+    ...(maxChars === undefined ? {} : { maxChars }),
+  })
+  if (response.status !== 200 || response.payload === null || typeof response.payload !== 'object') {
+    return reportFsFailure('read', response, { json: values.json })
+  }
+  if (values.json) {
+    console.log(JSON.stringify(response.payload))
+  } else {
+    console.log(formatFsReadText(response.payload))
+  }
+  return EXIT_OK
+}
+
+/**
+ * Apply one or more exact-match JSON edits directly via `ctx.fs`.
+ * @param {string[]} argv - arguments after `edit`.
+ * @returns {Promise<number>} exit code: 0 edited, 1 edit/file refusal, 2 unreachable.
+ */
+async function cmdEdit(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...COMMON_OPTIONS,
+      cwd: { type: 'string' },
+      remote: { type: 'string' },
+      mode: { type: 'string', default: 'edit' },
+      file: { type: 'string' },
+      'expected-version': { type: 'string' },
+    },
+    allowPositionals: true,
+  })
+  const filePath = positionals[0]?.trim() ?? ''
+  if (filePath === '' || positionals.length > 1) {
+    throw new CliError(EXIT_UNREACHABLE, 'edit requires exactly one <path> positional argument')
+  }
+  const target = parseFsTargetFlags('edit', values)
+  const mode = values.mode.trim()
+  if (!TASK_MODES.has(mode)) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `--mode must be one of "read-only", "edit", or "full-access", got ${JSON.stringify(mode)}`,
+    )
+  }
+  let rawJson
+  if (values.file !== undefined) {
+    try {
+      rawJson = stripLeadingBom(await readFile(values.file, 'utf8'))
+    } catch (error) {
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `cannot read --file ${JSON.stringify(values.file)}: ${describe(error)}`,
+      )
+    }
+  } else if (!process.stdin.isTTY) {
+    rawJson = await readStdin()
+  } else {
+    rawJson = ''
+  }
+  if (rawJson.trim() === '') {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'edit requires a JSON payload via stdin or --file <path>:'
+        + ' {"edits":[{"target":"...","replacement":"..."}]} or {"target":"...","replacement":"..."}',
+    )
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch (error) {
+    throw new CliError(EXIT_UNREACHABLE, `edit payload is not valid JSON: ${describe(error)}`)
+  }
+  let edits
+  if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.edits)) {
+    edits = parsed.edits
+  } else if (parsed !== null && typeof parsed === 'object' && typeof parsed.target === 'string') {
+    edits = [parsed]
+  } else {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'edit JSON must be {"edits":[{"target":"...","replacement":"..."}]} or {"target":"...","replacement":"..."}',
+    )
+  }
+
+  const expectedVersion = values['expected-version']?.trim()
+  const client = await connect(values)
+  const response = await client.post('/v1/fs/edit', {
+    ...target,
+    path: filePath,
+    mode,
+    edits,
+    ...(expectedVersion === undefined || expectedVersion === '' ? {} : { expectedVersion }),
+  })
+  if (response.status !== 200 || response.payload === null || typeof response.payload !== 'object') {
+    return reportFsFailure('edit', response, { json: values.json })
+  }
+  if (values.json) {
+    console.log(JSON.stringify(response.payload))
+  } else {
+    console.log(formatFsEditText(response.payload))
+  }
+  return EXIT_OK
+}
+
+/**
+ * Create or overwrite a UTF-8 text file directly via `ctx.fs`.
+ * @param {string[]} argv - arguments after `write`.
+ * @returns {Promise<number>} exit code: 0 written, 1 file refusal, 2 unreachable.
+ */
+async function cmdWrite(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...COMMON_OPTIONS,
+      cwd: { type: 'string' },
+      remote: { type: 'string' },
+      mode: { type: 'string', default: 'edit' },
+      file: { type: 'string' },
+      'create-only': { type: 'boolean', default: false },
+      'expected-version': { type: 'string' },
+    },
+    allowPositionals: true,
+  })
+  const filePath = positionals[0]?.trim() ?? ''
+  if (filePath === '' || positionals.length > 1) {
+    throw new CliError(EXIT_UNREACHABLE, 'write requires exactly one <path> positional argument')
+  }
+  const target = parseFsTargetFlags('write', values)
+  const mode = values.mode.trim()
+  if (!TASK_MODES.has(mode)) {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      `--mode must be one of "read-only", "edit", or "full-access", got ${JSON.stringify(mode)}`,
+    )
+  }
+  let content
+  if (values.file !== undefined) {
+    try {
+      content = await readFile(values.file, 'utf8')
+    } catch (error) {
+      throw new CliError(
+        EXIT_UNREACHABLE,
+        `cannot read --file ${JSON.stringify(values.file)}: ${describe(error)}`,
+      )
+    }
+  } else if (!process.stdin.isTTY) {
+    content = await readStdin()
+  } else {
+    throw new CliError(
+      EXIT_UNREACHABLE,
+      'write requires file content via stdin or --file <path>',
+    )
+  }
+
+  const expectedVersion = values['expected-version']?.trim()
+  const client = await connect(values)
+  const response = await client.post('/v1/fs/write', {
+    ...target,
+    path: filePath,
+    mode,
+    content,
+    ...(values['create-only'] ? { createOnly: true } : {}),
+    ...(expectedVersion === undefined || expectedVersion === '' ? {} : { expectedVersion }),
+  })
+  if (response.status !== 200 || response.payload === null || typeof response.payload !== 'object') {
+    return reportFsFailure('write', response, { json: values.json })
+  }
+  if (values.json) {
+    console.log(JSON.stringify(response.payload))
+  } else {
+    console.log(formatFsWriteText(response.payload))
+  }
+  return EXIT_OK
 }
 
 /**
@@ -2441,6 +2798,12 @@ async function main() {
       process.exitCode = await cmdRemotes(rest)
     } else if (command === 'exec') {
       process.exitCode = await cmdExec(rest)
+    } else if (command === 'read') {
+      process.exitCode = await cmdRead(rest)
+    } else if (command === 'edit') {
+      process.exitCode = await cmdEdit(rest)
+    } else if (command === 'write') {
+      process.exitCode = await cmdWrite(rest)
     } else {
       console.error(`Unknown command: ${command}`)
       printUsage()

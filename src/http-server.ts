@@ -36,6 +36,13 @@ import {
   type ExecCommandResult,
 } from './exec.ts'
 import {
+  MAX_FS_READ_MAX_CHARS,
+  MIN_FS_READ_MAX_CHARS,
+  fsErrorCode,
+  isFsUnavailableError,
+  type FsEditItem,
+} from './fs.ts'
+import {
   formatRemoteTarget,
   isRemoteDevelopmentUnavailable,
   type RemoteTargetInput,
@@ -600,6 +607,9 @@ export class InboxHttpServer {
         if (!methodAllowed(res, method, ['POST'])) return
         await this.exec(engine, req, res)
         return
+      case 'fs':
+        await this.fsRoute(engine, req, res, segments)
+        return
       case 'tasks':
         await this.taskRoute(engine, req, res, segments, url)
         return
@@ -1023,6 +1033,244 @@ export class InboxHttpServer {
     }
     if (res.writableEnded || res.destroyed) return
     sendJson(res, 200, result)
+  }
+
+  /**
+   * Dispatch `/v1/fs/read`, `/v1/fs/edit`, and `/v1/fs/write`.
+   * @param engine - worker to drive.
+   * @param req - incoming request.
+   * @param res - response to write.
+   * @param segments - path segments after the leading slash.
+   */
+  private async fsRoute(
+    engine: WorkerEngine,
+    req: IncomingMessage,
+    res: ServerResponse,
+    segments: readonly string[],
+  ): Promise<void> {
+    const method = req.method ?? 'GET'
+    const action = segments[2]
+    if (segments.length !== 3 || (action !== 'read' && action !== 'edit' && action !== 'write')) {
+      sendJson(res, 404, { error: `no route for ${method} /${segments.join('/')}` })
+      return
+    }
+    if (!methodAllowed(res, method, ['POST'])) return
+
+    const body = await this.readJson(req)
+    if (!body.ok) {
+      sendJson(res, body.status, { error: body.error })
+      return
+    }
+    const invalid = (error: string): void => {
+      sendJson(res, 400, { ok: false, code: 'invalid_fs_request', error })
+    }
+    if (!isRecord(body.value)) {
+      invalid('body must be a JSON object')
+      return
+    }
+    const value = body.value
+    const hasCwd = value.cwd !== undefined
+    const hasRemote = value.remote !== undefined
+    if (hasCwd === hasRemote) {
+      invalid('exactly one of "cwd" or "remote" is required; they are mutually exclusive')
+      return
+    }
+    if (hasCwd && (typeof value.cwd !== 'string' || value.cwd.trim() === '')) {
+      invalid('"cwd" must be a non-empty string')
+      return
+    }
+    let remote: RemoteTargetInput | undefined
+    if (hasRemote) {
+      if (!isRecord(value.remote) || typeof value.remote.machine !== 'string'
+        || value.remote.machine.trim() === '' || typeof value.remote.path !== 'string'
+        || value.remote.path.trim() === '') {
+        invalid('"remote" must be an object with non-empty string "machine" and "path"')
+        return
+      }
+      remote = { machine: value.remote.machine, path: value.remote.path }
+    }
+    if (typeof value.path !== 'string' || value.path.trim() === '') {
+      invalid('"path" must be a non-empty string')
+      return
+    }
+    const filePath = value.path.trim()
+
+    let cwd = hasCwd ? (value.cwd as string) : ''
+    let ensuredRemote: string | undefined
+    if (remote !== undefined) {
+      try {
+        const ensured = await engine.ensureRemoteAnchor(remote)
+        cwd = ensured.dir
+        ensuredRemote = formatRemoteTarget({
+          username: ensured.machine.username,
+          host: ensured.machine.host,
+          port: ensured.machine.port,
+          remotePath: ensured.remotePath,
+        })
+      } catch (error) {
+        if (isRemoteDevelopmentUnavailable(error)) {
+          sendJson(res, 400, { ok: false, code: 'remote-development-unavailable', error: describe(error) })
+          return
+        }
+        invalid(describe(error))
+        return
+      }
+    }
+    const annotated = engine.remoteTargetForPath(cwd) ?? ensuredRemote
+    const attempt = new AbortController()
+    res.on('close', () => { attempt.abort() })
+
+    try {
+      if (action === 'read') {
+        let startLine: number | undefined
+        if (value.startLine !== undefined) {
+          if (typeof value.startLine !== 'number' || !Number.isInteger(value.startLine) || value.startLine < 1) {
+            invalid('"startLine" must be a positive integer')
+            return
+          }
+          startLine = value.startLine
+        }
+        let endLine: number | undefined
+        if (value.endLine !== undefined) {
+          if (typeof value.endLine !== 'number' || !Number.isInteger(value.endLine) || value.endLine < 1) {
+            invalid('"endLine" must be a positive integer')
+            return
+          }
+          endLine = value.endLine
+        }
+        let maxChars: number | undefined
+        if (value.maxChars !== undefined) {
+          if (typeof value.maxChars !== 'number' || !Number.isInteger(value.maxChars)
+            || value.maxChars < MIN_FS_READ_MAX_CHARS || value.maxChars > MAX_FS_READ_MAX_CHARS) {
+            invalid(
+              `"maxChars" must be an integer from ${String(MIN_FS_READ_MAX_CHARS)} to ${String(MAX_FS_READ_MAX_CHARS)}`,
+            )
+            return
+          }
+          maxChars = value.maxChars
+        }
+        const result = await engine.readFile({
+          cwd,
+          path: filePath,
+          ...(annotated === undefined ? {} : { remote: annotated }),
+          ...(startLine === undefined ? {} : { startLine }),
+          ...(endLine === undefined ? {} : { endLine }),
+          ...(maxChars === undefined ? {} : { maxChars }),
+          signal: attempt.signal,
+        })
+        if (res.writableEnded || res.destroyed) return
+        sendJson(res, 200, result)
+        return
+      }
+
+      // Mutating routes (`edit` / `write`) share `mode` and `expectedVersion`.
+      let mode: TaskMode = 'edit'
+      if (value.mode !== undefined) {
+        if (typeof value.mode !== 'string' || !TASK_MODES.some(candidate => candidate === value.mode)) {
+          invalid(`"mode" must be one of ${TASK_MODES.join(' | ')}, got ${JSON.stringify(value.mode)}`)
+          return
+        }
+        mode = value.mode as TaskMode
+      }
+      let expectedVersion: string | undefined
+      if (value.expectedVersion !== undefined) {
+        if (typeof value.expectedVersion !== 'string' || value.expectedVersion === '') {
+          invalid('"expectedVersion" must be a non-empty string')
+          return
+        }
+        expectedVersion = value.expectedVersion
+      }
+
+      if (action === 'edit') {
+        if (!Array.isArray(value.edits) || value.edits.length === 0) {
+          invalid('"edits" must be a non-empty array of { target, replacement, replaceAll? }')
+          return
+        }
+        const edits: FsEditItem[] = []
+        for (let idx = 0; idx < value.edits.length; idx += 1) {
+          const raw = value.edits[idx]
+          if (!isRecord(raw) || typeof raw.target !== 'string' || raw.target.length === 0
+            || typeof raw.replacement !== 'string') {
+            invalid(`edits[${String(idx)}] must have a non-empty string "target" and a string "replacement"`)
+            return
+          }
+          if (raw.replaceAll !== undefined && typeof raw.replaceAll !== 'boolean') {
+            invalid(`edits[${String(idx)}].replaceAll must be a boolean`)
+            return
+          }
+          edits.push({
+            target: raw.target,
+            replacement: raw.replacement,
+            ...(raw.replaceAll === undefined ? {} : { replaceAll: raw.replaceAll }),
+          })
+        }
+        const result = await engine.editFile({
+          cwd,
+          path: filePath,
+          ...(annotated === undefined ? {} : { remote: annotated }),
+          mode,
+          edits,
+          ...(expectedVersion === undefined ? {} : { expectedVersion }),
+          signal: attempt.signal,
+        })
+        if (res.writableEnded || res.destroyed) return
+        sendJson(res, 200, result)
+        return
+      }
+
+      // `write`
+      if (typeof value.content !== 'string') {
+        invalid('"content" must be a string')
+        return
+      }
+      if (value.createOnly !== undefined && typeof value.createOnly !== 'boolean') {
+        invalid('"createOnly" must be a boolean')
+        return
+      }
+      const result = await engine.writeFile({
+        cwd,
+        path: filePath,
+        ...(annotated === undefined ? {} : { remote: annotated }),
+        mode,
+        content: value.content,
+        ...(value.createOnly === true ? { createOnly: true } : {}),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        signal: attempt.signal,
+      })
+      if (res.writableEnded || res.destroyed) return
+      sendJson(res, 200, result)
+    } catch (error) {
+      if (res.writableEnded || res.destroyed) return
+      if (isFsUnavailableError(error)) {
+        sendJson(res, 503, { ok: false, code: 'fs-unavailable', error: describe(error) })
+        return
+      }
+      const code = fsErrorCode(error)
+      if (code === 'FS_SANDBOX_DENIED') {
+        sendJson(res, 403, { ok: false, code, error: describe(error) })
+        return
+      }
+      if (code === 'FS_NOT_FOUND') {
+        sendJson(res, 404, { ok: false, code, error: describe(error) })
+        return
+      }
+      if (code === 'FS_STALE_VERSION' || code === 'FS_NOT_OBSERVED') {
+        sendJson(res, 409, { ok: false, code, error: describe(error) })
+        return
+      }
+      if (
+        code === 'FS_NOT_TEXT'
+        || code === 'FS_NOT_REGULAR_FILE'
+        || code === 'FS_TOO_LARGE'
+        || code === 'FS_EDIT_NOT_FOUND'
+        || code === 'FS_AMBIGUOUS_EDIT'
+      ) {
+        sendJson(res, 400, { ok: false, code, error: describe(error) })
+        return
+      }
+      this.options.logger.warn(`dsh-task-inbox: fs ${action} failed: ${describe(error)}`)
+      sendJson(res, 502, { ok: false, code: 'fs_failed', error: describe(error) })
+    }
   }
 
   /**
