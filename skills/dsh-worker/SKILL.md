@@ -94,9 +94,9 @@ node <skill-dir>/scripts/dsh-inbox.mjs remotes
   - `window_sec`, `omitted_entries`, and `recent`: sampled assistant text only (never reasoning or tool output), capped at 300 chars/entry.
   - Live `context_tokens` / `context_window` / `context_ratio` when measurable, and `pending_approval` / `pending_question` while blocked on one.
   - `--limit` caps samples (default `5`, max `20`); `--window-sec` restricts to the last N seconds (`0` = whole turn).
-- `sessions`: lists active/known sessions on the worker with status, `cwd` (showing `user@host:remotePath` for remote anchors), and context usage.
-- `session <session-id>`: probes one session's live state (`idle`, `running`, or `cold`), context usage, and `remote` target (when on a remote anchor) without waking a cold session.
-- `remotes`: lists SSH machines and existing remote anchors exposed by `dsh-remote-development` (or `remotes: unavailable` if not installed).
+- `sessions`: lists active/known sessions on the worker with status, `cwd` (showing `user@host:remotePath` for SSH anchors or `wsl:<distro>:<remotePath>` for WSL anchors), and context usage.
+- `session <session-id>`: probes one session's live state (`idle`, `running`, or `cold`), context usage, and `remote` target (when on a remote/WSL anchor) without waking a cold session.
+- `remotes`: lists SSH machines, auto-discovered WSL distributions (`kind=wsl`), and existing anchors exposed by `dsh-remote-development` (or `remotes: unavailable` if not installed).
 
 ### 5. Direct command execution without LLM (`exec`)
 
@@ -120,7 +120,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs exec --cwd "/abs/path/to/repo" --mode edi
 Runs a command directly through DSH's `ctx.shell` with zero LLM cost — ideal for remote reconnaissance before dispatching or independent verification (`git diff`, tests, builds) in workspaces managed by `dsh-remote-development`.
 
 - **Command input (stdin or `--command-file <path>` only)**: inline command args are intentionally unsupported to avoid shell quoting issues; batch multiple related read-only checks into one multi-line script instead of running many single-command round-trips.
-- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive).
+- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive). For native WSL workspaces (no SSH required), use `--remote wsl:<distro>:/path`, `--remote wsl:default:/path`, or `--remote <distro>:/path`.
 - `--mode read-only|edit|full-access` (default: `read-only`).
 - `--timeout <sec>` (default: `30`, range `1`–`600`).
 - `--max-chars <n>` (default: `16000`): truncates combined `stdout`/`stderr` in default text output to protect context (`--json` always returns lossless full output).
@@ -149,7 +149,7 @@ EOF
 node <skill-dir>/scripts/dsh-inbox.mjs write --remote "build-box:/srv/app" scripts/check.sh --create-only --file local-check.sh
 ```
 
-- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive).
+- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive). For native WSL workspaces (no SSH required), use `--remote wsl:<distro>:/path`, `--remote wsl:default:/path`, or `--remote <distro>:/path`.
 - `edit` validates every target in memory before writing (atomic all-or-nothing) and returns a compact unified diff.
 - `edit` / `write` default to `--mode edit` (`workspace-write`, confined to the target directory); pass `--expected-version <v>` from `read` for optimistic concurrency.
 - Exits `0` on success, `1` on file/edit refusal (`FS_NOT_FOUND`, `FS_EDIT_NOT_FOUND`, `FS_AMBIGUOUS_EDIT`, `FS_SANDBOX_DENIED`, `FS_STALE_VERSION`, `FS_NOT_OBSERVED`), `2` on unreachable or `fs-unavailable`.

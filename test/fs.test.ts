@@ -430,6 +430,68 @@ test('CLI read / edit / write end-to-end over HTTP with remote anchor and error 
   assert.match(missing.stderr, /\[FS_NOT_FOUND\]/)
 })
 
+test('CLI read / edit / write label a WSL anchor as wsl:<distro>:<path>', async () => {
+  const mem = new MemoryHostFs()
+  const anchorDir = resolve('virtual-wsl-anchor')
+  mem.seed(`${anchorDir}/serve.sh`, '#!/usr/bin/env bash\nPORT=8000\necho "hi $PORT"\n')
+
+  const machine: RemoteMachineSummary = {
+    id: 'wsl:Ubuntu',
+    name: 'Ubuntu',
+    kind: 'wsl',
+    distro: 'Ubuntu',
+    host: 'wsl',
+    port: 0,
+    username: '',
+    workspace: '',
+    color: '',
+  }
+  const remotePort: RemoteDevelopmentPort = {
+    listMachines(): readonly RemoteMachineSummary[] { return [machine] },
+    listAnchors(): readonly RemoteAnchorSummary[] { return [] },
+    ensureAnchor(_machine: string, remotePath: string): EnsureAnchorResult {
+      return { dir: anchorDir, remotePath, machine }
+    },
+    anchorForPath(localPath: string): RemoteAnchorSummary | null {
+      if (localPath !== anchorDir) return null
+      return {
+        dir: anchorDir,
+        kind: 'wsl',
+        distro: 'Ubuntu',
+        machineId: 'wsl:Ubuntu',
+        machineName: 'Ubuntu',
+        host: 'wsl',
+        port: 0,
+        username: '',
+        remotePath: '/home/app',
+      }
+    },
+  }
+
+  const { endpointFile } = await startServer({ fs: mem, remoteDevelopment: remotePort })
+
+  const readRes = await runCli([
+    'read', '--endpoint', endpointFile, '--remote', 'wsl:Ubuntu:/home/app', 'serve.sh', '--start', '1', '--end', '2',
+  ])
+  assert.equal(readRes.code, 0, readRes.stderr)
+  assert.match(readRes.stdout, /ok .*serve\.sh L1-2\/3 truncated v=v1 \[remote=wsl:Ubuntu:\/home\/app\]/)
+
+  const editRes = await runCli(
+    ['edit', '--endpoint', endpointFile, '--remote', 'wsl:Ubuntu:/home/app', 'serve.sh'],
+    [JSON.stringify({ target: 'PORT=8000', replacement: 'PORT=9000' })],
+  )
+  assert.equal(editRes.code, 0, editRes.stderr)
+  assert.match(editRes.stdout, /ok .*serve\.sh edits=1 v=v2 \[remote=wsl:Ubuntu:\/home\/app\]/)
+
+  const writeRes = await runCli(
+    ['write', '--endpoint', endpointFile, '--remote', 'wsl:Ubuntu:/home/app', 'new.txt'],
+    ['line1\nline2\n'],
+  )
+  assert.equal(writeRes.code, 0, writeRes.stderr)
+  assert.match(writeRes.stdout, /ok create .*new\.txt 12B 2L v=v1 \[remote=wsl:Ubuntu:\/home\/app\]/)
+  assert.ok(!readRes.stdout.includes('@wsl:0'), readRes.stdout)
+})
+
 test('CLI read returns exit 2 when ctx.fs is unavailable (503)', async () => {
   const { endpointFile } = await startServer({})
   const res = await runCli(['read', '--endpoint', endpointFile, '--cwd', resolve('.'), 'package.json'])

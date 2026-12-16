@@ -784,8 +784,17 @@ export class WorkerEngine {
     try {
       const anchor = port.anchorForPath(localPath)
       if (anchor === null || typeof anchor !== 'object') return null
-      if (typeof anchor.username !== 'string' || typeof anchor.host !== 'string'
-        || typeof anchor.remotePath !== 'string' || typeof anchor.port !== 'number') return null
+      const candidate = anchor as unknown as Record<string, unknown>
+      if (typeof candidate.remotePath !== 'string') return null
+      if (candidate.kind === 'wsl') {
+        // A WSL anchor is named by its distribution; host/port/username are
+        // synthetic or may be absent in a leaner service summary.
+        if (candidate.distro !== undefined && typeof candidate.distro !== 'string') return null
+        if (candidate.host !== undefined && typeof candidate.host !== 'string') return null
+        return anchor
+      }
+      if (typeof candidate.username !== 'string' || typeof candidate.host !== 'string'
+        || typeof candidate.port !== 'number') return null
       return anchor
     } catch {
       return null
@@ -795,7 +804,8 @@ export class WorkerEngine {
   /**
    * Render the remote target for a local directory, when it is under an anchor.
    * @param localPath - local directory to classify.
-   * @returns `user@host:/path` text, or `undefined` for a local directory.
+   * @returns `user@host:/path` or `wsl:<distro>:/path` text, or `undefined` for
+   *   a local directory.
    */
   remoteTargetForPath(localPath: string): string | undefined {
     const anchor = this.anchorForPath(localPath)

@@ -233,10 +233,31 @@ const FAKE_MACHINES: readonly RemoteMachineSummary[] = [
   { id: 'gpu', name: 'GPU', host: 'gpu.local', port: 2222, username: 'dev', workspace: '/home/dev', color: '#ff0000' },
 ]
 
+/** One WSL distribution a fake remote service can expose. */
+const FAKE_WSL_MACHINE: RemoteMachineSummary = {
+  id: 'wsl:Ubuntu',
+  name: 'Ubuntu',
+  kind: 'wsl',
+  distro: 'Ubuntu',
+  host: 'wsl',
+  port: 0,
+  username: '',
+  workspace: '',
+  color: '#00aa00',
+}
+
 /** A remote-development fake: anchors are `/anchors/<machine-id><remote-path>`. */
 class FakeRemote implements RemoteDevelopmentPort {
-  readonly machines: readonly RemoteMachineSummary[] = FAKE_MACHINES
+  readonly machines: readonly RemoteMachineSummary[]
+  readonly ensured: { machineQuery: string; remotePath: string }[] = []
   private readonly anchorsByDir = new Map<string, RemoteAnchorSummary>()
+
+  /**
+   * @param machines - the machines this fake publishes.
+   */
+  constructor(machines: readonly RemoteMachineSummary[] = FAKE_MACHINES) {
+    this.machines = machines
+  }
 
   /**
    * @returns the configured machines.
@@ -258,16 +279,22 @@ class FakeRemote implements RemoteDevelopmentPort {
    * @returns the anchor directory and machine summary.
    */
   ensureAnchor(machineQuery: string, remotePath: string): EnsureAnchorResult {
-    const machine = this.machines.find(candidate => candidate.id === machineQuery
+    let machine = this.machines.find(candidate => candidate.id === machineQuery
       || candidate.name === machineQuery
       || `${candidate.username}@${candidate.host}:${String(candidate.port)}` === machineQuery
       || `${candidate.username}@${candidate.host}` === machineQuery
       || candidate.host === machineQuery)
+    if (machine === undefined && (machineQuery === 'wsl:default' || machineQuery === 'wsl')) {
+      machine = this.machines.find(candidate => candidate.kind === 'wsl')
+    }
     if (machine === undefined) throw new Error(`unknown remote machine "${machineQuery}"`)
+    this.ensured.push({ machineQuery, remotePath })
     const dir = `/anchors/${machine.id}${remotePath}`
     if (!this.anchorsByDir.has(dir)) {
       this.anchorsByDir.set(dir, {
         dir,
+        ...(machine.kind === undefined ? {} : { kind: machine.kind }),
+        ...(machine.distro === undefined ? {} : { distro: machine.distro }),
         host: machine.host,
         port: machine.port,
         username: machine.username,
@@ -1342,12 +1369,12 @@ test('remotes lists machines and anchors as tables, and reports unavailable plai
   const listing = await runCli(['remotes', '--endpoint', harness.endpointFile])
   assert.equal(listing.code, 0, listing.stderr)
   assert.match(listing.stdout, /^machines: 2$/mu)
-  assert.match(listing.stdout, /^id \| name \| target \| workspace$/mu)
-  assert.match(listing.stdout, /^build-box \| Build Box \| root@1\.2\.3\.4 \| \/srv$/mu)
-  assert.match(listing.stdout, /^gpu \| GPU \| dev@gpu\.local:2222 \| \/home\/dev$/mu)
+  assert.match(listing.stdout, /^id \| kind \| name \| target \| workspace$/mu)
+  assert.match(listing.stdout, /^build-box \| ssh \| Build Box \| root@1\.2\.3\.4 \| \/srv$/mu)
+  assert.match(listing.stdout, /^gpu \| ssh \| GPU \| dev@gpu\.local:2222 \| \/home\/dev$/mu)
   assert.match(listing.stdout, /^anchors: 1$/mu)
-  assert.match(listing.stdout, /^target \| dir$/mu)
-  assert.match(listing.stdout, /^root@1\.2\.3\.4:\/srv\/app \| \/anchors\/build-box\/srv\/app$/mu)
+  assert.match(listing.stdout, /^kind \| target \| dir$/mu)
+  assert.match(listing.stdout, /^ssh \| root@1\.2\.3\.4:\/srv\/app \| \/anchors\/build-box\/srv\/app$/mu)
 
   const asJson = await runCli(['remotes', '--endpoint', harness.endpointFile, '--json'])
   assert.equal(asJson.code, 0, asJson.stderr)
@@ -1355,6 +1382,34 @@ test('remotes lists machines and anchors as tables, and reports unavailable plai
   assert.equal(payload.available, true)
   assert.equal((payload.machines as unknown[]).length, 2)
   assert.equal((payload.anchors as unknown[]).length, 1)
+
+  // Legacy summaries without `kind` default to ssh, and WSL machines/anchors
+  // render as `wsl:<distro>` coordinates rather than `@wsl:0`.
+  const mixed = new FakeRemote([...FAKE_MACHINES, FAKE_WSL_MACHINE])
+  mixed.ensureAnchor('build-box', '/srv/app')
+  mixed.ensureAnchor('wsl:Ubuntu', '/home/app')
+  const mixedHarness = await startServer(new FakePort(), { remote: mixed })
+  const mixedListing = await runCli(['remotes', '--endpoint', mixedHarness.endpointFile])
+  assert.equal(mixedListing.code, 0, mixedListing.stderr)
+  assert.match(mixedListing.stdout, /^machines: 3$/mu)
+  assert.match(mixedListing.stdout, /^gpu \| ssh \| GPU \| dev@gpu\.local:2222 \| \/home\/dev$/mu)
+  assert.match(mixedListing.stdout, /^wsl:Ubuntu \| wsl \| Ubuntu \| wsl:Ubuntu \| -$/mu)
+  assert.match(mixedListing.stdout, /^anchors: 2$/mu)
+  assert.match(mixedListing.stdout, /^ssh \| root@1\.2\.3\.4:\/srv\/app \| \/anchors\/build-box\/srv\/app$/mu)
+  assert.match(mixedListing.stdout, /^wsl \| wsl:Ubuntu:\/home\/app \| \/anchors\/wsl:Ubuntu\/home\/app$/mu)
+  assert.ok(!mixedListing.stdout.includes('@wsl:0'), mixedListing.stdout)
+
+  const mixedJson = await runCli(['remotes', '--endpoint', mixedHarness.endpointFile, '--json'])
+  assert.equal(mixedJson.code, 0, mixedJson.stderr)
+  const mixedPayload = jsonOf(mixedJson)
+  const wslMachine = (mixedPayload.machines as Record<string, unknown>[])
+    .find(machine => machine.id === 'wsl:Ubuntu')
+  assert.equal(wslMachine?.kind, 'wsl')
+  assert.equal(wslMachine?.distro, 'Ubuntu')
+  const wslAnchor = (mixedPayload.anchors as Record<string, unknown>[])
+    .find(anchor => anchor.dir === '/anchors/wsl:Ubuntu/home/app')
+  assert.equal(wslAnchor?.kind, 'wsl')
+  assert.equal(wslAnchor?.distro, 'Ubuntu')
 })
 
 test('dispatch --remote runs in the ensured anchor and refuses flag combinations', async () => {
@@ -1416,6 +1471,44 @@ test('dispatch --remote runs in the ensured anchor and refuses flag combinations
   assert.equal(malformed.code, 2)
   assert.match(malformed.stderr, /--remote must be/u)
   assert.equal(port.created.length, 2)
+})
+
+test('dispatch --remote parses WSL specs and resolves them to WSL anchors', async () => {
+  const port = new FakePort()
+  const remote = new FakeRemote([
+    ...FAKE_MACHINES,
+    FAKE_WSL_MACHINE,
+    { id: 'user-host', name: 'User Host', host: 'host', port: 2222, username: 'user', workspace: '/srv', color: '#123456' },
+  ])
+  const harness = await startServer(port, { remote })
+
+  const specs: readonly [string, string][] = [
+    ['wsl:Ubuntu:/home/app', '/anchors/wsl:Ubuntu/home/app'],
+    ['wsl:default:/tmp', '/anchors/wsl:Ubuntu/tmp'],
+    ['wsl:/tmp', '/anchors/wsl:Ubuntu/tmp'],
+    ['Ubuntu:/home/app', '/anchors/wsl:Ubuntu/home/app'],
+    ['user@host:2222:/srv/app', '/anchors/user-host/srv/app'],
+  ]
+  for (const [index, [spec, dir]] of specs.entries()) {
+    const result = await runCli([
+      'dispatch',
+      '--endpoint', harness.endpointFile,
+      '--remote', spec,
+      '--mode', 'read-only',
+      '--body', 'Inspect the remote tree.',
+      '--task-id', `wsl-parse-${String(index)}`,
+      '--checkpoint', '10',
+    ])
+    assert.equal(result.code, 0, `${spec}: ${result.stderr}`)
+    assert.equal(port.created[index], dir, spec)
+  }
+  assert.deepEqual(remote.ensured, [
+    { machineQuery: 'wsl:Ubuntu', remotePath: '/home/app' },
+    { machineQuery: 'wsl:default', remotePath: '/tmp' },
+    { machineQuery: 'wsl', remotePath: '/tmp' },
+    { machineQuery: 'Ubuntu', remotePath: '/home/app' },
+    { machineQuery: 'user@host:2222', remotePath: '/srv/app' },
+  ])
 })
 
 test('exec prints the verdict line and raw streams, and mirrors the exit code', async () => {
@@ -1510,6 +1603,33 @@ test('exec --remote annotates the verdict line with the remote target', async ()
   const payload = jsonOf(asJson)
   assert.equal(payload.remote, 'root@1.2.3.4:/srv/app')
   assert.equal(payload.cwd, '/anchors/build-box/srv/app')
+})
+
+test('exec --remote annotates a WSL target as wsl:<distro>:/path', async () => {
+  const remote = new FakeRemote([...FAKE_MACHINES, FAKE_WSL_MACHINE])
+  const exec = new FakeExec()
+  const harness = await startServer(new FakePort(), { remote, exec })
+
+  const ran = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'wsl:Ubuntu:/home/app',
+  ], 'pwd')
+  assert.equal(ran.code, 0, ran.stderr)
+  assert.match(ran.stdout, /^ok exit=0 1\.2s \[remote=wsl:Ubuntu:\/home\/app\]$/mu)
+  assert.equal(exec.calls[0]?.cwd, '/anchors/wsl:Ubuntu/home/app')
+  assert.equal(exec.calls[0]?.remote, 'wsl:Ubuntu:/home/app')
+
+  const asJson = await runCli([
+    'exec',
+    '--endpoint', harness.endpointFile,
+    '--remote', 'wsl:default:/home/app',
+    '--json',
+  ], 'pwd')
+  assert.equal(asJson.code, 0, asJson.stderr)
+  const payload = jsonOf(asJson)
+  assert.equal(payload.remote, 'wsl:Ubuntu:/home/app')
+  assert.equal(payload.cwd, '/anchors/wsl:Ubuntu/home/app')
 })
 
 test('exec refuses malformed command lines with exit 2 before any command runs', async () => {

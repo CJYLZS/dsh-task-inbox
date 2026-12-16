@@ -982,6 +982,8 @@ export class InboxHttpServer {
         const ensured = await engine.ensureRemoteAnchor(remote)
         cwd = ensured.dir
         ensuredRemote = formatRemoteTarget({
+          ...(ensured.machine.kind === undefined ? {} : { kind: ensured.machine.kind }),
+          ...(ensured.machine.distro === undefined ? {} : { distro: ensured.machine.distro }),
           username: ensured.machine.username,
           host: ensured.machine.host,
           port: ensured.machine.port,
@@ -1102,6 +1104,8 @@ export class InboxHttpServer {
         const ensured = await engine.ensureRemoteAnchor(remote)
         cwd = ensured.dir
         ensuredRemote = formatRemoteTarget({
+          ...(ensured.machine.kind === undefined ? {} : { kind: ensured.machine.kind }),
+          ...(ensured.machine.distro === undefined ? {} : { distro: ensured.machine.distro }),
           username: ensured.machine.username,
           host: ensured.machine.host,
           port: ensured.machine.port,

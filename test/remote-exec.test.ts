@@ -118,6 +118,17 @@ class FakePort implements SessionPort {
 const FAKE_MACHINES: readonly RemoteMachineSummary[] = [
   { id: 'build-box', name: 'Build Box', host: '1.2.3.4', port: 22, username: 'root', workspace: '/srv', color: '#888888' },
   { id: 'gpu', name: 'GPU', host: 'gpu.local', port: 2222, username: 'dev', workspace: '/home/dev', color: '#ff0000' },
+  {
+    id: 'wsl:Ubuntu',
+    name: 'Ubuntu',
+    kind: 'wsl',
+    distro: 'Ubuntu',
+    host: 'wsl',
+    port: 0,
+    username: '',
+    workspace: '',
+    color: '#00aa00',
+  },
 ]
 
 /** A remote-development fake: anchors are `/anchors/<machine-id><remote-path>`. */
@@ -149,17 +160,22 @@ class FakeRemote implements RemoteDevelopmentPort {
    */
   ensureAnchor(machineQuery: string, remotePath: string): EnsureAnchorResult {
     if (this.ensureError !== undefined) throw this.ensureError
-    const machine = this.machines.find(candidate => candidate.id === machineQuery
+    let machine = this.machines.find(candidate => candidate.id === machineQuery
       || candidate.name === machineQuery
       || `${candidate.username}@${candidate.host}:${String(candidate.port)}` === machineQuery
       || `${candidate.username}@${candidate.host}` === machineQuery
       || candidate.host === machineQuery)
+    if (machine === undefined && (machineQuery === 'wsl:default' || machineQuery === 'wsl')) {
+      machine = this.machines.find(candidate => candidate.kind === 'wsl')
+    }
     if (machine === undefined) throw new Error(`unknown remote machine "${machineQuery}"`)
     this.ensured.push({ machineQuery, remotePath })
     const dir = `/anchors/${machine.id}${remotePath}`
     if (!this.anchorsByDir.has(dir)) {
       this.anchorsByDir.set(dir, {
         dir,
+        ...(machine.kind === undefined ? {} : { kind: machine.kind }),
+        ...(machine.distro === undefined ? {} : { distro: machine.distro }),
         host: machine.host,
         port: machine.port,
         username: machine.username,
@@ -334,6 +350,38 @@ test('formatRemoteTarget omits the default SSH port and spells any other', () =>
     formatRemoteTarget({ username: 'dev', host: 'gpu.local', port: 2222, remotePath: '/home/dev/app' }),
     'dev@gpu.local:2222:/home/dev/app',
   )
+  // An absent kind remains SSH for older remote-development services.
+  assert.equal(
+    formatRemoteTarget({ kind: 'ssh', username: 'dev', host: 'gpu.local', port: 2222, remotePath: '/home/dev/app' }),
+    'dev@gpu.local:2222:/home/dev/app',
+  )
+})
+
+test('formatRemoteTarget renders WSL targets from the distribution, never @wsl:0', () => {
+  assert.equal(
+    formatRemoteTarget({
+      kind: 'wsl',
+      distro: 'Ubuntu',
+      username: '',
+      host: 'wsl',
+      port: 0,
+      remotePath: '/home/rookie/app',
+    }),
+    'wsl:Ubuntu:/home/rookie/app',
+  )
+  // Lean WSL summaries may omit SSH coordinates entirely.
+  assert.equal(
+    formatRemoteTarget({ kind: 'wsl', distro: 'Debian', remotePath: '/tmp' }),
+    'wsl:Debian:/tmp',
+  )
+  assert.equal(
+    formatRemoteTarget({ kind: 'wsl', host: 'Arch', remotePath: '/work' }),
+    'wsl:Arch:/work',
+  )
+  assert.equal(
+    formatRemoteTarget({ kind: 'wsl', remotePath: '/work' }),
+    'wsl:default:/work',
+  )
 })
 
 test('createRemotePort reads the service lazily on every call', () => {
@@ -448,15 +496,35 @@ test('GET /v1/remotes reports unavailable without a mounted service', async () =
 test('GET /v1/remotes lists the configured machines and anchors', async () => {
   const remote = new FakeRemote()
   remote.ensureAnchor('build-box', '/srv/app')
+  remote.ensureAnchor('wsl:Ubuntu', '/home/app')
   const harness = await startServer({ remote })
   const answer = await callJson(harness, 'GET', '/v1/remotes')
   assert.equal(answer.status, 200)
   assert.equal(answer.body.available, true)
   assert.deepEqual(answer.body.machines, FAKE_MACHINES)
   const anchors = answer.body.anchors as Record<string, unknown>[]
-  assert.equal(anchors.length, 1)
+  assert.equal(anchors.length, 2)
   assert.equal(anchors[0]?.dir, '/anchors/build-box/srv/app')
   assert.equal(anchors[0]?.machineId, 'build-box')
+  const wslAnchor = anchors.find(anchor => anchor.dir === '/anchors/wsl:Ubuntu/home/app')
+  assert.equal(wslAnchor?.kind, 'wsl')
+  assert.equal(wslAnchor?.distro, 'Ubuntu')
+})
+
+test('POST /v1/tasks with a WSL remote runs in the ensured WSL anchor', async () => {
+  const remote = new FakeRemote()
+  const harness = await startServer({ remote })
+  const answer = await callJson(harness, 'POST', '/v1/tasks', {
+    id: 'wsl-task',
+    remote: { machine: 'wsl:Ubuntu', path: '/home/app' },
+    mode: 'edit',
+    body: 'Work on the WSL tree.',
+  })
+  assert.equal(answer.status, 202, JSON.stringify(answer.body))
+  assert.equal(answer.body.taskId, 'wsl-task')
+  await waitUntil(() => harness.server.worker?.getTask('wsl-task').state === 'finished')
+  assert.deepEqual(harness.port.created, ['/anchors/wsl:Ubuntu/home/app'])
+  assert.equal(harness.server.worker?.getTask('wsl-task').result?.cwd, '/anchors/wsl:Ubuntu/home/app')
 })
 
 test('POST /v1/tasks with a remote runs in the ensured anchor directory', async () => {
@@ -641,6 +709,15 @@ test('POST /v1/exec resolves a remote target and annotates its result', async ()
   assert.equal(answer.body.cwd, '/anchors/build-box/srv/app')
   assert.equal(exec.calls[0]?.cwd, '/anchors/build-box/srv/app')
   assert.equal(exec.calls[0]?.remote, 'root@1.2.3.4:/srv/app')
+
+  const wsl = await callJson(harness, 'POST', '/v1/exec', {
+    remote: { machine: 'wsl:Ubuntu', path: '/home/app' },
+    command: 'pwd',
+  })
+  assert.equal(wsl.status, 200, JSON.stringify(wsl.body))
+  assert.equal(wsl.body.remote, 'wsl:Ubuntu:/home/app')
+  assert.equal(wsl.body.cwd, '/anchors/wsl:Ubuntu/home/app')
+  assert.equal(exec.calls[1]?.remote, 'wsl:Ubuntu:/home/app')
 })
 
 test('POST /v1/exec annotates a local anchor cwd without a remote request', async () => {
@@ -710,11 +787,13 @@ test('POST /v1/exec is 503 without a shell and 400 on invalid input', async () =
 test('session reads annotate conversations rooted under a remote anchor', async () => {
   const remote = new FakeRemote()
   const ensured = remote.ensureAnchor('build-box', '/srv/app')
+  const wslEnsured = remote.ensureAnchor('wsl:Ubuntu', '/home/app')
   const harness = await startServer({
     remote,
     summaries: [
       { session_id: 's1', state: 'idle', cwd: ensured.dir },
       { session_id: 's2', state: 'idle', cwd: '/work/local' },
+      { session_id: 's3', state: 'idle', cwd: wslEnsured.dir },
     ],
   })
 
@@ -724,6 +803,7 @@ test('session reads annotate conversations rooted under a remote anchor', async 
   assert.equal(sessions[0]?.remote, 'root@1.2.3.4:/srv/app')
   assert.equal(sessions[0]?.cwd, '/anchors/build-box/srv/app')
   assert.equal(sessions[1]?.remote, undefined)
+  assert.equal(sessions[2]?.remote, 'wsl:Ubuntu:/home/app')
 
   const one = await callJson(harness, 'GET', '/v1/sessions/s1')
   assert.equal(one.status, 200)
@@ -731,6 +811,10 @@ test('session reads annotate conversations rooted under a remote anchor', async 
 
   const local = await callJson(harness, 'GET', '/v1/sessions/s2')
   assert.equal(local.body.remote, undefined)
+
+  const wslOne = await callJson(harness, 'GET', '/v1/sessions/s3')
+  assert.equal(wslOne.status, 200)
+  assert.equal(wslOne.body.remote, 'wsl:Ubuntu:/home/app')
 })
 
 test('POST /v1/exec passes an operational failure through as 502 exec_failed', async () => {

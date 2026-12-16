@@ -109,14 +109,14 @@ DSH opens a session under the matching workspace, runs the turn, and returns the
 # Worker status, running/queued tasks, and stats
 node skills/dsh-worker/scripts/dsh-inbox.mjs status
 
-# List configured SSH machines & anchors (when dsh-remote-development is installed)
+# List configured SSH machines, auto-discovered WSL distros, & anchors (when dsh-remote-development is installed)
 node skills/dsh-worker/scripts/dsh-inbox.mjs remotes
 
 # List active/known sessions or probe one session's live state & context usage
 node skills/dsh-worker/scripts/dsh-inbox.mjs sessions
 node skills/dsh-worker/scripts/dsh-inbox.mjs session <session-id>
 
-# Dispatch a task (--cwd or --remote <machine>:<remotePath>; --mode read-only|edit|full-access)
+# Dispatch a task (--cwd or --remote <machine>:<remotePath>, including WSL: wsl:<distro>:/path; --mode read-only|edit|full-access)
 node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
   --cwd "/abs/path/to/repo" \
   --mode edit \

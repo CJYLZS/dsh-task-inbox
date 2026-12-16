@@ -29,6 +29,15 @@ export interface RemoteMachineSummary {
   id: string
   /** Human-readable machine name configured by the operator. */
   name: string
+  /**
+   * Machine transport: SSH or a local WSL distribution.
+   *
+   * Optional for backward compatibility with older `dsh-remote-development`
+   * releases that published only SSH machines; an absent value means `'ssh'`.
+   */
+  kind?: 'ssh' | 'wsl'
+  /** WSL distribution name when `kind === 'wsl'`. */
+  distro?: string
   /** Remote host name or address. */
   host: string
   /** Remote SSH port. */
@@ -45,6 +54,15 @@ export interface RemoteMachineSummary {
 export interface RemoteAnchorSummary {
   /** Local anchor directory a session or command is rooted in. */
   dir: string
+  /**
+   * Anchor transport: SSH or a local WSL distribution.
+   *
+   * Optional for backward compatibility with older `dsh-remote-development`
+   * releases that published only SSH anchors; an absent value means `'ssh'`.
+   */
+  kind?: 'ssh' | 'wsl'
+  /** WSL distribution name when `kind === 'wsl'`. */
+  distro?: string
   /** Remote host the anchor maps onto. */
   host: string
   /** Remote SSH port. */
@@ -162,20 +180,32 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /**
- * Render one remote target as `user@host:/remote/path`.
+ * Render one remote target as `user@host:/remote/path` or `wsl:<distro>:/remote/path`.
  *
- * Port `22` is the SSH default and is left out — it is noise in every line a
- * human reads — while any other port is spelled `user@host:port:/remote/path`
- * so the coordinates stay unambiguous.
+ * For SSH, port `22` is the SSH default and is left out — it is noise in every
+ * line a human reads — while any other port is spelled
+ * `user@host:port:/remote/path` so the coordinates stay unambiguous.
+ *
+ * A WSL anchor's transport coordinates are meaningless (`host` is a synthetic
+ * `wsl`, `port` is `0`), so a WSL target is always rendered from its
+ * distribution (falling back to the host, then `default`) as
+ * `wsl:<distro>:<remotePath>`. An absent `kind` means `'ssh'`, preserving the
+ * behavior of older remote-development releases.
  * @param info - remote coordinates to render.
  * @returns the target text.
  */
 export function formatRemoteTarget(info: {
-  readonly username: string
-  readonly host: string
-  readonly port: number
+  readonly kind?: 'ssh' | 'wsl' | undefined
+  readonly distro?: string | undefined
+  readonly username?: string | undefined
+  readonly host?: string | undefined
+  readonly port?: number | undefined
   readonly remotePath: string
 }): string {
+  if (info.kind === 'wsl') {
+    const distro = info.distro || info.host || 'default'
+    return `wsl:${distro}:${info.remotePath}`
+  }
   return info.port === 22
     ? `${info.username}@${info.host}:${info.remotePath}`
     : `${info.username}@${info.host}:${String(info.port)}:${info.remotePath}`

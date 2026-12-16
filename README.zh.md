@@ -113,7 +113,7 @@ DSH 会在对应工作区开启会话执行，完成后返回精简摘要与 `se
 # 查看 Worker 状态、运行中与排队中任务
 node skills/dsh-worker/scripts/dsh-inbox.mjs status
 
-# 列出已配置的远程机器与锚点（需配合 dsh-remote-development）
+# 列出已配置的 SSH 机器、自动发现的 WSL 发行版与锚点（需配合 dsh-remote-development）
 node skills/dsh-worker/scripts/dsh-inbox.mjs remotes
 
 # 列出活跃/已知会话，或探测单个会话的实时状态与上下文占用

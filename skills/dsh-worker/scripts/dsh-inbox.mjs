@@ -196,22 +196,27 @@ function parseNonNegativeInt(raw, flagName) {
 /**
  * Split one `--remote` value into its machine query and remote path.
  *
- * The separator is the first `:/`, so `build-box:/srv/app`,
- * `root@1.2.3.4:/srv/app`, and `root@1.2.3.4:2222:/srv/app` all split the same
- * way: everything before it is the machine query (an id, a name, or SSH
- * coordinates), everything from the slash on is the absolute remote path.
+ * The separator is the first `:/` — the colon immediately before the absolute
+ * POSIX path — so `build-box:/srv/app`, `root@1.2.3.4:/srv/app`,
+ * `root@1.2.3.4:2222:/srv/app`, `wsl:Ubuntu:/home/app`, and `wsl:/tmp` all
+ * split the same way: everything before it is the machine query (an id, a
+ * name, WSL coordinates, or SSH coordinates), everything from the slash on is
+ * the absolute remote path.
  * @param {string} spec - raw flag value.
  * @returns {{machine: string, path: string}} the target.
  */
 function parseRemoteSpec(spec) {
   const index = spec.indexOf(':/')
-  if (index < 1) {
+  const machine = index < 1 ? '' : spec.slice(0, index)
+  const path = index < 1 ? '' : spec.slice(index + 1)
+  if (machine.trim() === '' || !path.startsWith('/') || path === '') {
     throw new CliError(
       EXIT_UNREACHABLE,
-      `--remote must be <machine>:<remote-path> (for example build-box:/srv/app), got ${JSON.stringify(spec)}`,
+      '--remote must be <machine>:/<remote-path> (for example build-box:/srv/app'
+        + ' or wsl:Ubuntu:/home/app), got ' + JSON.stringify(spec),
     )
   }
-  return { machine: spec.slice(0, index), path: spec.slice(index + 1) }
+  return { machine, path }
 }
 
 /**
@@ -984,14 +989,30 @@ function formatSessionText(view, fallbackId) {
 }
 
 /**
- * Render one machine's SSH target.
+ * Read one remote summary's kind, defaulting to `ssh` for older services.
+ * @param {object} entry - one machine or anchor summary.
+ * @returns {'ssh' | 'wsl'} the transport kind.
+ */
+function remoteKind(entry) {
+  return entry.kind === 'wsl' ? 'wsl' : 'ssh'
+}
+
+/**
+ * Render one machine's remote target.
  *
- * Port `22` is the default and is left out; any other port is spelled out so
+ * A WSL machine is named by its distribution (`wsl:<distro>`); an SSH port
+ * `22` is the default and is left out, while any other port is spelled out so
  * the coordinates stay unambiguous.
  * @param {object} machine - one machine summary.
- * @returns {string} `user@host`, or `user@host:port`.
+ * @returns {string} `wsl:<distro>`, `user@host`, or `user@host:port`.
  */
 function formatMachineTarget(machine) {
+  if (remoteKind(machine) === 'wsl') {
+    const distro = typeof machine.distro === 'string' && machine.distro !== ''
+      ? machine.distro
+      : (typeof machine.name === 'string' && machine.name !== '' ? machine.name : 'default')
+    return `wsl:${distro}`
+  }
   const username = typeof machine.username === 'string' && machine.username !== '' ? machine.username : '-'
   const host = typeof machine.host === 'string' && machine.host !== '' ? machine.host : '-'
   return machine.port === 22 || machine.port === undefined
@@ -1001,13 +1022,24 @@ function formatMachineTarget(machine) {
 
 /**
  * Render one anchor's remote target.
+ *
+ * A WSL anchor is rendered as `wsl:<distro>:<remotePath>`; an SSH anchor as
+ * `user@host:/path` or `user@host:port:/path`.
  * @param {object} anchor - one anchor summary.
- * @returns {string} `user@host:/path`, or `user@host:port:/path`.
+ * @returns {string} the remote target.
  */
 function formatAnchorTarget(anchor) {
+  const path = typeof anchor.remotePath === 'string' && anchor.remotePath !== '' ? anchor.remotePath : '-'
+  if (remoteKind(anchor) === 'wsl') {
+    const distro = typeof anchor.distro === 'string' && anchor.distro !== ''
+      ? anchor.distro
+      : (typeof anchor.machineName === 'string' && anchor.machineName !== ''
+        ? anchor.machineName
+        : 'default')
+    return `wsl:${distro}:${path}`
+  }
   const username = typeof anchor.username === 'string' && anchor.username !== '' ? anchor.username : '-'
   const host = typeof anchor.host === 'string' && anchor.host !== '' ? anchor.host : '-'
-  const path = typeof anchor.remotePath === 'string' && anchor.remotePath !== '' ? anchor.remotePath : '-'
   return anchor.port === 22 || anchor.port === undefined
     ? `${username}@${host}:${path}`
     : `${username}@${host}:${String(anchor.port)}:${path}`
@@ -1031,11 +1063,12 @@ function formatRemotesText(payload) {
   if (machines.length === 0) {
     lines.push('machines: (none)')
   } else {
-    lines.push(`machines: ${machines.length}`, 'id | name | target | workspace')
+    lines.push(`machines: ${machines.length}`, 'id | kind | name | target | workspace')
     for (const entry of machines) {
       const machine = entry !== null && typeof entry === 'object' ? entry : {}
       lines.push([
         cell(machine.id),
+        remoteKind(machine),
         cell(machine.name),
         formatMachineTarget(machine),
         cell(machine.workspace),
@@ -1045,10 +1078,10 @@ function formatRemotesText(payload) {
   if (anchors.length === 0) {
     lines.push('anchors: (none)')
   } else {
-    lines.push(`anchors: ${anchors.length}`, 'target | dir')
+    lines.push(`anchors: ${anchors.length}`, 'kind | target | dir')
     for (const entry of anchors) {
       const anchor = entry !== null && typeof entry === 'object' ? entry : {}
-      lines.push([formatAnchorTarget(anchor), cell(anchor.dir)].join(' | '))
+      lines.push([remoteKind(anchor), formatAnchorTarget(anchor), cell(anchor.dir)].join(' | '))
     }
   }
   return lines.join('\n')
@@ -1611,7 +1644,7 @@ function printUsage() {
     '',
     'Dispatch options:',
     '  --cwd <abs-path>       Absolute working directory for the worker (required, unless --remote)',
-    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app',
+    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app or wsl:Ubuntu:/home/app',
     '  --mode <mode>          read-only (default), edit, or full-access',
     '  --session <id>         Continue an existing DSH conversation; omit for a new one',
     '  --compact              Compact that conversation before the task starts',
@@ -1626,7 +1659,7 @@ function printUsage() {
     '',
     'Exec options:',
     '  --cwd <abs-path>       Absolute working directory (required, unless --remote)',
-    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app',
+    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app or wsl:Ubuntu:/home/app',
     '  --mode <mode>          read-only (default), edit, or full-access',
     '  --timeout <sec>        Command timeout in seconds (default: 30)',
     '  --command-file <path>  Read the command/script from a UTF-8 file',
@@ -1635,7 +1668,7 @@ function printUsage() {
     '',
     'File options (read / edit / write):',
     '  --cwd <abs-path>       Absolute working directory (required, unless --remote)',
-    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app',
+    '  --remote <spec>        Remote machine and path, e.g. build-box:/srv/app or wsl:Ubuntu:/home/app',
     '  --start <n>            read: 1-based start line (default: 1)',
     '  --end <n>              read: 1-based inclusive end line (default: start + 199)',
     '  --max-chars <n>        read: character budget (default: 16000)',
