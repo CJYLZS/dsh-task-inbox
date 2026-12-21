@@ -57,23 +57,6 @@ import {
 } from './question.ts'
 import { TaskQueue } from './queue.ts'
 import {
-  DEFAULT_EXEC_TIMEOUT_MS,
-  ShellUnavailableError,
-  type ExecCommandInput,
-  type ExecCommandResult,
-  type ExecPort,
-} from './exec.ts'
-import {
-  FsUnavailableError,
-  type FsEditInput,
-  type FsEditResult,
-  type FsPort,
-  type FsReadInput,
-  type FsReadResult,
-  type FsWriteInput,
-  type FsWriteResult,
-} from './fs.ts'
-import {
   RemoteDevelopmentUnavailableError,
   formatRemoteTarget,
   type EnsureAnchorResult,
@@ -148,24 +131,10 @@ export interface WorkerEngineOptions {
    * Remote-development capabilities, when the composition mounts them.
    *
    * Optional because the service is a sibling plugin's, not this one's: absent
-   * means `GET /v1/remotes` reports unavailable and a task or exec naming a
-   * `remote` is refused, while local work is unaffected.
+   * means `GET /v1/remotes` reports unavailable and a task naming a `remote`
+   * is refused, while local work is unaffected.
    */
   readonly remoteDevelopment?: RemoteDevelopmentPort
-  /**
-   * Direct command execution, when the composition mounts a shell service.
-   *
-   * Optional for the same reason: absent means `POST /v1/exec` answers `503`
-   * while dispatched tasks keep running through the session port.
-   */
-  readonly exec?: ExecPort
-  /**
-   * Direct file read/edit/write, when the composition mounts a filesystem
-   * service (`ctx.fs`).
-   *
-   * Optional for the same reason: absent means `POST /v1/fs/*` answers `503`.
-   */
-  readonly fs?: FsPort
 }
 
 /**
@@ -810,136 +779,6 @@ export class WorkerEngine {
   remoteTargetForPath(localPath: string): string | undefined {
     const anchor = this.anchorForPath(localPath)
     return anchor === null ? undefined : formatRemoteTarget(anchor)
-  }
-
-  /**
-   * Run one command directly through the exec port, with no model turn.
-   *
-   * The caller's defaults are completed here — `read-only` mode, the default
-   * exec timeout — so every port behind this one sees a fully specified
-   * request. A result that omits its directory is credited with the requested
-   * one, and a result with no remote target of its own gains the anchor target
-   * for the directory it ran in.
-   * @param input - command, directory, and limits.
-   * @returns how the command ended.
-   * @throws {@link ShellUnavailableError} when no shell service is mounted.
-   */
-  async runExec(input: ExecCommandInput): Promise<ExecCommandResult> {
-    const port = this.options.exec
-    if (port === undefined || port.isAvailable?.() === false) {
-      throw new ShellUnavailableError(
-        'shell-unavailable: cannot execute a command because no shell service'
-        + ' (@deepseek-ai/dsh-shell) is mounted in this composition',
-      )
-    }
-    const request: ExecCommandInput = {
-      cwd: input.cwd,
-      command: input.command,
-      mode: input.mode ?? 'read-only',
-      timeoutMs: input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
-      ...(input.remote === undefined ? {} : { remote: input.remote }),
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    }
-    const result = typeof port.execute === 'function'
-      ? await port.execute(request)
-      : await (port.exec as NonNullable<ExecPort['exec']>)(request)
-    const remote = result.remote ?? input.remote ?? this.remoteTargetForPath(input.cwd)
-    return {
-      ...result,
-      cwd: typeof result.cwd === 'string' && result.cwd !== '' ? result.cwd : input.cwd,
-      exitCode: result.exitCode ?? null,
-      signal: result.signal ?? null,
-      timedOut: result.timedOut === true,
-      aborted: result.aborted === true,
-      durationMs: typeof result.durationMs === 'number' && Number.isFinite(result.durationMs)
-        ? result.durationMs
-        : 0,
-      stdout: typeof result.stdout === 'string' ? result.stdout : '',
-      stderr: typeof result.stderr === 'string' ? result.stderr : '',
-      ...(remote === undefined ? {} : { remote }),
-    }
-  }
-
-  /**
-   * Alias of {@link WorkerEngine.runExec} under the exec surface's own verb.
-   * @param input - command, directory, and limits.
-   * @returns how the command ended.
-   */
-  async execCommand(input: ExecCommandInput): Promise<ExecCommandResult> {
-    return await this.runExec(input)
-  }
-
-  private requireFsPort(): FsPort {
-    const port = this.options.fs
-    if (port === undefined || port.isAvailable?.() === false) {
-      throw new FsUnavailableError(
-        'fs-unavailable: cannot perform file operations because no filesystem service'
-        + ' (@deepseek-ai/dsh-fs) is mounted in this composition',
-      )
-    }
-    return port
-  }
-
-  /**
-   * Read a line-paginated slice of a file directly through `ctx.fs`.
-   * @param input - directory, path, and line/character bounds.
-   * @returns the file slice and metadata.
-   * @throws {@link FsUnavailableError} when no filesystem service is mounted.
-   */
-  async readFile(input: FsReadInput): Promise<FsReadResult> {
-    const port = this.requireFsPort()
-    const remote = input.remote ?? this.remoteTargetForPath(input.cwd)
-    const result = await port.readFile({
-      ...input,
-      ...(remote === undefined ? {} : { remote }),
-    })
-    const annotated = result.remote ?? remote
-    return {
-      ...result,
-      ...(annotated === undefined ? {} : { remote: annotated }),
-    }
-  }
-
-  /**
-   * Apply one or more exact-match edits to a file directly through `ctx.fs`.
-   * @param input - directory, path, sandbox mode, and edit items.
-   * @returns the new version and compact unified diff.
-   * @throws {@link FsUnavailableError} when no filesystem service is mounted.
-   */
-  async editFile(input: FsEditInput): Promise<FsEditResult> {
-    const port = this.requireFsPort()
-    const remote = input.remote ?? this.remoteTargetForPath(input.cwd)
-    const result = await port.editFile({
-      ...input,
-      mode: input.mode ?? 'edit',
-      ...(remote === undefined ? {} : { remote }),
-    })
-    const annotated = result.remote ?? remote
-    return {
-      ...result,
-      ...(annotated === undefined ? {} : { remote: annotated }),
-    }
-  }
-
-  /**
-   * Create or overwrite a UTF-8 text file directly through `ctx.fs`.
-   * @param input - directory, path, sandbox mode, and content.
-   * @returns operation kind, size summary, and new version.
-   * @throws {@link FsUnavailableError} when no filesystem service is mounted.
-   */
-  async writeFile(input: FsWriteInput): Promise<FsWriteResult> {
-    const port = this.requireFsPort()
-    const remote = input.remote ?? this.remoteTargetForPath(input.cwd)
-    const result = await port.writeFile({
-      ...input,
-      mode: input.mode ?? 'edit',
-      ...(remote === undefined ? {} : { remote }),
-    })
-    const annotated = result.remote ?? remote
-    return {
-      ...result,
-      ...(annotated === undefined ? {} : { remote: annotated }),
-    }
   }
 
   /**

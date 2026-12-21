@@ -38,8 +38,6 @@ import {
 import { InboxHttpServer } from './http-server.ts'
 import { inboxCommand } from './command.ts'
 import { createSessionPort } from './session-port.ts'
-import { createExecPort } from './exec.ts'
-import { createFsPort } from './fs.ts'
 import { createRemotePort } from './remote.ts'
 import { WorkerEngine } from './worker-engine.ts'
 
@@ -166,57 +164,6 @@ export type {
   RemoteMachineSummary,
   RemoteTargetInput,
 } from './remote.ts'
-export {
-  DEFAULT_EXEC_TIMEOUT_MS,
-  MAX_EXEC_TIMEOUT_MS,
-  MIN_EXEC_TIMEOUT_MS,
-  ShellUnavailableError,
-  createExecPort,
-  isShellUnavailableError,
-} from './exec.ts'
-export type {
-  ExecCommandInput,
-  ExecCommandResult,
-  ExecPort,
-  ShellCollectedOutputLike,
-  ShellExecutionLike,
-  ShellExecPort,
-  ShellExecRequestLike,
-  ShellExecSpecLike,
-  ShellRunResultLike,
-  ShellSandboxPolicyLike,
-} from './exec.ts'
-export {
-  DEFAULT_FS_READ_LINES,
-  DEFAULT_FS_READ_MAX_CHARS,
-  FsOperationError,
-  FsUnavailableError,
-  MAX_FS_READ_MAX_CHARS,
-  MIN_FS_READ_MAX_CHARS,
-  buildCompactUnifiedDiff,
-  createFsPort,
-  fsErrorCode,
-  isFsUnavailableError,
-  splitLines,
-} from './fs.ts'
-export type {
-  FsEditInput,
-  FsEditItem,
-  FsEditResult,
-  FsPort,
-  FsReadInput,
-  FsReadResult,
-  FsWriteInput,
-  FsWriteResult,
-  HostFsEditOutcomeLike,
-  HostFsEditRequestLike,
-  HostFsLike,
-  HostFsSandboxPolicyLike,
-  HostFsStatLike,
-  HostFsTargetLike,
-  HostFsWriteIntentLike,
-  HostFsWriteOutcomeLike,
-} from './fs.ts'
 
 /** Plugin identity in cordis diagnostics. */
 export const name = 'task-inbox'
@@ -260,8 +207,6 @@ export function apply(ctx: Context, config: InboxConfigInput): void {
       // mounting, unloading, or hot-reloading any sibling plugin after this one
       // loads never leaves a stale service behind.
       remoteDevelopment: createRemotePort(ctx),
-      exec: createExecPort(ctx),
-      fs: createFsPort(ctx),
     }),
     endpointFile: () => resolveEndpointFile(resolve()),
     logger,

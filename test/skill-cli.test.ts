@@ -32,11 +32,6 @@ import type { ProgressEvent } from '../src/progress.ts'
 import type { AskUserQuestionItem } from '../src/question.ts'
 import { WorkerEngine, type WorkerEngineConfig } from '../src/worker-engine.ts'
 import type {
-  ExecCommandInput,
-  ExecCommandResult,
-  ExecPort,
-} from '../src/exec.ts'
-import type {
   EnsureAnchorResult,
   RemoteAnchorSummary,
   RemoteDevelopmentPort,
@@ -323,37 +318,6 @@ class FakeRemote implements RemoteDevelopmentPort {
   }
 }
 
-/** An exec fake whose answers a test controls per call. */
-class FakeExec implements ExecPort {
-  readonly calls: ExecCommandInput[] = []
-  /** When set, produces the result for each call. */
-  respond: ((input: ExecCommandInput) => ExecCommandResult) | undefined
-  /** When set, the execution itself fails with this operational error. */
-  failWith: Error | undefined
-
-  /**
-   * @param input - the command requested.
-   * @returns a successful echo unless `respond` says otherwise.
-   */
-  async execute(input: ExecCommandInput): Promise<ExecCommandResult> {
-    this.calls.push(input)
-    if (this.failWith !== undefined) throw this.failWith
-    if (this.respond !== undefined) return this.respond(input)
-    return {
-      ok: true,
-      cwd: input.cwd,
-      ...(input.remote === undefined ? {} : { remote: input.remote }),
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      aborted: false,
-      durationMs: 1200,
-      stdout: 'hello\n',
-      stderr: '',
-    }
-  }
-}
-
 /** One running server plus the fake behind it. */
 interface Harness {
   readonly server: InboxHttpServer
@@ -369,7 +333,7 @@ interface Harness {
  */
 async function startServer(
   port: FakePort,
-  options: { pingIntervalMs?: number; remote?: FakeRemote; exec?: FakeExec } = {},
+  options: { pingIntervalMs?: number; remote?: FakeRemote } = {},
 ): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-skill-cli-'))
   created.push(dir)
@@ -380,7 +344,6 @@ async function startServer(
       config: () => TEST_CONFIG,
       logger,
       ...(options.remote === undefined ? {} : { remoteDevelopment: options.remote }),
-      ...(options.exec === undefined ? {} : { exec: options.exec }),
     }),
     endpointFile: () => endpointFile,
     logger,
@@ -1509,276 +1472,6 @@ test('dispatch --remote parses WSL specs and resolves them to WSL anchors', asyn
     { machineQuery: 'Ubuntu', remotePath: '/home/app' },
     { machineQuery: 'user@host:2222', remotePath: '/srv/app' },
   ])
-})
-
-test('exec prints the verdict line and raw streams, and mirrors the exit code', async () => {
-  const exec = new FakeExec()
-  const harness = await startServer(new FakePort(), { exec })
-  const cwd = await makeCwd()
-
-  const ran = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-  ], 'echo hello')
-  assert.equal(ran.code, 0, ran.stderr)
-  assert.match(ran.stdout, /^ok exit=0 1\.2s$/mu)
-  assert.match(ran.stdout, /^---$/mu)
-  assert.ok(ran.stdout.includes('hello\n'), ran.stdout)
-  assert.equal(exec.calls[0]?.command, 'echo hello')
-  assert.equal(exec.calls[0]?.mode, 'read-only')
-  assert.equal(exec.calls[0]?.timeoutMs, 30_000)
-
-  const script = join(cwd, 'script.sh')
-  await writeFile(script, 'echo hello world\n', 'utf8')
-  const fromFile = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--mode', 'edit',
-    '--timeout', '5',
-    '--command-file', script,
-  ])
-  assert.equal(fromFile.code, 0, fromFile.stderr)
-  assert.equal(exec.calls[1]?.command, 'echo hello world\n')
-  assert.equal(exec.calls[1]?.mode, 'edit')
-  assert.equal(exec.calls[1]?.timeoutMs, 5000)
-
-  exec.respond = input => ({
-    ok: false,
-    cwd: input.cwd,
-    exitCode: 3,
-    signal: null,
-    timedOut: false,
-    aborted: false,
-    durationMs: 250,
-    stdout: '',
-    stderr: 'boom\n',
-  })
-  const failed = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-  ], 'false')
-  assert.equal(failed.code, 1)
-  assert.match(failed.stdout, /^error exit=3 0\.3s$/mu)
-  assert.match(failed.stdout, /^\[stderr\]$/mu)
-  assert.ok(failed.stdout.includes('boom'), failed.stdout)
-
-  exec.respond = undefined
-  const asJson = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--json',
-  ], 'echo hello')
-  assert.equal(asJson.code, 0, asJson.stderr)
-  const payload = jsonOf(asJson)
-  assert.equal(payload.ok, true)
-  assert.equal(payload.exitCode, 0)
-  assert.equal(payload.stdout, 'hello\n')
-})
-
-test('exec --remote annotates the verdict line with the remote target', async () => {
-  const remote = new FakeRemote()
-  const exec = new FakeExec()
-  const harness = await startServer(new FakePort(), { remote, exec })
-
-  const ran = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--remote', 'dev@gpu.local:/home/dev/app',
-  ], 'pwd')
-  assert.equal(ran.code, 0, ran.stderr)
-  assert.match(ran.stdout, /^ok exit=0 1\.2s \[remote=dev@gpu\.local:2222:\/home\/dev\/app\]$/mu)
-  assert.equal(exec.calls[0]?.cwd, '/anchors/gpu/home/dev/app')
-
-  const asJson = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--remote', 'build-box:/srv/app',
-    '--json',
-  ], 'pwd')
-  assert.equal(asJson.code, 0, asJson.stderr)
-  const payload = jsonOf(asJson)
-  assert.equal(payload.remote, 'root@1.2.3.4:/srv/app')
-  assert.equal(payload.cwd, '/anchors/build-box/srv/app')
-})
-
-test('exec --remote annotates a WSL target as wsl:<distro>:/path', async () => {
-  const remote = new FakeRemote([...FAKE_MACHINES, FAKE_WSL_MACHINE])
-  const exec = new FakeExec()
-  const harness = await startServer(new FakePort(), { remote, exec })
-
-  const ran = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--remote', 'wsl:Ubuntu:/home/app',
-  ], 'pwd')
-  assert.equal(ran.code, 0, ran.stderr)
-  assert.match(ran.stdout, /^ok exit=0 1\.2s \[remote=wsl:Ubuntu:\/home\/app\]$/mu)
-  assert.equal(exec.calls[0]?.cwd, '/anchors/wsl:Ubuntu/home/app')
-  assert.equal(exec.calls[0]?.remote, 'wsl:Ubuntu:/home/app')
-
-  const asJson = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--remote', 'wsl:default:/home/app',
-    '--json',
-  ], 'pwd')
-  assert.equal(asJson.code, 0, asJson.stderr)
-  const payload = jsonOf(asJson)
-  assert.equal(payload.remote, 'wsl:Ubuntu:/home/app')
-  assert.equal(payload.cwd, '/anchors/wsl:Ubuntu/home/app')
-})
-
-test('exec refuses malformed command lines with exit 2 before any command runs', async () => {
-  const exec = new FakeExec()
-  const harness = await startServer(new FakePort(), { exec })
-  const cwd = await makeCwd()
-
-  const neither = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-  ], 'echo hi')
-  assert.equal(neither.code, 2)
-  assert.match(neither.stderr, /exactly one of --cwd/u)
-
-  const both = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--remote', 'build-box:/srv/app',
-  ], 'echo hi')
-  assert.equal(both.code, 2)
-  assert.match(both.stderr, /exactly one of --cwd/u)
-
-  const noCommand = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-  ])
-  assert.equal(noCommand.code, 2)
-  assert.match(noCommand.stderr, /requires a command/u)
-  assert.match(noCommand.stderr, /stdin|--command-file/u)
-
-  const badMode = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--mode', 'god',
-  ], 'echo hi')
-  assert.equal(badMode.code, 2)
-  assert.match(badMode.stderr, /--mode must be one of/u)
-
-  // Inline commands are refused whatever spelling carried them: the script
-  // must arrive whole, via stdin or a file, never flattened by a shell.
-  const positional = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--',
-    'echo',
-    'hi',
-  ], 'echo hi')
-  assert.equal(positional.code, 2)
-  assert.match(positional.stderr, /stdin|--command-file/u)
-
-  const inline = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--command', 'echo hi',
-  ])
-  assert.equal(inline.code, 2)
-  assert.match(inline.stderr, /stdin|--command-file/u)
-
-  const missingFile = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--command-file', join(cwd, 'no-such-script.sh'),
-  ])
-  assert.equal(missingFile.code, 2)
-  assert.match(missingFile.stderr, /--command-file/u)
-  assert.deepEqual(exec.calls, [])
-})
-
-test('exec --max-chars caps text output with a hint while --json stays lossless', async () => {
-  const exec = new FakeExec()
-  const long = 'x'.repeat(20_000)
-  exec.respond = input => ({
-    ok: true,
-    cwd: input.cwd,
-    exitCode: 0,
-    signal: null,
-    timedOut: false,
-    aborted: false,
-    durationMs: 10,
-    stdout: long,
-    stderr: '',
-  })
-  const harness = await startServer(new FakePort(), { exec })
-  const cwd = await makeCwd()
-
-  const capped = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-  ], 'echo long')
-  assert.equal(capped.code, 0, capped.stderr)
-  assert.match(capped.stdout, /^ok exit=0 /mu)
-  assert.ok(
-    capped.stdout.includes('…[truncated, pass --max-chars 16000 or --json for full output]'),
-    capped.stdout.slice(0, 200),
-  )
-  assert.ok(capped.stdout.trim().length <= 16000, String(capped.stdout.trim().length))
-  assert.ok(!capped.stdout.includes(long))
-
-  const small = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--max-chars', '2000',
-  ], 'echo long')
-  assert.equal(small.code, 0, small.stderr)
-  assert.ok(small.stdout.includes('pass --max-chars 2000 or --json'), small.stdout.slice(0, 200))
-  assert.ok(small.stdout.trim().length <= 2000, String(small.stdout.trim().length))
-
-  const asJson = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--json',
-  ], 'echo long')
-  assert.equal(asJson.code, 0, asJson.stderr)
-  assert.equal(jsonOf(asJson).stdout, long)
-})
-
-test('exec surfaces a 502 exec_failed operational error and exits 2', async () => {
-  const exec = new FakeExec()
-  exec.failWith = new Error("cannot use remote working directory '/missing': No such file or directory")
-  const harness = await startServer(new FakePort(), { exec })
-  const cwd = await makeCwd()
-
-  const ran = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-  ], 'echo hi')
-  assert.equal(ran.code, 2)
-  assert.match(ran.stderr, /cannot use remote working directory/u)
-
-  const asJson = await runCli([
-    'exec',
-    '--endpoint', harness.endpointFile,
-    '--cwd', cwd,
-    '--json',
-  ], 'echo hi')
-  assert.equal(asJson.code, 2)
-  const payload = jsonOf(asJson)
-  assert.equal(payload.stage, 'unreachable')
-  assert.match(String(payload.error), /cannot use remote working directory/u)
 })
 
 test('sessions shows the remote target in place of the anchor cwd', async () => {

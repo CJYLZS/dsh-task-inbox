@@ -17,7 +17,8 @@ Use `scripts/dsh-inbox.mjs` (relative to this skill's directory) for all worker 
 ## When to Delegate
 
 - **Delegate to DSH**: broad codebase exploration, multi-file refactors, iterative test-fix loops, log analysis, or repetitive edits where you only need the final summary.
-- **Do it yourself**: reading 1–3 known files, small targeted edits, or quick commands.
+- **Direct non-LLM remote/WSL ops**: use the `dsh-remote` skill (`dsh-remote-development` Remote Gateway) for `exec`, `read`/`edit`/`write`, `ls`, `search`/`grep`, and binary `pull`/`push` on SSH hosts or WSL distributions.
+- **Do it yourself**: reading 1–3 known local files, small targeted edits, or quick commands.
 
 ## Common Conventions
 
@@ -98,63 +99,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs remotes
 - `session <session-id>`: probes one session's live state (`idle`, `running`, or `cold`), context usage, and `remote` target (when on a remote/WSL anchor) without waking a cold session.
 - `remotes`: lists SSH machines, auto-discovered WSL distributions (`kind=wsl`), and existing anchors exposed by `dsh-remote-development` (or `remotes: unavailable` if not installed).
 
-### 5. Direct command execution without LLM (`exec`)
-
-```sh
-# POSIX shell (bash / zsh) — batch related checks in one call via heredoc:
-node <skill-dir>/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app" <<'EOF'
-git status -s
-git log -n 5 --oneline
-EOF
-
-# PowerShell — use a single-quoted here-string (@' ... '@) piped to stdin:
-@'
-git status -s
-git log -n 5 --oneline
-'@ | node <skill-dir>/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app"
-
-# Or read a script file (works identically on any shell):
-node <skill-dir>/scripts/dsh-inbox.mjs exec --cwd "/abs/path/to/repo" --mode edit --timeout 60 --command-file check.sh
-```
-
-Runs a command directly through DSH's `ctx.shell` with zero LLM cost — ideal for remote reconnaissance before dispatching or independent verification (`git diff`, tests, builds) in workspaces managed by `dsh-remote-development`.
-
-- **Command input (stdin or `--command-file <path>` only)**: inline command args are intentionally unsupported to avoid shell quoting issues; batch multiple related read-only checks into one multi-line script instead of running many single-command round-trips.
-- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive). For native WSL workspaces (no SSH required), use `--remote wsl:<distro>:/path`, `--remote wsl:default:/path`, or `--remote <distro>:/path`.
-- `--mode read-only|edit|full-access` (default: `read-only`).
-- `--timeout <sec>` (default: `30`, range `1`–`600`).
-- `--max-chars <n>` (default: `16000`): truncates combined `stdout`/`stderr` in default text output to protect context (`--json` always returns lossless full output).
-- Exits `0` if command exited `0`, `1` on non-zero exit / timeout / abort, `2` on unreachable, `exec_failed` (e.g. SSH connect or remote `cd` failure), or CLI usage error.
-
-### 5b. Direct file read / edit / write without LLM (`read` / `edit` / `write`)
-
-Use these for small targeted file reads or edits (e.g. 1–20 lines in remote configs/scripts) instead of spawning an LLM turn or hand-crafting `sed`/`python` one-liners over `exec`. All three go directly through DSH's `ctx.fs` (local or SFTP via `dsh-remote-development`), with zero shell parsing:
-
-```sh
-# Read a line-paginated slice (returns line numbers + version token):
-node <skill-dir>/scripts/dsh-inbox.mjs read --remote "build-box:/srv/app" config.yaml --start 1 --end 120
-
-# Edit with exact-match JSON (stdin or --file; supports {"target","replacement"} or {"edits":[...]}):
-# POSIX shell (bash / zsh):
-node <skill-dir>/scripts/dsh-inbox.mjs edit --remote "build-box:/srv/app" config.yaml <<'EOF'
-{"edits":[{"target":"port: 8000","replacement":"port: 9000"}]}
-EOF
-
-# PowerShell:
-@'
-{"edits":[{"target":"port: 8000","replacement":"port: 9000"}]}
-'@ | node <skill-dir>/scripts/dsh-inbox.mjs edit --remote "build-box:/srv/app" config.yaml
-
-# Write / create a new UTF-8 file (stdin or --file; add --create-only to fail if it exists):
-node <skill-dir>/scripts/dsh-inbox.mjs write --remote "build-box:/srv/app" scripts/check.sh --create-only --file local-check.sh
-```
-
-- `--cwd <abs-path>` or `--remote <machine>:<remotePath>` (one required, mutually exclusive). For native WSL workspaces (no SSH required), use `--remote wsl:<distro>:/path`, `--remote wsl:default:/path`, or `--remote <distro>:/path`.
-- `edit` validates every target in memory before writing (atomic all-or-nothing) and returns a compact unified diff.
-- `edit` / `write` default to `--mode edit` (`workspace-write`, confined to the target directory); pass `--expected-version <v>` from `read` for optimistic concurrency.
-- Exits `0` on success, `1` on file/edit refusal (`FS_NOT_FOUND`, `FS_EDIT_NOT_FOUND`, `FS_AMBIGUOUS_EDIT`, `FS_SANDBOX_DENIED`, `FS_STALE_VERSION`, `FS_NOT_OBSERVED`), `2` on unreachable or `fs-unavailable`.
-
-### 6. Answer a permission approval
+### 5. Answer a permission approval
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs approve <approval-id> --wait
@@ -164,7 +109,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs reject <approval-id> --wait --reason "out
 - `--wait`: once accepted, immediately resume waiting on the task's SSE stream (`0`/`1`/`3`/`4`/`5`).
 - `--reason <text>`: recorded on the decision.
 
-### 7. Answer a user question or plan review
+### 6. Answer a user question or plan review
 
 ```sh
 # Single-question shortcuts (auto-resolves question id via GET /v1/questions/<id>):
@@ -183,7 +128,7 @@ node <skill-dir>/scripts/dsh-inbox.mjs answer <question-id> --cancel --reason "p
 - Every question ID must be answered once. Invalid batches exit `1` and keep the question pending, so fix and retry the same `<question-id>`.
 - `--wait` resumes waiting on the task's SSE stream (`0`/`1`/`3`/`4`/`5`).
 
-### 8. Cancel a task
+### 7. Cancel a task
 
 ```sh
 node <skill-dir>/scripts/dsh-inbox.mjs cancel <task-id> --reason "off track: editing wrong module"

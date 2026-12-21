@@ -123,17 +123,6 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs dispatch \
   --checkpoint 300 \
   --body-file task.txt
 
-# Run a direct non-LLM verification command (stdin or --command-file; supports --cwd / --remote, --max-chars)
-node skills/dsh-worker/scripts/dsh-inbox.mjs exec --remote "build-box:/srv/app" <<'EOF'
-git status -s
-git diff --stat
-EOF
-
-# Direct non-LLM file read / exact-match edit / write via ctx.fs (no shell quoting)
-node skills/dsh-worker/scripts/dsh-inbox.mjs read --remote "build-box:/srv/app" config.yaml --start 1 --end 100
-node skills/dsh-worker/scripts/dsh-inbox.mjs edit --remote "build-box:/srv/app" config.yaml --file edits.json
-node skills/dsh-worker/scripts/dsh-inbox.mjs write --remote "build-box:/srv/app" new.sh --create-only --file new.sh
-
 # Wait on an already-dispatched task via SSE (after --no-wait or checkpoint exit)
 node skills/dsh-worker/scripts/dsh-inbox.mjs wait <task-id> --checkpoint 300
 
@@ -154,6 +143,8 @@ node skills/dsh-worker/scripts/dsh-inbox.mjs cancel <task-id> --reason "plan cha
 ```
 
 Discovery file resolution matches the plugin: `--endpoint` > `$DSH_INBOX_ENDPOINT` > `--dir/server.json` > `$DSH_INBOX_DIR/server.json` > `$DSH_HOME/inbox/server.json` > `~/.dsh/inbox/server.json`.
+
+> For direct, non-LLM commands, file operations, directory listings, searches, and binary transfers on SSH hosts or WSL distributions, use the `dsh-remote` CLI/skill shipped with `dsh-remote-development` instead of spawning a worker turn.
 
 ### Exit Codes
 
@@ -231,10 +222,6 @@ Security rules enforced on every request:
 | `GET /v1/status` | Server liveness, bound URL, `running`, `runningIds`, `queuedIds`, `last`, and counters. |
 | `GET /v1/remotes` | List SSH machines and anchors exposed by `dsh-remote-development` (`available: false` when absent). |
 | `POST /v1/tasks` | Submit a task (`202`). Body: `{ cwd \| remote: { machine, path }, body, taskId?, sessionId?, mode?, compact? }`. |
-| `POST /v1/exec` | Execute a command directly via `ctx.shell` without invoking an LLM (default `read-only`). Body: `{ cwd \| remote, command, mode?, timeoutMs? }`; returns `503` if `shell` is unavailable, `502` (`exec_failed`) on SSH/runtime errors. |
-| `POST /v1/fs/read` | Read a line-paginated slice via `ctx.fs` (local or SFTP). Body: `{ cwd \| remote, path, startLine?, endLine?, maxChars? }`. |
-| `POST /v1/fs/edit` | Apply atomic exact-match edits via `ctx.fs` and return a compact unified diff. Body: `{ cwd \| remote, path, edits: [{ target, replacement, replaceAll? }], mode?, expectedVersion? }`. |
-| `POST /v1/fs/write` | Create or overwrite a UTF-8 file via `ctx.fs`. Body: `{ cwd \| remote, path, content, mode?, createOnly?, expectedVersion? }`. |
 | `GET /v1/tasks/:id` | Read task state (`unknown` / `queued` / `running` with `progress` / `finished` with result). Supports `?progress_limit=&progress_window_sec=`. |
 | `GET /v1/tasks/:id/events` | SSE stream. Immediately emits `snapshot` (or `finished` if already settled), then `progress`, `approval_required`, `question_required`, `finished`, plus `: ping` every 15s. |
 | `POST /v1/tasks/:id/cancel` | Cancel a task. Body: `{ reason? }`. Returns `outcome`: `cancelled_queued`, `cancelling_running`, `already_finished`, or `unknown`. |

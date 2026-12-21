@@ -1,11 +1,10 @@
 /**
- * Remote targets and direct exec, exercised through the ports and the HTTP surface.
+ * Remote targets, exercised through the ports and the HTTP surface.
  *
- * The remote-development service and the shell executor are fakes with the
- * same shapes the host services publish — synchronous remote reads and
- * anchors, a shell that resolves then executes — so these tests pin the
- * integration contract (target text, anchor-as-cwd, exec defaults and
- * refusals, session annotation) without a live harness or a live machine.
+ * The remote-development service is a fake with the same shape the host
+ * service publishes — synchronous remote reads and anchors — so these tests
+ * pin the integration contract (target text, anchor-as-cwd, task routing and
+ * session annotation) without a live harness or a live machine.
  */
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -20,16 +19,6 @@ import type {
   SessionStatus,
   SessionSummary,
 } from '../src/dispatch.ts'
-import {
-  ShellUnavailableError,
-  createExecPort,
-  type ExecCommandInput,
-  type ExecCommandResult,
-  type ExecPort,
-  type ShellExecRequestLike,
-  type ShellExecSpecLike,
-  type ShellRunResultLike,
-} from '../src/exec.ts'
 import { InboxHttpServer, type InboxEndpoint } from '../src/http-server.ts'
 import {
   createRemotePort,
@@ -204,60 +193,27 @@ class FakeRemote implements RemoteDevelopmentPort {
   }
 }
 
-/** An exec fake whose answers a test controls per call. */
-class FakeExec implements ExecPort {
-  readonly calls: ExecCommandInput[] = []
-  /** When set, produces the result (and may omit `remote`, as a lean port would). */
-  respond: ((input: ExecCommandInput) => ExecCommandResult) | undefined
-  /** When set, the execution itself fails with this operational error. */
-  failWith: Error | undefined
-
-  /**
-   * @param input - the command requested.
-   * @returns a successful echo unless `respond` says otherwise.
-   */
-  async execute(input: ExecCommandInput): Promise<ExecCommandResult> {
-    this.calls.push(input)
-    if (this.failWith !== undefined) throw this.failWith
-    if (this.respond !== undefined) return this.respond(input)
-    return {
-      ok: true,
-      cwd: input.cwd,
-      ...(input.remote === undefined ? {} : { remote: input.remote }),
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      aborted: false,
-      durationMs: 1200,
-      stdout: 'hello\n',
-      stderr: '',
-    }
-  }
-}
-
 /** One running server plus the fakes behind it. */
 interface Harness {
   readonly server: InboxHttpServer
   readonly endpoint: InboxEndpoint
   readonly port: FakePort
   readonly remote?: FakeRemote
-  readonly exec?: FakeExec
 }
 
 /** Overrides one test may set on its harness. */
 interface HarnessOverrides {
   readonly remote?: FakeRemote
-  readonly exec?: FakeExec
   readonly summaries?: readonly SessionSummary[]
 }
 
 /**
  * Start one server on an ephemeral port and read its discovery file.
- * @param overrides - remote and exec fakes to mount, when any.
+ * @param overrides - remote fake and summaries to mount, when any.
  * @returns the harness.
  */
 async function startServer(overrides: HarnessOverrides = {}): Promise<Harness> {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-exec-'))
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-'))
   created.push(dir)
   const endpointFile = join(dir, 'server.json')
   const port = new FakePort()
@@ -268,7 +224,6 @@ async function startServer(overrides: HarnessOverrides = {}): Promise<Harness> {
       config: () => TEST_CONFIG,
       logger,
       ...(overrides.remote === undefined ? {} : { remoteDevelopment: overrides.remote }),
-      ...(overrides.exec === undefined ? {} : { exec: overrides.exec }),
     }),
     endpointFile: () => endpointFile,
     logger,
@@ -281,7 +236,6 @@ async function startServer(overrides: HarnessOverrides = {}): Promise<Harness> {
     endpoint,
     port,
     ...(overrides.remote === undefined ? {} : { remote: overrides.remote }),
-    ...(overrides.exec === undefined ? {} : { exec: overrides.exec }),
   }
 }
 
@@ -417,75 +371,6 @@ test('createRemotePort reads the service lazily on every call', () => {
   assert.ok(reads >= 6, `expected a context read per call, got ${String(reads)}`)
 })
 
-test('createExecPort resolves, executes, and reports lazily through ctx.shell', async () => {
-  const services = new Map<string, unknown>()
-  const ctx = asContext({ get: (key: string): unknown => services.get(key) })
-  const port = createExecPort(ctx)
-  assert.equal(port.isAvailable?.(), false)
-  await assert.rejects(
-    port.execute({ cwd: '/work', command: 'echo hi' }),
-    (error: unknown) => error instanceof ShellUnavailableError,
-  )
-
-  const requests: ShellExecRequestLike[] = []
-  services.set('shell', {
-    resolve(request: ShellExecRequestLike): ShellExecSpecLike {
-      requests.push(request)
-      return {
-        command: request.command,
-        workdir: request.workdir ?? '/work',
-        timeoutMs: request.timeoutMs ?? 1000,
-      }
-    },
-    async execute(spec: ShellExecSpecLike): Promise<{
-      result(): Promise<ShellRunResultLike>
-    }> {
-      assert.equal(spec.workdir, '/work')
-      return {
-        async result(): Promise<ShellRunResultLike> {
-          return {
-            exitCode: 0,
-            signal: null,
-            timedOut: false,
-            aborted: false,
-            stdout: { text: 'hi\n', truncated: true },
-            stderr: { text: '', truncated: false },
-          }
-        },
-      }
-    },
-  })
-
-  // Mounted after the port was built: the lazy read finds it.
-  assert.equal(port.isAvailable?.(), true)
-  const result = await port.execute({ cwd: '/work', command: 'echo hi', mode: 'edit' })
-  assert.deepEqual(result, {
-    ok: true,
-    cwd: '/work',
-    exitCode: 0,
-    signal: null,
-    timedOut: false,
-    aborted: false,
-    durationMs: result.durationMs,
-    stdout: 'hi\n',
-    stderr: '',
-    stdoutTruncated: true,
-  })
-  assert.ok(result.durationMs >= 0)
-  const request = requests[0]
-  assert.ok(request !== undefined)
-  assert.equal(request.workdir, '/work')
-  assert.equal(request.timeoutMs, 30_000)
-  assert.equal(request.sandboxPolicy?.mode, 'workspace-write')
-  assert.equal(request.sandboxPolicy?.workspaceRoot, '/work')
-  assert.deepEqual(request.sandboxPolicy?.writableRoots, ['/work'])
-
-  const readOnly = await port.execute({ cwd: '/work', command: 'echo hi' })
-  assert.equal(readOnly.ok, true)
-  assert.equal(requests[1]?.sandboxPolicy?.mode, 'read-only')
-  assert.deepEqual(requests[1]?.sandboxPolicy?.writableRoots, [])
-})
-
 test('GET /v1/remotes reports unavailable without a mounted service', async () => {
   const harness = await startServer()
   const answer = await callJson(harness, 'GET', '/v1/remotes')
@@ -612,178 +497,6 @@ test('the engine itself resolves a synchronous remote submission', async () => {
   assert.equal(refused.code, 'remote-development-unavailable')
 })
 
-test('POST /v1/exec runs a command with the documented defaults', async () => {
-  const exec = new FakeExec()
-  const harness = await startServer({ exec })
-  const answer = await callJson(harness, 'POST', '/v1/exec', {
-    cwd: '/work/project',
-    command: 'echo hello',
-  })
-  assert.equal(answer.status, 200, JSON.stringify(answer.body))
-  assert.equal(answer.body.ok, true)
-  assert.equal(answer.body.exitCode, 0)
-  assert.equal(answer.body.cwd, '/work/project')
-  assert.equal(answer.body.stdout, 'hello\n')
-  assert.equal(answer.body.remote, undefined)
-  const input = exec.calls[0]
-  assert.ok(input !== undefined)
-  assert.equal(input.command, 'echo hello')
-  assert.equal(input.mode, 'read-only')
-  assert.equal(input.timeoutMs, 30_000)
-})
-
-test('POST /v1/exec reports a non-zero exit and a timeout as results, not HTTP errors', async () => {
-  const exec = new FakeExec()
-  const harness = await startServer({ exec })
-
-  exec.respond = input => ({
-    ok: false,
-    cwd: input.cwd,
-    exitCode: 3,
-    signal: null,
-    timedOut: false,
-    aborted: false,
-    durationMs: 40,
-    stdout: '',
-    stderr: 'boom\n',
-  })
-  const failed = await callJson(harness, 'POST', '/v1/exec', {
-    cwd: '/work',
-    command: 'false',
-    mode: 'edit',
-    timeoutMs: 5000,
-  })
-  assert.equal(failed.status, 200)
-  assert.equal(failed.body.ok, false)
-  assert.equal(failed.body.exitCode, 3)
-  assert.equal(failed.body.stderr, 'boom\n')
-  assert.equal(exec.calls[0]?.mode, 'edit')
-  assert.equal(exec.calls[0]?.timeoutMs, 5000)
-
-  exec.respond = input => ({
-    ok: false,
-    cwd: input.cwd,
-    exitCode: null,
-    signal: 'SIGKILL',
-    timedOut: true,
-    aborted: false,
-    durationMs: 5000,
-    stdout: 'partial',
-    stderr: '',
-  })
-  const timedOut = await callJson(harness, 'POST', '/v1/exec', {
-    cwd: '/work',
-    command: 'sleep 99',
-    timeoutMs: 5000,
-  })
-  assert.equal(timedOut.status, 200)
-  assert.equal(timedOut.body.ok, false)
-  assert.equal(timedOut.body.timedOut, true)
-  assert.equal(timedOut.body.exitCode, null)
-  assert.equal(timedOut.body.signal, 'SIGKILL')
-})
-
-test('POST /v1/exec resolves a remote target and annotates its result', async () => {
-  const remote = new FakeRemote()
-  const exec = new FakeExec()
-  // The lean port does not echo a remote of its own; annotation is the
-  // surface's job, from the anchor the target resolved to.
-  exec.respond = input => ({
-    ok: true,
-    cwd: input.cwd,
-    exitCode: 0,
-    signal: null,
-    timedOut: false,
-    aborted: false,
-    durationMs: 10,
-    stdout: 'ok\n',
-    stderr: '',
-  })
-  const harness = await startServer({ remote, exec })
-  const answer = await callJson(harness, 'POST', '/v1/exec', {
-    remote: { machine: 'root@1.2.3.4', path: '/srv/app' },
-    command: 'pwd',
-  })
-  assert.equal(answer.status, 200, JSON.stringify(answer.body))
-  assert.equal(answer.body.remote, 'root@1.2.3.4:/srv/app')
-  assert.equal(answer.body.cwd, '/anchors/build-box/srv/app')
-  assert.equal(exec.calls[0]?.cwd, '/anchors/build-box/srv/app')
-  assert.equal(exec.calls[0]?.remote, 'root@1.2.3.4:/srv/app')
-
-  const wsl = await callJson(harness, 'POST', '/v1/exec', {
-    remote: { machine: 'wsl:Ubuntu', path: '/home/app' },
-    command: 'pwd',
-  })
-  assert.equal(wsl.status, 200, JSON.stringify(wsl.body))
-  assert.equal(wsl.body.remote, 'wsl:Ubuntu:/home/app')
-  assert.equal(wsl.body.cwd, '/anchors/wsl:Ubuntu/home/app')
-  assert.equal(exec.calls[1]?.remote, 'wsl:Ubuntu:/home/app')
-})
-
-test('POST /v1/exec annotates a local anchor cwd without a remote request', async () => {
-  const remote = new FakeRemote()
-  remote.ensureAnchor('gpu', '/home/dev/app')
-  const exec = new FakeExec()
-  exec.respond = input => ({
-    ok: true,
-    cwd: input.cwd,
-    exitCode: 0,
-    signal: null,
-    timedOut: false,
-    aborted: false,
-    durationMs: 10,
-    stdout: '',
-    stderr: '',
-  })
-  const harness = await startServer({ remote, exec })
-  const answer = await callJson(harness, 'POST', '/v1/exec', {
-    cwd: '/anchors/gpu/home/dev/app/src',
-    command: 'ls',
-  })
-  assert.equal(answer.status, 200)
-  assert.equal(answer.body.remote, 'dev@gpu.local:2222:/home/dev/app/src')
-})
-
-test('POST /v1/exec is 503 without a shell and 400 on invalid input', async () => {
-  const bare = await startServer()
-  const unavailable = await callJson(bare, 'POST', '/v1/exec', {
-    cwd: '/work',
-    command: 'echo hi',
-  })
-  assert.equal(unavailable.status, 503)
-  assert.equal(unavailable.body.code, 'shell-unavailable')
-
-  const remote = new FakeRemote()
-  const exec = new FakeExec()
-  const harness = await startServer({ remote, exec })
-  const invalidBodies: Record<string, unknown>[] = [
-    { cwd: '/work', remote: { machine: 'build-box', path: '/srv/app' }, command: 'echo hi' },
-    { command: 'echo hi' },
-    { cwd: '/work', command: '' },
-    { cwd: '/work', command: '   ' },
-    { cwd: '/work', command: 'echo hi', mode: 'god' },
-    { cwd: '/work', command: 'echo hi', timeoutMs: 999 },
-    { cwd: '/work', command: 'echo hi', timeoutMs: 600_001 },
-    { cwd: '/work', command: 'echo hi', timeoutMs: 1.5 },
-    { cwd: '/work', command: 'echo hi', timeoutMs: '30' },
-    { remote: { machine: '', path: '/srv/app' }, command: 'echo hi' },
-    { remote: { machine: 'build-box' }, command: 'echo hi' },
-  ]
-  for (const body of invalidBodies) {
-    const answer = await callJson(harness, 'POST', '/v1/exec', body)
-    assert.equal(answer.status, 400, JSON.stringify(body))
-    assert.equal(answer.body.code, 'invalid_request', JSON.stringify(body))
-  }
-  assert.deepEqual(exec.calls, [])
-
-  const noRemote = await callJson(bare, 'POST', '/v1/exec', {
-    remote: { machine: 'build-box', path: '/srv/app' },
-    command: 'echo hi',
-  })
-  assert.equal(noRemote.status, 400)
-  assert.equal(noRemote.body.code, 'remote-development-unavailable')
-})
-
 test('session reads annotate conversations rooted under a remote anchor', async () => {
   const remote = new FakeRemote()
   const ensured = remote.ensureAnchor('build-box', '/srv/app')
@@ -817,59 +530,7 @@ test('session reads annotate conversations rooted under a remote anchor', async 
   assert.equal(wslOne.body.remote, 'wsl:Ubuntu:/home/app')
 })
 
-test('POST /v1/exec passes an operational failure through as 502 exec_failed', async () => {
-  const remote = new FakeRemote()
-  const exec = new FakeExec()
-  const harness = await startServer({ remote, exec })
-
-  exec.failWith = new Error('SSH connect timeout after 5000ms')
-  const timeout = await callJson(harness, 'POST', '/v1/exec', {
-    remote: { machine: 'build-box', path: '/srv/app' },
-    command: 'echo hi',
-  })
-  assert.equal(timeout.status, 502)
-  assert.equal(timeout.body.ok, false)
-  assert.equal(timeout.body.code, 'exec_failed')
-  assert.equal(timeout.body.error, 'SSH connect timeout after 5000ms')
-
-  exec.failWith = new Error("cannot use remote working directory '/missing': No such file or directory")
-  const missing = await callJson(harness, 'POST', '/v1/exec', {
-    remote: { machine: 'build-box', path: '/missing' },
-    command: 'echo hi',
-  })
-  assert.equal(missing.status, 502)
-  assert.equal(missing.body.code, 'exec_failed')
-  assert.equal(missing.body.error, "cannot use remote working directory '/missing': No such file or directory")
-})
-
-test('GET /v1/remotes and POST /v1/exec refuse the wrong method', async () => {
-  const harness = await startServer({ exec: new FakeExec() })
+test('GET /v1/remotes refuses the wrong method', async () => {
+  const harness = await startServer()
   assert.equal((await callJson(harness, 'POST', '/v1/remotes', {})).status, 405)
-  assert.equal((await callJson(harness, 'GET', '/v1/exec')).status, 405)
-})
-
-test('createExecPort normalizes Windows CRLF/CR line endings to LF before shell.resolve', async () => {
-  const seenCommands: string[] = []
-  const fakeShell = {
-    async resolve(req: { command: string; workdir?: string; timeoutMs?: number }) {
-      seenCommands.push(req.command)
-      return { command: req.command, workdir: req.workdir ?? '/', timeoutMs: req.timeoutMs ?? 30_000 }
-    },
-    async execute() {
-      return {
-        async result() {
-          return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdout: 'ok\n', stderr: '' }
-        },
-      }
-    },
-  }
-  const fakeCtx = {
-    get(key: string) {
-      return key === 'shell' ? fakeShell : undefined
-    },
-  }
-  const port = createExecPort(fakeCtx as never)
-  const result = await port.execute({ cwd: '/work', command: 'uname -a\r\nwhoami\rpwd\r\n' })
-  assert.equal(result.ok, true)
-  assert.deepEqual(seenCommands, ['uname -a\nwhoami\npwd\n'])
 })
